@@ -122,3 +122,15 @@ disabling it reduces sync overhead and improves performance.
 `sglang_flexkv_connector.patch` is retained only as a legacy reference for the
 old pre-upstream integration. It is not required for supported SGLang releases,
 and it must not be used for the DeepSeek V4 path above.
+
+## Draft-cache adapter contract
+
+Pair a draft-aware SGLang adapter with a connector exposing
+`supports_draft_cache = True`. The adapter forwards the ordered union of
+packed and sidecar device pools, deduplicating by object identity. Separate
+Mamba draft state, request rings, and layer-sharded draft pools are unsupported.
+
+The SDK retains the logical IDs of active Index-K layers. Skip-topk layers
+may be empty or alias an earlier active buffer. Paged draft SWA must share
+its target's mapping and page size and cover the target's physical slots.
+Supported members use the existing cache entry, budget and completion path.
