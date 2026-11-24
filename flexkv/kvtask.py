@@ -16,6 +16,7 @@ from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_EN
 from flexkv.prefetch.runtime import on_runtime
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.block import hash_token
+from flexkv.common.type import PutTokenRange
 from flexkv.common.transfer import (
     CompletedOp,
     DeviceType,
@@ -106,6 +107,14 @@ class KVTask:
     prefetch_planned_hit_blocks: int = 0
     cancel_requested: bool = False
     prefetch_key: Optional[int] = None
+
+    def response_mask(self):
+        if isinstance(self.return_mask, list):
+            return [value.to_mask() if isinstance(value, PutTokenRange) else value
+                    for value in self.return_mask]
+        if isinstance(self.return_mask, PutTokenRange):
+            return self.return_mask.to_mask()
+        return self.return_mask
 
     def is_completed(self) -> bool:
         return self.status in [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED]
@@ -454,6 +463,7 @@ class KVTaskManager:
                         token_mask: Optional[np.ndarray] = None,
                         is_fake_slot_mapping: bool = False,
                         namespace: Optional[List[str]] = None,
+                        compact_result: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -463,7 +473,8 @@ class KVTaskManager:
             token_mask=token_mask,
             slot_mapping=slot_mapping,
             dp_client_id=dp_client_id,
-            namespace=namespace)
+            namespace=namespace,
+            compact_result=compact_result)
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.PUT,
@@ -1536,7 +1547,7 @@ class KVTaskEngine(KVTaskManager):
                     return_responses[task_id] = KVResponse(
                         status=convert_to_response_status(task.status),
                         task_id=task_id,
-                        return_mask=task.return_mask
+                        return_mask=task.response_mask()
                     )
                     task.request_returned = True
                     if task.is_completed():
@@ -1735,10 +1746,11 @@ class KVTaskEngine(KVTaskManager):
                   dp_client_id: int = 0,
                   token_mask: Optional[np.ndarray] = None,
                   task_id: int = -1,
-                  namespace: Optional[List[str]] = None) -> Tuple[int, np.ndarray]:
+                  namespace: Optional[List[str]] = None,
+                  compact_result: bool = False) -> Tuple[int, np.ndarray]:
         return self.put_match_batch([dict(
             token_ids=token_ids, token_mask=token_mask, task_id=task_id,
-            namespace=namespace,
+            namespace=namespace, compact_result=compact_result,
         )], dp_client_id=dp_client_id)[0][:2]
 
     @on_runtime
@@ -1761,11 +1773,14 @@ class KVTaskEngine(KVTaskManager):
                 allocated.append(task_id)
                 tokens = request["token_ids"]
                 mask = request.get("token_mask")
+                compact = bool(request.get("compact_result", False))
                 slots = np.zeros_like(tokens)
                 result = self._put_match_impl(
                     tokens, slots, is_fake_slot_mapping=True,
                     token_mask=mask, dp_client_id=dp_client_id,
                     task_id=task_id, namespace=request.get("namespace"),
+                    compact_result=compact,
+
                 )
                 graph = self.tasks[result[0]].graph
                 results.append((*result, graph is not None and graph.num_ops > 0))
@@ -1796,7 +1811,8 @@ class KVTaskEngine(KVTaskManager):
                         is_fake_slot_mapping: bool = False,
                         token_mask: Optional[np.ndarray] = None,
                         task_id: int = -1,
-                        namespace: Optional[List[str]] = None) -> Tuple[int, np.ndarray]:
+                        namespace: Optional[List[str]] = None,
+                        compact_result: bool = False) -> Tuple[int, np.ndarray]:
         if token_mask is None:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
@@ -1808,7 +1824,8 @@ class KVTaskEngine(KVTaskManager):
                              dp_client_id=dp_client_id,
                              token_mask=token_mask,
                              is_fake_slot_mapping=is_fake_slot_mapping,
-                             namespace=namespace)
+                             namespace=namespace,
+                             compact_result=compact_result)
         self._process_empty_graph(task_id)
         nvtx.pop_range()
         return task_id, self.tasks[task_id].return_mask

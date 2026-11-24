@@ -3,6 +3,18 @@ from typing import Optional
 import numpy as np
 
 
+@dataclass(frozen=True)
+class PutTokenRange:
+    start: int
+    stop: int
+    size: int
+
+    def to_mask(self):
+        mask = np.zeros(self.size, dtype=np.bool_)
+        mask[self.start:self.stop] = True
+        return mask
+
+
 @dataclass
 class MatchResultAccel:
     num_matched_blocks: int = 0

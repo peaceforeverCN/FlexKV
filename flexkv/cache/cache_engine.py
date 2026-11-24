@@ -34,6 +34,7 @@ from flexkv.cache.mempool import Mempool
 from flexkv.cache.radixtree import RadixTreeIndex, RadixNode, MatchResult
 from flexkv.cache.swa_cache_engine import SWAOpConstructor, SWAPutChainOpIds
 from flexkv.common.block import SequenceMeta, format_block_hash
+from flexkv.common.type import PutTokenRange
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV, SWAPoolConfig, is_multi_group
 from flexkv.common.storage import KVCacheLayoutType
 from flexkv.common.transfer import (
@@ -2236,7 +2237,8 @@ class GlobalCacheEngine:
             slot_mapping: np.ndarray,
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
-            namespace: Optional[List[str]] = None) \
+            namespace: Optional[List[str]] = None,
+            compact_result: bool = False) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace)
         block_start_idx, block_end_idx = req.block_start_idx, req.block_end_idx
@@ -2271,11 +2273,14 @@ class GlobalCacheEngine:
             plan.finished_ops_ids,
             dp_client_id,
         )
-        return_mask = np.zeros_like(token_mask, dtype=np.bool_)
         mask_lo = (block_start_idx + plan.skipped_gpu_blocks) * self.tokens_per_block
         mask_hi = (block_start_idx + plan.skipped_gpu_blocks
                    + plan.num_gpu_blocks_to_transfer) * self.tokens_per_block
-        return_mask[mask_lo:mask_hi] = True
+        if compact_result:
+            return_mask = PutTokenRange(mask_lo, mask_hi, len(token_ids))
+        else:
+            return_mask = np.zeros(len(token_ids), dtype=np.bool_)
+            return_mask[mask_lo:mask_hi] = True
 
         for device_type in plan.node_to_unlock:
             self.cache_engines[device_type].lock_node(plan.node_to_unlock[device_type])
