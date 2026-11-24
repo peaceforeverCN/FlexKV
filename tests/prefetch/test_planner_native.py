@@ -154,6 +154,43 @@ def test_real_data_chunk_hash_offsets_and_invisible_staging(env):
     assert env.cpu.mempool.num_used_blocks == 10
 
 
+def test_shorter_retry_reuses_remote_observation_and_hash_chain(env):
+    from flexkv.common.block import PreparedPrefix
+    from unittest.mock import Mock
+
+    prepared = PreparedPrefix(env.tokens, 4, ["tenant"])
+    exists = Mock(side_effect=lambda keys: len(keys))
+    env.planner._query_client = NS(batch_exists=exists)
+    first = env.planner.begin(
+        env.tokens, ["tenant"], 0, PrefetchOptions(), prepared_prefix=prepared
+    )
+    first_sequence, blocks = first.future.result(timeout=2)
+    assert blocks == 10
+    second = env.planner.begin(
+        env.tokens[:16], ["tenant"], 0, PrefetchOptions(), prepared_prefix=prepared
+    )
+    sequence, blocks = second.future.result(timeout=2)
+    assert blocks == 4
+    assert np.shares_memory(sequence.block_hashes, first_sequence.block_hashes)
+    exists.assert_called_once()
+
+
+def test_remote_observation_does_not_cover_evicted_resume_boundary(env):
+    from flexkv.common.block import PreparedPrefix
+    from unittest.mock import Mock
+
+    prepared = PreparedPrefix(env.tokens, 4)
+    prepared.record_remote_observation(False, (10, 2, 10, ()))
+    exists = Mock(side_effect=lambda keys: len(keys))
+    env.planner._query_client = NS(batch_exists=exists)
+    context = env.planner.begin(
+        env.tokens[:16], None, 0, PrefetchOptions(), prepared_prefix=prepared
+    )
+    _, blocks = context.future.result(timeout=2)
+    assert blocks == 4
+    exists.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "bitmap,missing,failed,expected",
     [

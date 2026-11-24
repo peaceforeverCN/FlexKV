@@ -659,6 +659,27 @@ class KVServer:
 
     def _dispatch_control(self, req, action, payload):
         engine = self.kv_task_engine
+        if action == "cpu_prefix_probe_capabilities":
+            cache = engine.cache_engine
+            return dict(protocol_version=1, tokens_per_block=cache.tokens_per_block,
+                        supported=bool(getattr(cache, "index_accel", False)
+                                       and not engine.cache_config.enable_p2p_cpu))
+        if action == "cpu_prefix_probe":
+            specs = payload["specs"]
+            if not isinstance(specs, (list, tuple)) or len(specs) > 1024:
+                raise ValueError("invalid CPU probe batch")
+            return engine.peek_cpu_prefix_batch(specs)
+        if action == "get_match_with_prefetch":
+            handle = payload["handle"]
+            owner = self._prefetch_clients.get(handle)
+            endpoint = self._prefetch_endpoints.get(handle)
+            if (owner is not None and owner != req.dp_client_id
+                    or endpoint is not None and endpoint != req.reply_port):
+                raise ValueError("prefetch source belongs to another control client")
+            match = engine.get_match_with_prefetch(dp_client_id=req.dp_client_id, **payload)
+            if match[1] is not None and match[1].any():
+                self._control_store_tasks[int(match[0])] = (req.dp_client_id, req.reply_port)
+            return match
         if action == "get_match":
             match = engine.get_match(dp_client_id=req.dp_client_id, **payload)
             # Misses have no held transfer graph. Positive hits share the

@@ -43,6 +43,7 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
+from threading import RLock
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -226,6 +227,7 @@ class _PrefetchLookup:
     token_mask: np.ndarray
     namespace: Optional[Tuple[str, ...]]
     future: Future
+    prepared_prefix: Any = None
 
 @dataclass(frozen=True)
 class _IndexerBufferGroup:
@@ -859,6 +861,7 @@ class FlexKVConnector:
         fkv_task_id = -1
         hit_length = 0
         lookup_error: Optional[Exception] = None
+        settlement = None
 
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             tids_np = np.asarray(token_ids, dtype=np.int64)
@@ -866,7 +869,26 @@ class FlexKVConnector:
             arrival = self._pop_arrival_lookup(rid)
             try:
                 prepared = getattr(self, "_prepared_lookups", {}).get(rid)
-                if prepared is not None and self._lookup_identity_matches(
+                active = getattr(self, "_prefetch_sessions", {}).get(rid)
+                if active is not None:
+                    self._harvest_prefetch_admission(active)
+                    prefix = active.get("prepared_prefix") or self._prepared_prefix_for(rid)
+                    kwargs = dict(token_ids=tids_np, token_mask=mask_np, namespace=namespace,
+                                  swa_aware=self._swa_kv_pool is not None)
+                    if prefix is not None:
+                        kwargs["prepared_prefix"] = prefix
+                    atomic_get = getattr(self.kv_manager, "get_match_with_prefetch", None)
+                    if (getattr(self, "_chunked_prefetch", False)
+                            and active.get("handle") is not None and callable(atomic_get)):
+                        task_id, mask, spans = atomic_get(handle=active["handle"], **kwargs)
+                        res = task_id, mask
+                    else:
+                        res = self.kv_manager.get_match(
+                            cpu_only=getattr(self, "_chunked_prefetch", False), **kwargs,
+                        )
+                        spans = ()
+                    settlement = (active["ticket"], tuple(spans))
+                elif prepared is not None and self._lookup_identity_matches(
                     prepared, tids_np, mask_np, namespace,
                 ):
                     # Consume the speculative match here, waiting only if it
@@ -892,8 +914,9 @@ class FlexKVConnector:
                         self._retire_arrival_lookup(lookup)
                         raise
                 else:
-                    if prepared is not None:
-                        self._release_prefetch_result(rid)
+                    query_prefix = self._prepared_prefix_for(rid)
+                    if query_prefix is None and prepared is not None:
+                        query_prefix = prepared.prepared_prefix
                     # A DSv4 prefix must own its SWA/compress-state sidecars.
                     res = self.kv_manager.get_match(
                         token_ids=tids_np,
@@ -901,6 +924,7 @@ class FlexKVConnector:
                         cpu_only=getattr(self, "_chunked_prefetch", False),
                         swa_aware=self._swa_kv_pool is not None,
                         namespace=namespace,
+                        **({"prepared_prefix": query_prefix} if query_prefix is not None else {}),
                     )
             except Exception as exc:  # noqa: BLE001
                 lookup_error = exc
@@ -915,16 +939,13 @@ class FlexKVConnector:
                 fkv_task_id, matched_mask = res
                 hit_length = int(matched_mask.sum()) if matched_mask is not None else 0
 
+        payload = {"task_id": fkv_task_id, "hit": hit_length}
+        if settlement is not None:
+            payload["prefetch_settlement"] = settlement
         if self._sync_ctx.needs_sync:
-            payload = self._sync_ctx.scatter(
-                {
-                    "task_id": fkv_task_id,
-                    "hit": hit_length,
-                },
-                channel=FlexKVScatterChannel.LOOKUP,
-            )
-            fkv_task_id = payload["task_id"]
-            hit_length = payload["hit"]
+            payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP)
+        fkv_task_id = payload["task_id"]
+        hit_length = payload["hit"]
 
         # Page-align: FlexKV transfers whole pages.
         if hit_length > 0 and self.page_size > 1:
@@ -994,6 +1015,16 @@ class FlexKVConnector:
 
         if rid is not None:
             self._release_prefetch_result(rid)
+            settled = payload.get("prefetch_settlement")
+            if settled is not None:
+                ticket, spans = settled
+                entry = getattr(self, "_prefetch_sessions", {}).get(rid)
+                if entry is not None and entry["ticket"] == ticket:
+                    self._prefetch_sessions.pop(rid)
+                    self._prefetch_loaded_spans[rid] = tuple(spans)
+                    self._prefetch_loaded_tokens[rid] = sum(end - begin for begin, end in spans)
+                    if self._sync_ctx.is_sync_leader:
+                        self._retire_prefetch_admission(entry["admission"], entry.get("lookup"))
         return fkv_task_id, hit_length
 
     def sync_load_ready(self, local_ready: bool) -> bool:
@@ -2490,18 +2521,265 @@ class FlexKVConnector:
             )
         return done
 
+    @property
+    def is_prefetch_leader(self):
+        return bool(self._sync_ctx.is_sync_leader)
+
+    @property
+    def supports_queued_cpu_prefix_probe(self):
+        return bool(self.is_prefetch_leader and self.kv_manager is not None
+                    and self.kv_manager.supports_queued_cpu_prefix_probe)
+
+    @property
+    def supports_cpu_prefix_probe(self):
+        return self.supports_queued_cpu_prefix_probe
+
+    def prepare_tokenizer_prefix(self, tokens, namespace=None):
+        from flexkv.common.block import PreparedPrefix
+        return PreparedPrefix(tokens, self.page_size, namespace)
+
+    def _prepared_lock(self):
+        return self.__dict__.setdefault("_prepared_prefix_lock", RLock())
+
+    def bind_tokenizer_prefix(self, rid, prefix):
+        from flexkv.common.block import PreparedPrefix
+        if not rid or not isinstance(prefix, PreparedPrefix) or prefix.tokens_per_block != self.page_size:
+            raise ValueError("invalid prepared prefix binding")
+        with self._prepared_lock():
+            tracked = self.__dict__.setdefault("_prepared_cpu_prefixes", OrderedDict())
+            tracked[rid] = prefix
+            tracked.move_to_end(rid)
+            while len(tracked) > 1024:
+                tracked.popitem(last=False)
+
+    def _prepared_prefix_for(self, rid):
+        with self._prepared_lock():
+            return getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
+
+    def release_prepared_cpu_prefix(self, rid):
+        with self._prepared_lock():
+            getattr(self, "_prepared_cpu_prefixes", {}).pop(rid, None)
+
+    def release_tokenizer_prefix(self, prefix):
+        """Drop only bindings for this object; never release a request's lease."""
+        with self._prepared_lock():
+            tracked = getattr(self, "_prepared_cpu_prefixes", {})
+            for rid, current in tuple(tracked.items()):
+                if current is prefix:
+                    del tracked[rid]
+
+    def probe_tokenizer_prefixes(self, prefixes):
+        prefixes = tuple(prefixes)
+        if len(prefixes) > 1024:
+            raise ValueError("CPU probe batch exceeds limit")
+        if not prefixes:
+            future = Future()
+            future.set_result(([], []))
+            return future
+        if self.supports_queued_cpu_prefix_probe:
+            future = self.kv_manager.submit_cpu_prefix_probe(
+                prefixes, swa_aware=self._swa_kv_pool is not None,
+            )
+            if future is not None:
+                return future
+        future = Future()
+        future.set_result(([None] * len(prefixes), ["CPU prefix probe unavailable"] * len(prefixes)))
+        return future
+
+    def probe_tokenizer_prefix(self, prefix):
+        return self.probe_tokenizer_prefixes((prefix,))
+
+    def submit_cpu_prefix_probe(self, queries):
+        queries = tuple(queries)
+        if not self.is_prefetch_leader:
+            return None
+        if len(queries) > 1024:
+            raise ValueError("CPU probe batch exceeds limit")
+        prepared = []
+        with self._prepared_lock():
+            for rid, tokens, namespace in queries:
+                prefix = self._prepared_prefix_for(rid)
+                if (prefix is None or len(tokens) > len(prefix.tokens)
+                        or not prefix.covers(tokens, self.page_size, namespace)):
+                    prefix = self.prepare_tokenizer_prefix(tokens, namespace)
+                    self.bind_tokenizer_prefix(rid, prefix)
+                prepared.append(prefix.for_cpu_probe(len(tokens)))
+        return self.probe_tokenizer_prefixes(prepared)
+
+    def sync_cpu_prefix_probe(self, payload):
+        if self._sync_ctx.needs_sync:
+            return self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.CPU_PREFIX_PROBE)
+        return payload
+
+    def start_prefetch_local(self, rid, token_ids, namespace=None, candidate_start_token=0,
+                             prepared_prefix=None, min_load_tokens=0):
+        """Scheduler-leader local offer; never performs a rank collective."""
+        if not self.is_prefetch_leader or not getattr(self, "_chunked_prefetch", False) or not rid:
+            return -1
+        return self._start_chunked_prefetch(
+            rid, token_ids, candidate_start_token, namespace, local=True,
+            prepared_prefix=prepared_prefix, min_load_tokens=min_load_tokens,
+        )
+
+    def local_prefetch_snapshot(self, rid):
+        """Inspect already received owner state without RPC, waits or collectives."""
+        entry = getattr(self, "_prefetch_sessions", {}).get(rid)
+        if entry is None:
+            return None
+        if self.is_prefetch_leader:
+            self._harvest_prefetch_admission(entry)
+        snapshot = entry.get("progress")
+        terminal = bool(snapshot is not None and snapshot.terminal)
+        lease_valid = bool(snapshot is not None and snapshot.lease_valid)
+        return dict(
+            ticket=entry["ticket"], admission_state=entry.get("admission_state", "pending"),
+            terminal=terminal, lease_valid=lease_valid,
+            reusable_end=snapshot.reusable_prefix_end_token if lease_valid else 0,
+            spans=snapshot.l3_loaded_spans if lease_valid else (),
+            metadata_complete=bool(snapshot is not None and snapshot.planned_end_token is not None),
+            metadata_done=bool(snapshot is not None and snapshot.planned_end_token is not None),
+            error=entry.get("error"),
+        )
+
+    @property
+    def tokenizer_prefetch_state(self):
+        return {rid: self.local_prefetch_snapshot(rid)
+                for rid in tuple(getattr(self, "_prefetch_sessions", {}))}
+
+    def sync_early_prefetch(self, payload):
+        """One shared frame; only a newly synchronized ticket carries owned IDs."""
+        previous = getattr(self, "_early_prefetch_sync_entries", {})
+        if self.is_prefetch_leader:
+            if not isinstance(payload, dict) or not isinstance(payload.get("entries", {}), dict):
+                raise ValueError("early prefetch entries must be a RID dictionary")
+            wire = dict(payload)
+            wire_entries = {}
+            for rid, record in payload.get("entries", {}).items():
+                ticket = record["ticket"]
+                session = self._prefetch_sessions.get(rid)
+                admission = getattr(self, "_prefetch_admissions", {}).get(rid)
+                live = session is not None and session["ticket"] == ticket
+                retained = (rid in getattr(self, "_prefetch_result_sessions", {})
+                            and admission is not None and admission.ticket == ticket)
+                if not live and not retained:
+                    continue
+                item = dict(record)
+                if previous.get(rid, {}).get("ticket") == ticket:
+                    item.pop("token_ids", None)
+                elif "token_ids" not in item:
+                    if session is None:
+                        raise ValueError("new early ticket requires token_ids")
+                    item["token_ids"] = session["token_ids"]
+                wire_entries[rid] = item
+            wire["entries"] = wire_entries
+            for name in ("ready", "states", "wait"):
+                if isinstance(wire.get(name), dict):
+                    wire[name] = {rid: value for rid, value in wire[name].items() if rid in wire_entries}
+        else:
+            wire = payload
+        if self._sync_ctx.needs_sync:
+            wire = self._sync_ctx.scatter(wire, channel=FlexKVScatterChannel.EARLY_PREFETCH)
+        if not isinstance(wire, dict) or not isinstance(wire.get("entries", {}), dict):
+            raise ValueError("early prefetch entries must be a RID dictionary")
+        entries = wire.get("entries", {})
+        if len(entries) > 1024:
+            raise ValueError("early prefetch sync batch exceeds limit")
+        restored = {}
+        for rid, record in entries.items():
+            ticket = record["ticket"]
+            old = previous.get(rid)
+            existing = self._prefetch_sessions.get(rid)
+            item = dict(record)
+            ids = item.get("token_ids")
+            if ids is None:
+                if old is None or old["ticket"] != ticket:
+                    raise ValueError("unknown early ticket has no token_ids")
+                tokens = old["token_ids"]
+            else:
+                tokens = (np.asarray(ids, dtype=np.int64) if self.is_prefetch_leader
+                          else np.array(ids, dtype=np.int64, copy=True))
+                tokens.setflags(write=False)
+            candidate = item.get("candidate_start_token", 0)
+            namespace = tuple(item["namespace"]) if item.get("namespace") is not None else None
+            if (not isinstance(rid, str) or not rid or isinstance(ticket, bool)
+                    or not isinstance(ticket, int) or ticket < 0 or tokens.ndim != 1
+                    or isinstance(candidate, bool) or not isinstance(candidate, int)
+                    or not 0 <= candidate <= len(tokens) or candidate % self.page_size
+                    or any(not isinstance(part, str) for part in namespace or ())):
+                raise ValueError("invalid early prefetch identity")
+            item["token_ids"] = tokens
+            restored[rid] = item
+            if not self.is_prefetch_leader:
+                if existing is not None:
+                    if existing["ticket"] != ticket:
+                        if not existing.get("early"):
+                            raise ValueError("early ticket conflicts with a formal request")
+                        self._prefetch_sessions.pop(rid)
+                        existing = None
+                    elif (existing.get("namespace") != namespace
+                          or existing["candidate_start_token"] != candidate
+                          or not np.array_equal(existing["token_ids"], tokens)):
+                        raise ValueError("early ticket identity changed")
+                known = old is not None and old["ticket"] == ticket
+                if existing is None and not known:
+                    self._prefetch_sessions[rid] = dict(
+                        ticket=ticket, token_ids=tokens, namespace=namespace,
+                        candidate_start_token=candidate, admission=None, handle=None,
+                        progress=None, lookup=None, demand=False, error=None,
+                        admission_state="pending", early=True,
+                    )
+                    self.__dict__.setdefault("_prefetch_admissions", {})[rid] = PrefetchTicketAdmission(ticket, "pending")
+                    self._next_prefetch_ticket = max(getattr(self, "_next_prefetch_ticket", 0), ticket + 1)
+        if not self.is_prefetch_leader:
+            for rid in previous.keys() - restored.keys():
+                existing = self._prefetch_sessions.get(rid)
+                if (existing is not None and existing.get("early")
+                        and existing["ticket"] == previous[rid]["ticket"]):
+                    self._prefetch_sessions.pop(rid)
+                    getattr(self, "_prefetch_admissions", {}).pop(rid, None)
+        self._early_prefetch_sync_entries = restored
+        result = dict(wire)
+        result["entries"] = restored
+        return result
+
     def _uses_queued_prefetch(self):
         return bool(getattr(self, "_queued_prefetch", getattr(self, "_chunked_prefetch", False)))
 
-    def _start_chunked_prefetch(self, rid, token_ids, candidate_start_token=0, namespace=None):
-        if rid in self._prefetch_sessions:
-            return self._prefetch_sessions[rid]["ticket"]
+    def _start_chunked_prefetch(self, rid, token_ids, candidate_start_token=0, namespace=None,
+                                *, local=False, prepared_prefix=None, min_load_tokens=0):
+        if (isinstance(candidate_start_token, bool) or not isinstance(candidate_start_token, int)
+                or not 0 <= candidate_start_token <= len(token_ids) or candidate_start_token % self.page_size):
+            raise ValueError("candidate_start_token must be a page-aligned request offset")
+        existing = self._prefetch_sessions.get(rid)
+        if existing is not None:
+            same = True
+            if local or existing.get("early"):
+                incoming = np.asarray(token_ids)
+                owned = existing["token_ids"]
+                same = (incoming.ndim == 1
+                        and existing.get("namespace") == (tuple(namespace) if namespace is not None else None)
+                        and len(incoming) >= len(owned)
+                        and np.array_equal(owned, incoming[:len(owned)]))
+                if local:
+                    same = (same and len(incoming) == len(owned)
+                            and existing["candidate_start_token"] == candidate_start_token)
+                canonical = existing.get("prepared_prefix")
+                if same and canonical is not None and len(incoming) <= len(canonical.tokens):
+                    same = canonical.covers(incoming, self.page_size, namespace)
+            if not same:
+                if local:
+                    raise ValueError("early prefetch identity differs from the formal request")
+                self.cancel_prefetch(rid)
+            else:
+                if not local:
+                    existing["early"] = False
+                return existing["ticket"]
         self._release_prefetch_result(rid)
         ticket = getattr(self, "_next_prefetch_ticket", 0)
         self._next_prefetch_ticket = ticket + 1
         entry = dict(ticket=ticket, admission=None, handle=None, progress=None,
                      demand=False, error=None, lookup=None,
-                     admission_state="pending",
+                     admission_state="pending", early=local,
                      candidate_start_token=candidate_start_token)
         payload = {"ticket": ticket, "error": None}
         if self._sync_ctx.is_sync_leader:
@@ -2512,6 +2790,10 @@ class FlexKVConnector:
                 tokens.setflags(write=False)
                 entry["token_ids"] = tokens
                 entry["namespace"] = tuple(namespace) if namespace is not None else None
+                prefix = prepared_prefix if prepared_prefix is not None else self._prepared_prefix_for(rid)
+                if prefix is not None and not prefix.covers(tokens, self.page_size, namespace):
+                    prefix = None
+                entry["prepared_prefix"] = prefix
                 kwargs = dict(
                     token_ids=tokens,
                     namespace=list(entry["namespace"]) if namespace is not None else None,
@@ -2521,7 +2803,10 @@ class FlexKVConnector:
                         self._chunked_prefetch_options,
                         candidate_start_token=candidate_start_token,
                         swa_aware=self._swa_kv_pool is not None,
+                        min_load_tokens=min_load_tokens,
                     )
+                    if prefix is not None:
+                        kwargs["prepared_prefix"] = prefix
                 else:
                     kwargs["swa_aware"] = self._swa_kv_pool is not None
                 action = "legacy_start"
@@ -2530,7 +2815,7 @@ class FlexKVConnector:
                 entry["admission"] = self.kv_manager.prefetch_control_async(action, **kwargs)
             except Exception as exc:
                 payload["error"] = str(exc)
-        if self._sync_ctx.needs_sync:
+        if not local and self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 payload, channel=FlexKVScatterChannel.PREFETCH_START,
             )
@@ -2575,6 +2860,7 @@ class FlexKVConnector:
                     cpu_only=self._chunked_prefetch,
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=list(lookup.namespace) if lookup.namespace is not None else None,
+                    **({"prepared_prefix": lookup.prepared_prefix} if lookup.prepared_prefix is not None else {}),
                 )
                 future.add_done_callback(
                     lambda done, target=lookup.future: self._finish_prefetch_lookup(target, done)
@@ -2690,7 +2976,7 @@ class FlexKVConnector:
                 else:
                     mask = previous.token_mask
                 lookup = _PrefetchLookup(
-                    entry["token_ids"], mask, entry["namespace"], Future(),
+                    entry["token_ids"], mask, entry["namespace"], Future(), entry.get("prepared_prefix"),
                 )
                 entry["lookup"] = lookup
                 lookups.append((entry["handle"], lookup))
@@ -2721,6 +3007,7 @@ class FlexKVConnector:
         if entry is None:
             return True
         entry["demand"] = True
+        entry["early"] = False
         payload = dict(done=False, error=None, handle=None, loaded_tokens=0, spans=(),
                        admission=PrefetchTicketAdmission(entry["ticket"], "pending"))
         if self._sync_ctx.is_sync_leader:
@@ -2934,6 +3221,11 @@ class FlexKVConnector:
                 raise TimeoutError("prefetch reset drain timed out; resources retained")
             time.sleep(0.002)
 
+    def peek_prefetch_loaded_span(self, rid):
+        spans = getattr(self, "_prefetch_loaded_spans", {}).get(rid, ())
+        tokens = int(getattr(self, "_prefetch_loaded_tokens", {}).get(rid, 0))
+        return tokens, spans[0][0] if spans else None
+
     def pop_prefetch_loaded_span(self, rid):
         spans = getattr(self, "_prefetch_loaded_spans", {}).pop(rid, ())
         tokens = self.pop_prefetch_loaded_tokens(rid)
@@ -2943,7 +3235,16 @@ class FlexKVConnector:
         """Return the successfully materialized REMOTE2H prefix once."""
         return int(self._prefetch_loaded_tokens.pop(rid, 0))
 
-    def cancel_prefetch(self, rid: str) -> None:
+    def cancel_prefetch(self, rid: str, *, ticket: Optional[int] = None):
+        if ticket is not None:
+            if isinstance(ticket, bool) or not isinstance(ticket, int) or ticket < 0:
+                raise ValueError("prefetch ticket must be a nonnegative integer")
+            entry = getattr(self, "_prefetch_sessions", {}).get(rid)
+            admission = getattr(self, "_prefetch_admissions", {}).get(rid)
+            current = entry["ticket"] if entry is not None else getattr(admission, "ticket", None)
+            if current != ticket:
+                return False
+        self.release_prepared_cpu_prefix(rid)
         getattr(self, "_prefetch_admissions", {}).pop(rid, None)
         self._drop_arrival_lookup(rid)
         if self._uses_queued_prefetch():
@@ -3088,6 +3389,9 @@ class FlexKVConnector:
         self._pending_store_batch = None
 
     def reset(self) -> None:
+        with self._prepared_lock():
+            getattr(self, "_prepared_cpu_prefixes", {}).clear()
+        self._early_prefetch_sync_entries = {}
         self._drain_pending_store_batch()
         # A deferred batch holds registered transfers that the counter is
         # already waiting for. Launch it before the drain below, or the wait

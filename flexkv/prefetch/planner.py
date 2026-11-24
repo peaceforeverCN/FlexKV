@@ -33,6 +33,8 @@ class PrefetchContext:
     swa_node: Any = None
     swa_aware: bool = False
     query_start_block: int = 0
+    prepared_prefix: Any = None
+    min_load_tokens: int = 0
     checkpoints: Tuple[int, ...] = ()
     reusable_end: int = 0
     pinned_bytes: int = 0
@@ -78,7 +80,7 @@ class MooncakeChunkPlanner:
         )
         self._query_client = None
 
-    def begin(self, tokens, namespace, client_id, options):
+    def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
         minimum = self.block_bytes + (self.swa_slot_bytes if options.swa_aware else 0)
         if self.max_pinned_bytes < minimum:
             raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")
@@ -94,6 +96,8 @@ class MooncakeChunkPlanner:
             list(namespace) if namespace else None,
             client_id,
             swa_aware=options.swa_aware,
+            prepared_prefix=prepared_prefix,
+            min_load_tokens=options.min_load_tokens,
         )
         context.future = self.executor.submit(self._query, context)
         return context
@@ -123,7 +127,12 @@ class MooncakeChunkPlanner:
 
         if context.cancel_query.is_set():
             return None, 0
-        sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
+        sequence = (
+            context.prepared_prefix.match(context.tokens, self.block_size, context.namespace)
+            if context.prepared_prefix is not None else None
+        )
+        if sequence is None:
+            sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
         if self._query_client is None:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
@@ -141,6 +150,21 @@ class MooncakeChunkPlanner:
         # span whose own prefix has since been evicted.
         start_block = self._resume_block(sequence, context.swa_aware)
         context.query_start_block = start_block
+        prefix = context.prepared_prefix
+        observation = prefix.remote_observation(context.swa_aware) if prefix is not None else None
+        if observation is not None:
+            covered, observed_start, observed_end, observed_checkpoints = observation
+            if (sequence.num_blocks <= covered and start_block >= observed_start
+                    and prefix.covers(context.tokens, self.block_size, context.namespace)):
+                context.checkpoints = tuple(
+                    end for end in observed_checkpoints if end <= len(context.tokens)
+                )
+                matched = max(start_block, min(sequence.num_blocks, observed_end))
+                if context.swa_aware:
+                    matched = max(start_block, max(
+                        (end // self.block_size for end in context.checkpoints), default=0
+                    ))
+                return sequence, matched
         matched = start_block
         checkpoints = []
         for begin in range(start_block, sequence.num_blocks, 256):
@@ -181,6 +205,11 @@ class MooncakeChunkPlanner:
                 if checkpoints
                 else start_block
             )
+        if prefix is not None and not context.cancel_query.is_set():
+            prefix.record_remote_observation(
+                context.swa_aware,
+                (sequence.num_blocks, start_block, matched, context.checkpoints),
+            )
         return sequence, matched
 
     def resolve(self, context: PrefetchContext) -> Optional[Tuple[int, int]]:
@@ -206,9 +235,12 @@ class MooncakeChunkPlanner:
                 # plan no transfer rather than mount a hole.
                 matched = start
             start *= self.block_size
+            target = max(start, matched * self.block_size)
+            if target - start < context.min_load_tokens:
+                return start, start
             if not self._pin_prefix(context, start, initial=True):
                 return None
-        return start, max(start, matched * self.block_size)
+        return start, target
 
     def _pin_prefix(
         self, context: PrefetchContext, end: int, reserved_to_release: int = 0,

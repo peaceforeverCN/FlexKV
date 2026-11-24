@@ -659,3 +659,376 @@ def test_admission_observer_followers_only_receive_one_owner_snapshot():
     assert connector.observe_prefetch_admissions(["different-local-queue"]) == expected
     manager.prefetch_control_async.assert_not_called()
     scatter.assert_called_once_with({}, channel=FlexKVScatterChannel.PREFETCH_ADMISSION)
+
+
+def test_prepared_prefix_owns_ids_and_shares_one_lazy_hash(monkeypatch):
+    from flexkv.common import block
+    original = block.gen_hashes
+    calls = []
+
+    def counted(*args):
+        calls.append(len(args[0]))
+        return original(*args)
+
+    monkeypatch.setattr(block, "gen_hashes", counted)
+    ids = np.arange(16, dtype=np.int64)
+    prepared = block.PreparedPrefix(ids, 4, ["salt"])
+    ids[:] = -1
+    assert prepared._sequence is None
+    assert not prepared.tokens.flags.writeable
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(prepared.sequence)
+        b = pool.submit(prepared.match, np.arange(10), 4, ["salt"])
+        entire, short = a.result(), b.result()
+    assert calls == [16]
+    assert short.num_blocks == 2
+    assert np.shares_memory(short.block_hashes, entire.block_hashes)
+    assert prepared.match(np.arange(16), 4, ["other"]) is None
+
+
+def test_early_local_offer_does_not_scatter_and_formal_request_reuses_ticket():
+    manager = _Manager(delay_admission=True)
+    scatter = Mock(side_effect=AssertionError("local offer must not scatter"))
+    connector = _connector(manager, scatter=scatter)
+    ids = np.arange(4, dtype=np.int64)
+    prefix = connector.prepare_tokenizer_prefix(ids, ["salt"])
+    connector.bind_tokenizer_prefix("r", prefix)
+    ticket = connector.start_prefetch_local("r", ids, ["salt"], prepared_prefix=prefix)
+    assert connector.prefetch_async("r", ids, namespace=["salt"]) == ticket
+    assert len(manager.admissions) == 1
+    assert manager.prefetch_control_async.call_args.kwargs["prepared_prefix"] is prefix
+    assert connector.local_prefetch_snapshot("r")["admission_state"] == "pending"
+    scatter.assert_not_called()
+    with pytest.raises(ValueError, match="identity"):
+        connector.start_prefetch_local("r", ids + 1, ["salt"])
+    connector.cancel_prefetch("r")
+
+
+def test_early_shared_sync_creates_follower_identity_without_rpc():
+    payload = {"entries": {"r": dict(ticket=7, token_ids=[1, 2, 3, 4],
+                                    namespace=["salt"], candidate_start_token=0)},
+               "ready": {"r": 0}, "states": {}}
+    manager = _Manager()
+    scatter = Mock(return_value=payload)
+    connector = _connector(manager, leader=False, scatter=scatter)
+    synced = connector.sync_early_prefetch({})
+    assert synced["entries"]["r"]["ticket"] == 7
+    assert synced["ready"] == {"r": 0}
+    assert connector.prefetch_async("r", [1, 2, 3, 4], namespace=["salt"]) == 7
+    manager.prefetch_control_async.assert_not_called()
+    assert scatter.call_count == 1
+    assert scatter.call_args.kwargs["channel"] == FlexKVScatterChannel.EARLY_PREFETCH
+
+
+def test_unavailable_prefix_probe_is_unknown_not_miss_and_empty_is_free():
+    connector = _connector(_Manager())
+    connector.kv_manager.supports_queued_cpu_prefix_probe = False
+    prefix = connector.prepare_tokenizer_prefix([1, 2, 3, 4], None)
+    hits, errors = connector.probe_tokenizer_prefix(prefix).result()
+    assert hits == [None] and errors[0]
+    assert connector.probe_tokenizer_prefixes([]).result() == ([], [])
+    connector.bind_tokenizer_prefix("r", prefix)
+    connector.release_prepared_cpu_prefix("r")
+    assert connector._prepared_prefix_for("r") is None
+
+
+def test_cpu_batch_probe_uses_a_resident_result_without_touch_or_pinning():
+    from threading import RLock
+    from flexkv.cache.cache_engine import GlobalCacheEngine
+    from flexkv.server.request import CpuPrefixProbeSpec
+
+    index = SimpleNamespace(match_prefix=Mock(return_value=SimpleNamespace(num_matched_blocks=3)))
+    engine = SimpleNamespace(
+        _cache_tree_lock=RLock(), index_accel=True, tokens_per_block=2,
+        cache_config=SimpleNamespace(enable_p2p_cpu=False, enable_cpu=True),
+        cpu_cache_engine=SimpleNamespace(index=index),
+    )
+    hashes = np.arange(4, dtype=np.int64)
+    valid = CpuPrefixProbeSpec(hashes, 1, 4, 2)
+    invalid = CpuPrefixProbeSpec(hashes, True, 4, 2)
+    empty = CpuPrefixProbeSpec(hashes, 2, 2, 2)
+    hits, errors = GlobalCacheEngine.peek_cpu_prefix_batch(engine, [valid, invalid, empty])
+    assert hits == [4, None, 0]
+    assert errors[0] is None and errors[1] and errors[2] is None
+    assert index.match_prefix.call_count == 1
+    assert index.match_prefix.call_args.args[-1] is False
+
+
+def test_formal_identity_change_retires_early_ticket_and_uses_real_path():
+    manager = _Manager(delay_admission=True)
+    connector = _connector(manager)
+    connector.start_prefetch_local("r", [1, 2, 3, 4], ["old"])
+    old_ticket = connector.local_prefetch_snapshot("r")["ticket"]
+    ticket = connector.prefetch_async("r", [1, 2, 3, 4], namespace=["new"])
+    assert ticket != old_ticket
+    assert len(manager.admissions) == 2
+    assert connector._prefetch_sessions["r"]["namespace"] == ("new",)
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_early_sync_sends_ids_once_and_does_not_resurrect_cancelled_ticket(adopt):
+    frames = []
+
+    def publish(payload, **kwargs):
+        frames.append(payload)
+        return payload
+
+    leader = _connector(_Manager(delay_admission=True), scatter=Mock(side_effect=publish))
+    follower_manager = _Manager()
+    follower = _connector(follower_manager, leader=False, scatter=Mock(side_effect=lambda *a, **kw: frames[-1]))
+    ids = np.arange(16, dtype=np.int64)
+    ticket = leader.start_prefetch_local("r", ids, ["salt"])
+    payload = {"entries": {"r": dict(ticket=ticket, token_ids=ids, namespace=("salt",),
+                                    candidate_start_token=0, tokens=16, nbytes=128)},
+               "ready": {"r": 8}, "states": {}, "wait": {"r": True}}
+    leader.sync_early_prefetch(payload)
+    first = follower.sync_early_prefetch({})
+    assert "token_ids" in frames[-1]["entries"]["r"]
+    owned_ids = first["entries"]["r"]["token_ids"]
+    leader.sync_early_prefetch(payload)
+    second = follower.sync_early_prefetch({})
+    assert "token_ids" not in frames[-1]["entries"]["r"]
+    assert second["entries"]["r"]["token_ids"] is owned_ids
+    assert second["entries"]["r"]["tokens"] == 16
+    if adopt:
+        assert follower.prefetch_async("r", ids, namespace=["salt"]) == ticket
+        follower._pending_lookups["r"] = 99
+    leader.cancel_prefetch("r")
+    leader.sync_early_prefetch(payload)
+    result = follower.sync_early_prefetch({})
+    assert result["entries"] == {} and result["ready"] == {} and result["wait"] == {}
+    assert ("r" in follower._prefetch_sessions) == adopt
+    if adopt:
+        assert follower._pending_lookups["r"] == 99
+    follower_manager.prefetch_control_async.assert_not_called()
+
+
+def test_tokenizer_object_release_never_clears_a_new_binding_or_source_lease():
+    manager = _Manager()
+    connector = _connector(manager)
+    old = connector.prepare_tokenizer_prefix([1, 2, 3, 4], ["old"])
+    new = connector.prepare_tokenizer_prefix([1, 2, 3, 4], ["new"])
+    connector.bind_tokenizer_prefix("r", old)
+    connector.bind_tokenizer_prefix("r", new)
+    manager.leases.add(9)
+    connector.release_tokenizer_prefix(old)
+    assert connector._prepared_prefix_for("r") is new
+    connector.release_tokenizer_prefix(new)
+    assert connector._prepared_prefix_for("r") is None
+    assert manager.leases == {9}
+    manager.prefetch_control_async.assert_not_called()
+
+
+def test_prefetch_attribution_peek_preserves_actual_partial_spans_until_pop():
+    connector = _connector(_Manager())
+    connector._prefetch_loaded_tokens["r"] = 6
+    connector._prefetch_loaded_spans["r"] = ((2, 8),)
+    assert connector.peek_prefetch_loaded_span("r") == (6, 2)
+    assert connector.peek_prefetch_loaded_span("r") == (6, 2)
+    assert connector.pop_prefetch_loaded_span("r") == (6, 2)
+    assert connector.peek_prefetch_loaded_span("r") == (0, None)
+
+
+def test_server_cpu_probe_negotiates_once_and_hashes_only_on_control_owner():
+    from flexkv.kvmanager import KVManager
+    from flexkv.server.control import ControlClient
+
+    submitted = Future()
+    client = SimpleNamespace(
+        control=Mock(return_value={"protocol_version": 1, "supported": True}),
+        probe_control_async=Mock(return_value=submitted),
+    )
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode = True
+    manager.dp_client = client
+    assert manager.submit_cpu_prefix_probe([]).result() == ([], [])
+    client.control.assert_not_called()
+    prefix = _connector(_Manager()).prepare_tokenizer_prefix([1, 2, 3, 4], ["salt"])
+    result = manager.submit_cpu_prefix_probe([prefix])
+    assert prefix._sequence is None
+    assert manager.supports_queued_cpu_prefix_probe
+    client.control.assert_called_once_with("cpu_prefix_probe_capabilities")
+    action = client.probe_control_async.call_args.args[0]
+    payload = client.probe_control_async.call_args.kwargs
+    commands = ControlClient._prepare_commands([(submitted, action, payload)])
+    assert commands[0][1] == "cpu_prefix_probe"
+    assert "prefixes" not in commands[0][2]
+    assert commands[0][2]["specs"][0].block_end == 2
+    assert prefix._sequence is not None
+    submitted.set_result(([4], [None]))
+    assert result.result() == ([4], [None])
+
+
+def test_old_server_cpu_probe_is_unknown_without_sending_prepared_object():
+    from flexkv.kvmanager import KVManager
+
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode = True
+    manager.dp_client = SimpleNamespace(control=Mock(side_effect=RuntimeError("unknown action")),
+                                        control_async=Mock())
+    prefix = _connector(_Manager()).prepare_tokenizer_prefix([1, 2], None)
+    assert manager.submit_cpu_prefix_probe([prefix]) is None
+    assert manager.submit_cpu_prefix_probe([prefix]) is None
+    manager.dp_client.control.assert_called_once()
+    manager.dp_client.control_async.assert_not_called()
+    assert prefix._sequence is None
+
+
+@pytest.mark.parametrize("value", [True, -1, 3, 6])
+def test_server_cpu_probe_rejects_bad_hit_geometry(value):
+    from flexkv.kvmanager import KVManager
+
+    with pytest.raises(RuntimeError, match="range"):
+        KVManager._validate_cpu_probe_result(([value], [None]), [(4, 2)])
+
+
+def test_control_owner_bounds_readonly_prepared_probe_backlog():
+    import queue
+    from threading import Lock
+    from flexkv.server.control import ControlClient
+
+    owner = ControlClient.__new__(ControlClient)
+    owner.lock, owner.commands = Lock(), queue.Queue()
+    owner.closed, owner.error = False, None
+    futures = [owner.submit("_prepared_cpu_prefix_probe", prefixes=(), swa_aware=False)
+               for _ in range(16)]
+    with pytest.raises(queue.Full):
+        owner.submit("_prepared_cpu_prefix_probe", prefixes=(), swa_aware=False)
+    futures[0].set_result(([], []))
+    owner.submit("_prepared_cpu_prefix_probe", prefixes=(), swa_aware=False)
+    assert owner._cpu_probe_inflight == 16
+
+
+def test_budget_truncated_early_job_keeps_partial_lease_for_full_formal_lookup():
+    manager = _Manager()
+    connector = _connector(manager)
+    full_ids = np.arange(8, dtype=np.int64)
+    canonical = connector.prepare_tokenizer_prefix(full_ids, None)
+    ticket = connector.start_prefetch_local("r", full_ids[:4], prepared_prefix=canonical)
+    assert connector.prefetch_async("r", full_ids) == ticket
+    assert len(manager.admissions) == 1
+    assert connector.check_prefetch_progress("r") is False
+    manager.complete_lookup()
+    assert connector.check_prefetch_progress("r") is True
+    assert connector.peek_prefetch_loaded_span("r") == (2, 2)
+
+    def accept_full_get(**kwargs):
+        assert manager.leases == {1} and manager.pins == {41}
+        assert kwargs["prepared_prefix"] is canonical
+        assert np.array_equal(kwargs["token_ids"], full_ids)
+        manager.pins.add(91)
+        return 91, np.array([True, True, True, True, False, False, False, False])
+
+    manager.get_match.side_effect = accept_full_get
+    assert connector.lookup_kv(full_ids, np.ones(8, dtype=np.bool_), rid="r") == (91, 4)
+    assert connector.peek_prefetch_loaded_span("r") == (2, 2)
+    manager.cancel_async.assert_called_once_with([41])
+    assert manager.leases == {1}
+    manager.complete_cancel()
+    assert manager.pins == {91} and not manager.leases
+    assert connector.pop_prefetch_loaded_span("r") == (2, 2)
+    connector.release_pending("r")
+    assert not manager.pins
+
+
+@pytest.mark.parametrize("late_terminal", [False, True])
+def test_soft_lookup_transfers_active_partial_and_drains_possible_late_get(late_terminal):
+    mailbox = _Mailbox()
+    manager = _Manager(delay_progress=True)
+    leader = _connector(manager, scatter=mailbox.leader)
+    follower_manager = _Manager()
+    follower_manager.get_match_with_prefetch = Mock(side_effect=AssertionError("follower RPC"))
+    follower = _connector(follower_manager, leader=False, scatter=mailbox.follower)
+
+    def accept_partial(**kwargs):
+        assert kwargs["handle"] == 1 and manager.leases == {1}
+        manager.pins.add(91)
+        return 91, np.array([True, True, True, True, False, False, False, False]), ((2, 4),)
+
+    manager.get_match_with_prefetch = Mock(side_effect=accept_partial)
+    for connector in (leader, follower):
+        connector.prefetch_async("r", np.arange(8))
+    for connector in (leader, follower):
+        assert connector.check_prefetch_progress("r") is False
+    for connector in (leader, follower):
+        assert connector.lookup_kv(np.arange(8), np.ones(8, dtype=np.bool_), rid="r") == (91, 4)
+        assert connector.peek_prefetch_loaded_span("r") == (2, 2)
+        assert "r" not in connector._prefetch_sessions
+    assert manager.leases == {1} and manager.pins == {91}
+    manager.complete_progress(terminal=late_terminal)
+    if late_terminal:
+        assert manager.leases == {1}
+        manager.complete_lookup()
+        manager.cancel_async.assert_called_once_with([41])
+        assert manager.pins == {41, 91} and manager.leases == {1}
+        manager.complete_cancel()
+    else:
+        manager.get_match_async.assert_not_called()
+    assert manager.pins == {91} and not manager.leases
+    follower_manager.get_match_with_prefetch.assert_not_called()
+    assert not mailbox.messages
+    assert mailbox.channels == [FlexKVScatterChannel.PREFETCH_START,
+                                FlexKVScatterChannel.PREFETCH_PROGRESS, FlexKVScatterChannel.LOOKUP]
+    for connector in (leader, follower):
+        connector.release_pending("r")
+    assert not manager.pins
+
+
+@pytest.mark.parametrize("namespace,leased,expected", [
+    (["tenant"], True, ((2, 4), (6, 8))),
+    (["other"], True, ()),
+    (["tenant"], False, ()),
+])
+def test_owner_soft_get_counts_only_real_masked_committed_pages(namespace, leased, expected):
+    from flexkv.kvtask import KVTaskEngine
+
+    handle = "owned"
+    context = SimpleNamespace(tokens=np.arange(8), namespace=["tenant"], client_id=0)
+    snapshot = SimpleNamespace(lease_valid=leased, l3_loaded_spans=((2, 8),))
+    coordinator = SimpleNamespace(sessions={handle: SimpleNamespace(context=context)},
+                                  stop=Mock(return_value=snapshot), snapshot=Mock(return_value=snapshot),
+                                  release=Mock())
+    mask = np.array([False, False, True, True, False, False, True, True])
+    engine = SimpleNamespace(_runtime=None, _prefetch=coordinator,
+                             cache_config=SimpleNamespace(tokens_per_block=2),
+                             get_match=Mock(return_value=(17, mask)))
+    task_id, matched, spans = KVTaskEngine.get_match_with_prefetch(
+        engine, np.arange(8), handle, namespace=namespace,
+    )
+    assert task_id == 17 and matched is mask and spans == expected
+    coordinator.stop.assert_called_once_with(handle, "lookup")
+    assert engine.get_match.call_args.kwargs["cpu_only"] is True
+    coordinator.release.assert_not_called()
+
+
+def test_owner_soft_get_rejects_other_client_before_mutation():
+    from flexkv.kvtask import KVTaskEngine
+
+    coordinator = SimpleNamespace(sessions={"h": SimpleNamespace(context=SimpleNamespace(client_id=7))},
+                                  stop=Mock(), release=Mock())
+    engine = SimpleNamespace(_runtime=None, _prefetch=coordinator, get_match=Mock())
+    with pytest.raises(ValueError, match="another client"):
+        KVTaskEngine.get_match_with_prefetch(engine, np.arange(4), "h", dp_client_id=0)
+    coordinator.stop.assert_not_called()
+    engine.get_match.assert_not_called()
+
+
+def test_old_ticket_cancel_cannot_remove_new_rid_binding_or_held_get():
+    manager = _Manager(delay_admission=True)
+    connector = _connector(manager)
+    old_ticket = connector.start_prefetch_local("r", np.arange(4), ["old"])
+    connector.cancel_prefetch("r", ticket=old_ticket)
+    new = connector.prepare_tokenizer_prefix(np.arange(4) + 10, ["new"])
+    connector.bind_tokenizer_prefix("r", new)
+    ticket = connector.start_prefetch_local("r", new.tokens, ["new"], prepared_prefix=new)
+    connector._pending_lookups["r"] = 91
+    manager.pins.add(91)
+    assert connector.cancel_prefetch("r", ticket=old_ticket) is False
+    assert connector._prefetch_sessions["r"]["ticket"] == ticket
+    assert connector._prepared_prefix_for("r") is new
+    assert connector._pending_lookups["r"] == 91 and manager.pins == {91}
+    manager.cancel.assert_not_called()
+    manager.admit(1)
+    connector.cancel_prefetch("r", ticket=ticket)
+    manager.admit(2)
+    assert not manager.leases and not manager.pins

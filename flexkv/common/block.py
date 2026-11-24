@@ -1,6 +1,9 @@
+from copy import copy
 from dataclasses import dataclass, field
+from threading import Lock
 from enum import Enum, auto
 from typing import List, NewType, Optional
+import uuid
 
 import numpy as np
 import torch
@@ -108,3 +111,104 @@ class SequenceMeta:
         assert self.block_hashes.size == self.num_blocks
         assert self.block_hashes.itemsize == get_hash_size()
         self._has_hashes = True
+
+
+class PreparedPrefix:
+    """Owned immutable IDs with one namespace-seeded lazy hash chain."""
+
+    def __init__(self, token_ids, tokens_per_block, namespace=None):
+        if isinstance(tokens_per_block, bool) or not isinstance(tokens_per_block, int) or tokens_per_block <= 0:
+            raise ValueError("tokens_per_block must be a positive integer")
+        self.tokens = np.array(token_ids, dtype=np.int64, copy=True, order="C")
+        if self.tokens.ndim != 1:
+            raise ValueError("prefix token_ids must be one-dimensional")
+        self.tokens.setflags(write=False)
+        self.tokens_per_block = tokens_per_block
+        self.namespace = tuple(namespace or ())
+        if any(not isinstance(part, str) for part in self.namespace):
+            raise ValueError("namespace components must be strings")
+        self._sequence = None
+        self._hash_lock = Lock()
+        self._remote_observations = {}
+        self.transport_id = uuid.uuid4().hex
+
+    def __getstate__(self):
+        sequence = self.sequence()
+        return self.tokens, self.tokens_per_block, self.namespace, sequence, self.transport_id
+
+    def __setstate__(self, state):
+        tokens, page_size, namespace, sequence, transport_id = state
+        self.__init__(tokens, page_size, namespace)
+        if (not isinstance(transport_id, str) or len(transport_id) != 32
+                or any(c not in "0123456789abcdef" for c in transport_id)):
+            raise ValueError("Invalid prepared prefix transport identity")
+        self.transport_id = transport_id
+        if (not isinstance(sequence, SequenceMeta)
+                or sequence.tokens_per_block != page_size
+                or tuple(sequence._namespace or ()) != self.namespace
+                or not np.array_equal(sequence.token_ids, self.tokens)
+                or sequence.block_hashes.ndim != 1
+                or len(sequence.block_hashes) != len(self.tokens) // page_size
+                or sequence.block_hashes.dtype not in (np.dtype(np.uint64), np.dtype(np.int64))):
+            raise ValueError("Invalid prepared prefix transport state")
+        self._sequence = copy(sequence)
+        self._sequence.token_ids = self.tokens
+        self._sequence.block_hashes = sequence.block_hashes.copy()
+        self._sequence.block_hashes.setflags(write=False)
+        self._sequence._has_hashes = True
+
+    def remote_observation(self, swa_aware):
+        with self._hash_lock:
+            return self._remote_observations.get(swa_aware)
+
+    def record_remote_observation(self, swa_aware, value):
+        with self._hash_lock:
+            previous = self._remote_observations.get(swa_aware)
+            if previous is None or value[0] >= previous[0]:
+                self._remote_observations[swa_aware] = value
+
+    def sequence(self):
+        with self._hash_lock:
+            if self._sequence is None:
+                self._sequence = SequenceMeta(self.tokens, self.tokens_per_block, self.namespace)
+                self._sequence.block_hashes.setflags(write=False)
+            return self._sequence
+
+    def covers(self, token_ids, tokens_per_block, namespace):
+        if tokens_per_block != self.tokens_per_block or tuple(namespace or ()) != self.namespace:
+            return False
+        ids = np.asarray(token_ids)
+        if ids.ndim != 1:
+            return False
+        end = len(ids) // self.tokens_per_block * self.tokens_per_block
+        return end <= len(self.tokens) and np.array_equal(self.tokens[:end], ids[:end])
+
+    def match(self, token_ids, tokens_per_block, namespace):
+        if not self.covers(token_ids, tokens_per_block, namespace):
+            return None
+        end = len(token_ids) // self.tokens_per_block * self.tokens_per_block
+        sequence = self.sequence()
+        if end == len(self.tokens):
+            return sequence
+        prefix = copy(sequence)
+        prefix.token_ids = sequence.token_ids[:end]
+        prefix.block_hashes = sequence.block_hashes[:end // self.tokens_per_block]
+        return prefix
+
+    def for_cpu_probe(self, length):
+        if isinstance(length, bool) or not isinstance(length, int) or not 0 <= length <= len(self.tokens):
+            raise ValueError("CPU probe length outside prepared prefix")
+        return _PreparedPrefixProbe(self, length)
+
+
+@dataclass(frozen=True)
+class _PreparedPrefixProbe:
+    prefix: PreparedPrefix
+    length: int
+
+    @property
+    def tokens_per_block(self):
+        return self.prefix.tokens_per_block
+
+    def sequence(self):
+        return self.prefix.match(self.prefix.tokens[:self.length], self.tokens_per_block, self.prefix.namespace)

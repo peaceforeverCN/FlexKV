@@ -75,14 +75,32 @@ class KVDPClient:
                 self._control_owner = owner
         return owner.submit(action, **payload)
 
+    def probe_control_async(self, action, **payload):
+        """Isolate read-only probe transport/hash work from foreground control."""
+        from flexkv.server.control import ControlClient
+        with self._control_owner_lock:
+            owner = getattr(self, "_probe_control_owner", None)
+            if owner is None:
+                owner = ControlClient(self.server_recv_port, self.dp_client_id)
+                self._probe_control_owner = owner
+        return owner.submit(action, **payload)
+
     def control(self, action, **payload):
         """Synchronous compatibility API backed by the isolated control owner."""
         return self.control_async(action, **payload).result(timeout=30)
 
     def close_control(self):
-        owner = getattr(self, "_control_owner", None)
-        if owner is not None:
-            owner.close()
+        failure = None
+        for name in ("_control_owner", "_probe_control_owner"):
+            owner = getattr(self, name, None)
+            if owner is not None:
+                try:
+                    owner.close()
+                except Exception as exc:
+                    if failure is None:
+                        failure = exc
+        if failure is not None:
+            raise failure
 
     def _get_task_id(self) -> int:
         with self._task_id_lock:
@@ -267,6 +285,14 @@ class KVDPClient:
         return self.control_async(
             "get_match", token_ids=token_ids, token_mask=token_mask,
             cpu_only=cpu_only, namespace=namespace, swa_aware=swa_aware,
+            task_id=self._get_task_id(),
+        )
+
+    def get_match_with_prefetch_async(self, token_ids, handle, token_mask=None, namespace=None,
+                                      swa_aware=False):
+        return self.control_async(
+            "get_match_with_prefetch", token_ids=token_ids, handle=handle,
+            token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
             task_id=self._get_task_id(),
         )
 

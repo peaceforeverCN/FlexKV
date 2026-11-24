@@ -84,7 +84,7 @@ class PrefetchCoordinator:
         self.accepting = True
         freeze_policies()
 
-    def start(self, tokens, options=None, namespace=None, client_id=0):
+    def start(self, tokens, options=None, namespace=None, client_id=0, *, prepared_prefix=None):
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
@@ -96,7 +96,10 @@ class PrefetchCoordinator:
         handle = PrefetchHandle(self.epoch, self._next_id)
         self._next_id += 1
         now = self.clock()
-        context = self.backend.begin(tokens, namespace, client_id, options)
+        context = self.backend.begin(
+            tokens, namespace, client_id, options,
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+        )
         n = max(0, len(tokens) - options.candidate_start_token)
         deadline = now + options.budget(n) if options.policy == "timeout" else None
         self.sessions[handle] = Session(handle, options, now, deadline, context)

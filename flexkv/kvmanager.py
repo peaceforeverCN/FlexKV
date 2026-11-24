@@ -16,6 +16,7 @@
 import os
 import subprocess
 from concurrent.futures import Future
+from threading import Lock
 from typing import Optional, Tuple, List, Dict, Union, Iterable, Sequence
 import time
 
@@ -245,6 +246,7 @@ class KVManager:
                   cpu_only: bool = False,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
+                  prepared_prefix=None,
                   ) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -271,15 +273,32 @@ class KVManager:
                 dp_client_id=self.dp_client_id,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             )
         return task_id, mask
+
+    def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
+                               swa_aware=False, prepared_prefix=None):
+        if isinstance(token_ids, torch.Tensor):
+            token_ids = token_ids.numpy()
+        if isinstance(token_mask, torch.Tensor):
+            token_mask = token_mask.numpy()
+        if self.server_client_mode:
+            return self.dp_client.get_match_with_prefetch_async(
+                token_ids, handle, token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
+            ).result(timeout=30)
+        return self.kv_task_engine.get_match_with_prefetch(
+            token_ids=token_ids, handle=handle, token_mask=token_mask, namespace=namespace,
+            swa_aware=swa_aware, dp_client_id=self.dp_client_id,
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+        )
 
     def get_match_async(self,
                         token_ids: Union[torch.Tensor, np.ndarray],
                         token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
                         cpu_only: bool = False,
                         namespace: Optional[List[str]] = None,
-                        swa_aware: bool = False) -> Future:
+                        swa_aware: bool = False, prepared_prefix=None) -> Future:
         """Reserve an ordinary held GET on the existing state owner.
 
         Inputs must remain immutable until completion. Consume the eventual
@@ -302,6 +321,8 @@ class KVManager:
                 namespace=namespace, swa_aware=swa_aware,
                 dp_client_id=self.dp_client_id,
             )
+            if prepared_prefix is not None:
+                kwargs["prepared_prefix"] = prepared_prefix
             runtime = getattr(engine, "_runtime", None)
             if runtime is not None:
                 return runtime.submit(engine.get_match, **kwargs)
@@ -436,6 +457,7 @@ class KVManager:
     def prefetch_control_async(self, action: str, **payload):
         """Submit to the existing state owner; never move tree work to IPC threads."""
         if self.server_client_mode:
+            payload.pop("prepared_prefix", None)
             return self.dp_client.control_async(action, **payload)
         engine = self.kv_task_engine
         runtime = engine._runtime
@@ -452,6 +474,85 @@ class KVManager:
         if action == "drained":
             return runtime.submit(lambda: engine._prefetch.drained)
         raise ValueError(f"unknown native prefetch action: {action}")
+
+    @property
+    def supports_queued_cpu_prefix_probe(self):
+        if not self.server_client_mode:
+            return self.kv_task_engine.supports_queued_cpu_prefix_probe
+        lock = self.__dict__.setdefault("_cpu_probe_capability_lock", Lock())
+        with lock:
+            if "_cpu_probe_supported" not in self.__dict__:
+                try:
+                    caps = self.dp_client.control("cpu_prefix_probe_capabilities")
+                    supported = (isinstance(caps, dict) and caps.get("protocol_version") == 1
+                                 and caps.get("supported") is True)
+                except (RuntimeError, TimeoutError):
+                    supported = False
+                self._cpu_probe_supported = supported
+            return self._cpu_probe_supported
+
+    @staticmethod
+    def _validate_cpu_probe_result(result, lengths):
+        if not isinstance(result, (list, tuple)) or len(result) != 2:
+            raise RuntimeError("malformed CPU probe response")
+        hits, errors = result
+        if (not isinstance(hits, (list, tuple)) or not isinstance(errors, (list, tuple))
+                or len(hits) != len(lengths) or len(errors) != len(lengths)):
+            raise RuntimeError("CPU probe result count mismatch")
+        for hit, error, (length, page_size) in zip(hits, errors, lengths):
+            if error is not None:
+                if not isinstance(error, str):
+                    raise RuntimeError("malformed CPU probe error")
+            elif (isinstance(hit, bool) or not isinstance(hit, int)
+                  or not 0 <= hit <= length or hit % page_size):
+                raise RuntimeError("CPU probe hit outside requested range")
+        return list(hits), list(errors)
+
+    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware=False):
+        from queue import Full
+        prefixes = tuple(prefixes)
+        if len(prefixes) > 1024:
+            raise ValueError("CPU probe batch exceeds limit")
+        if not prefixes:
+            future = Future()
+            future.set_result(([], []))
+            return future
+        if not self.supports_queued_cpu_prefix_probe:
+            return None
+        if not self.server_client_mode:
+            return self.kv_task_engine.submit_cpu_prefix_probe(prefixes, swa_aware=swa_aware)
+        try:
+            submitted = self.dp_client.probe_control_async(
+                "_prepared_cpu_prefix_probe", prefixes=prefixes, swa_aware=swa_aware,
+            )
+        except Full:
+            return None
+        target = Future()
+        target.set_running_or_notify_cancel()
+        lengths = [(len(prefix.tokens) if hasattr(prefix, "tokens") else prefix.length,
+                    prefix.tokens_per_block) for prefix in prefixes]
+
+        def completed(future):
+            try:
+                target.set_result(self._validate_cpu_probe_result(future.result(), lengths))
+            except Exception as exc:
+                target.set_exception(exc)
+
+        submitted.add_done_callback(completed)
+        return target
+
+    def peek_cpu_prefix_batch(self, specs):
+        specs = tuple(specs)
+        if not specs:
+            return [], []
+        if self.server_client_mode:
+            if not self.supports_queued_cpu_prefix_probe:
+                raise NotImplementedError("server CPU prefix probes unavailable")
+            result = self.dp_client.probe_control_async("cpu_prefix_probe", specs=specs).result(timeout=30)
+            lengths = [((spec.block_end - spec.block_start) * spec.tokens_per_block,
+                        spec.tokens_per_block) for spec in specs]
+            return self._validate_cpu_probe_result(result, lengths)
+        return self.kv_task_engine.peek_cpu_prefix_batch(specs)
 
     def prefetch_capabilities(self) -> PrefetchCapabilities:
         if self.server_client_mode:

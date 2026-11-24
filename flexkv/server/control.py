@@ -52,8 +52,40 @@ class ControlClient:
         with self.lock:
             if self.closed or self.error is not None:
                 raise RuntimeError("control owner is closed or failed") from self.error
+            if action == "_prepared_cpu_prefix_probe":
+                if getattr(self, "_cpu_probe_inflight", 0) >= 16:
+                    raise queue.Full
+                self._cpu_probe_inflight = getattr(self, "_cpu_probe_inflight", 0) + 1
+                future.add_done_callback(self._retire_cpu_probe)
             self.commands.put_nowait((future, action, payload))
         return future
+
+    def _retire_cpu_probe(self, future):
+        with self.lock:
+            self._cpu_probe_inflight -= 1
+
+    @staticmethod
+    def _prepare_commands(commands):
+        from flexkv.server.request import CpuPrefixProbeSpec
+        prepared = []
+        for future, action, payload in commands:
+            try:
+                if action == "_prepared_cpu_prefix_probe":
+                    prefixes = payload["prefixes"]
+                    if len(prefixes) > 1024:
+                        raise ValueError("CPU probe batch exceeds limit")
+                    specs = []
+                    for prefix in prefixes:
+                        sequence = prefix.sequence()
+                        specs.append(CpuPrefixProbeSpec(
+                            sequence.block_hashes, 0, sequence.num_blocks,
+                            prefix.tokens_per_block, payload["swa_aware"],
+                        ))
+                    action, payload = "cpu_prefix_probe", {"specs": specs}
+                prepared.append((future, action, payload))
+            except Exception as exc:
+                future.set_exception(exc)
+        return prepared
 
     def close(self):
         with self.lock:
@@ -90,6 +122,9 @@ class ControlClient:
                         current.append(self.commands.get_nowait())
                     except queue.Empty:
                         break
+                current = self._prepare_commands(current)
+                if not current:
+                    continue
                 sequence += 1
                 send.send_pyobj(ControlRequest(
                     self.client_id, reply_port, "batch",

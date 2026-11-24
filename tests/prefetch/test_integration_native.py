@@ -140,7 +140,17 @@ def engine():
     e._update_tasks = lambda timeout=0: None
     e._wait_impl = lambda *args, **kwargs: {}  # a legacy request remains running
     e._prefetch_options = PrefetchOptions()
-    e._prefetch = PrefetchCoordinator(Backend(), clock=Clock())
+
+    class PreparedBackend(Backend):
+        def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
+            context = type("Context", (), {})()
+            context.tokens = tokens
+            context.namespace = namespace
+            context.client_id = client_id
+            context.prepared_prefix = prepared_prefix
+            return context
+
+    e._prefetch = PrefetchCoordinator(PreparedBackend(), clock=Clock())
     e._runtime = TaskRuntime(e)
     e._runtime.start()
     yield e
@@ -206,7 +216,22 @@ def test_invalid_runtime_limit_rejected_before_allocation(monkeypatch, field, va
 
 
 def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path):
+    from flexkv.cache.cache_engine import CacheEngineAccel, GlobalCacheEngine
+    from flexkv.common.block import PreparedPrefix, SequenceMeta
+    from flexkv.common.transfer import DeviceType
+    from flexkv.server.request import CpuPrefixProbeSpec
+
     address = "ipc://" + str(tmp_path / "server")
+    cpu = CacheEngineAccel(DeviceType.CPU, 16, 2, 0.1)
+    probe_ids = np.arange(8, dtype=np.int64)
+    cpu.insert(SequenceMeta(probe_ids, 2, ["probe"]), np.arange(4, dtype=np.int64))
+    cache = GlobalCacheEngine.__new__(GlobalCacheEngine)
+    cache._cache_tree_lock = threading.RLock()
+    cache.index_accel, cache.tokens_per_block = True, 2
+    cache.cache_config = CacheConfig(tokens_per_block=2)
+    cache.cpu_cache_engine = cpu
+    cache.swa_op_constructor = NS(enabled=False)
+    engine.cache_engine, engine.cache_config = cache, cache.cache_config
     engine._runtime.call(lambda: setattr(engine._prefetch.backend, "target", 0))
     ready, stop = threading.Event(), threading.Event()
     errors = []
@@ -261,13 +286,52 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         )
         assert time.monotonic() - before < 2
         assert server._pending_waits and not legacy_responses
+        manager = KVManager.__new__(KVManager)
+        manager.server_client_mode, manager.dp_client = True, client
+        assert manager.submit_cpu_prefix_probe([]).result() == ([], [])
+        assert manager.supports_queued_cpu_prefix_probe
+        prepared = PreparedPrefix(probe_ids, 2, ["probe"])
+        assert manager.submit_cpu_prefix_probe([prepared]).result(timeout=2) == ([8], [None])
+        hashes = prepared.sequence().block_hashes
+        hits, probe_errors = manager.peek_cpu_prefix_batch([
+            CpuPrefixProbeSpec(hashes, 0, 4, 2),
+            CpuPrefixProbeSpec(hashes, True, 4, 2),
+        ])
+        assert hits == [8, None] and probe_errors[0] is None and probe_errors[1]
+        assert cpu.match(SequenceMeta(probe_ids, 2, ["probe"])).num_matched_blocks == 4
+        early = client.control(
+            "start_report", token_ids=probe_ids, namespace=["probe"],
+            prepared_prefix=prepared, options=PrefetchOptions(policy="best_effort"),
+        )
+        assert early.state == "admitted" and early.handle is not None
+        early_context = engine._runtime.call(
+            lambda: engine._prefetch.sessions[early.handle].context
+        )
+        assert early_context.prepared_prefix is not prepared
+        assert early_context.prepared_prefix.covers(probe_ids, 2, ["probe"])
+        assert not early_context.prepared_prefix.tokens.flags.writeable
+        assert not early_context.prepared_prefix.sequence().block_hashes.flags.writeable
+        client.control("release", handle=early.handle)
+        early_context.prepared_prefix.record_remote_observation(False, (4, 0, 4, ()))
+        retry = client.control(
+            "start_report", token_ids=probe_ids[:4], namespace=["probe"],
+            prepared_prefix=prepared, options=PrefetchOptions(policy="best_effort"),
+        )
+        retry_context = engine._runtime.call(
+            lambda: engine._prefetch.sessions[retry.handle].context
+        )
+        assert retry_context.prepared_prefix is early_context.prepared_prefix
+        assert retry_context.prepared_prefix.remote_observation(False) == (4, 0, 4, ())
+        client.control("release", handle=retry.handle)
         with ThreadPoolExecutor(max_workers=8) as pool:
             caps = list(
                 pool.map(lambda _: client.control("capabilities"), range(32))
             )
         assert all(c.protocol_version == 1 for c in caps)
-        assert len(server._control_replies) == 1
+        assert len(server._control_replies) == 2
         assert client._control_owner.thread.is_alive()
+        assert client._probe_control_owner.thread.is_alive()
+        assert client._control_owner is not client._probe_control_owner
         h = client.control(
             "start",
             token_ids=np.arange(32, dtype=np.int64),
@@ -288,19 +352,52 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         assert rejected.state == "capacity_rejected" and rejected.handle is None
         with pytest.raises(RuntimeError, match="another client"):
             other.control("release", handle=admitted.handle)
+        gate, entered = threading.Event(), threading.Event()
+
+        def hold_probe_owner():
+            entered.set()
+            assert gate.wait(5)
+
+        blocked = engine._runtime.submit(hold_probe_owner)
+        assert entered.wait(2)
+        late_prefix = PreparedPrefix(probe_ids, 2, ["probe"])
+        receipt = manager.submit_cpu_prefix_probe([late_prefix])
+        late_release = client.control_async("release", handle=admitted.handle)
+        try:
+            local = queued_connector(manager)
+            local.bind_tokenizer_prefix("late", late_prefix)
+            local.release_tokenizer_prefix(late_prefix)
+            assert local._prepared_prefix_for("late") is None
+            assert not receipt.done() and not late_release.done()
+            assert admitted.handle in engine._prefetch.sessions
+            assert receipt.cancel() is False
+        finally:
+            gate.set()
+        blocked.result(timeout=2)
+        assert receipt.result(timeout=2) == ([8], [None])
+        assert late_release.result(timeout=2) is None
         client.control("release", handle=admitted.handle)
         assert not legacy_responses
     finally:
-        client.close_control()
-        other.close_control()
-        assert not client._control_owner.thread.is_alive()
-        assert not other._control_owner.thread.is_alive()
-        assert not server._control_replies
-        stop.set()
-        worker.join(2)
-        send.close(0)
-        ctx.term()
-    server.kv_task_engine = NS(shutdown=lambda: None)  # fixture owns runtime teardown
+        try:
+            client.close_control()
+        finally:
+            try:
+                other.close_control()
+            finally:
+                stop.set()
+                worker.join(2)
+                send.close(0)
+                if worker.is_alive():
+                    ctx.destroy(linger=0)
+                else:
+                    ctx.term()
+                server.kv_task_engine = NS(shutdown=lambda: None)
+    for peer in (client, other):
+        for name in ("_control_owner", "_probe_control_owner"):
+            owner = getattr(peer, name, None)
+            assert owner is None or not owner.thread.is_alive()
+    assert not server._control_replies
     assert not worker.is_alive() and not errors
 
 
@@ -392,6 +489,7 @@ def test_user_configuration_propagates_prefetch_limits(monkeypatch):
 @pytest.mark.parametrize("namespace", [None, ["tenant-a"], ["tenant-b", "adapter"]])
 def test_connector_forwards_namespace_to_chunked_session(namespace):
     c = FlexKVConnector.__new__(FlexKVConnector)
+    c.page_size = 2
     c._prefetch_enabled = c._chunked_prefetch = True
     c._chunked_prefetch_options = PrefetchOptions(policy="best_effort")
     c._prefetch_sessions, c._prefetch_result_sessions = {}, {}
@@ -411,6 +509,7 @@ def test_connector_forwards_namespace_to_chunked_session(namespace):
 
 def queued_connector(manager):
     c = FlexKVConnector.__new__(FlexKVConnector)
+    c.page_size = 2
     c._prefetch_enabled = c._chunked_prefetch = c._queued_prefetch = True
     c._chunked_prefetch_options = PrefetchOptions(policy="timeout")
     c._prefetch_sessions, c._prefetch_result_sessions = {}, {}

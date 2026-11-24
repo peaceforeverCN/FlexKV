@@ -164,6 +164,127 @@ def _check_admission_observation(comm):
     comm.barrier()
 
 
+def _check_prefix_and_early_frames(comm):
+    from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchHandle, PrefetchOptions
+
+    class RecordingSync:
+        def __init__(self):
+            self.is_sync_leader = comm.is_sync_leader
+            self.needs_sync = comm.needs_sync
+            self.frames = []
+
+        def scatter(self, payload, **kwargs):
+            if self.is_sync_leader:
+                self.frames.append((kwargs["channel"], pickle.dumps(payload)))
+            return comm.scatter(payload, **kwargs)
+
+    class ForbiddenManager:
+        def __getattr__(self, name):
+            raise AssertionError("a follower accessed its KV manager: " + name)
+
+    class PrefetchManager:
+        supports_queued_cpu_prefix_probe = True
+
+        def __init__(self):
+            self.counter = 0
+            self.released = []
+            self.late = None
+
+        def submit_cpu_prefix_probe(self, prefixes, **kwargs):
+            future = Future()
+            hits = [prefix.sequence().num_blocks * prefix.tokens_per_block for prefix in prefixes]
+            future.set_result((hits, [None] * len(hits)))
+            return future
+
+        def prefetch_control_async(self, action, **payload):
+            future = Future()
+            if action == "release":
+                self.released.append(payload["handle"])
+                future.set_result(None)
+                return future
+            assert action == "start_report"
+            handle = PrefetchHandle("early-smoke", self.counter)
+            self.counter += 1
+            if payload.get("namespace") == ["late"]:
+                self.late = (future, handle)
+            else:
+                future.set_result(PrefetchAdmissionResult("admitted", handle))
+            return future
+
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = 2
+    connector._sync_ctx = RecordingSync()
+    connector._prefetch_enabled = connector._queued_prefetch = connector._chunked_prefetch = True
+    connector._admission_observation = True
+    connector._chunked_prefetch_options = PrefetchOptions(policy="timeout")
+    connector._swa_kv_pool = None
+    connector.kv_manager = PrefetchManager() if comm.is_sync_leader else ForbiddenManager()
+    for name in ("_prefetch_sessions", "_prefetch_admissions", "_prefetch_result_sessions",
+                 "_prepared_lookups", "_prefetch_loaded_tokens", "_prefetch_loaded_spans",
+                 "_pending_lookups", "_pending_lookup_contexts"):
+        setattr(connector, name, {})
+    connector._log_cache_op = lambda *args, **kwargs: None
+    full_ids = np.arange(8, dtype=np.int64)
+    local_queue = ["r"] if comm.is_sync_leader else [str(comm.world_rank)] * (comm.world_rank + 1)
+    local_probe = None
+    if comm.is_sync_leader:
+        local_probe = connector.submit_cpu_prefix_probe([("r", full_ids, None)]).result()
+        prefix = connector._prepared_prefix_for("r")
+        ticket = connector.start_prefetch_local("r", full_ids[:4], prepared_prefix=prefix)
+        assert ticket == 0 and not connector._sync_ctx.frames
+        connector._prefetch_sessions["r"]["progress"] = SimpleNamespace(
+            terminal=True, lease_valid=True, reusable_prefix_end_token=4,
+            l3_loaded_spans=((0, 4),), planned_end_token=4,
+        )
+    else:
+        assert connector.submit_cpu_prefix_probe([(key, full_ids, None) for key in local_queue]) is None
+    probe = connector.sync_cpu_prefix_probe(
+        {"hits": local_probe[0], "errors": local_probe[1]} if comm.is_sync_leader else {"local_queue": local_queue}
+    )
+    assert probe == {"hits": [8], "errors": [None]}
+    payload = {"entries": {}, "ready": {}, "states": {}}
+    if comm.is_sync_leader:
+        payload["entries"]["r"] = dict(ticket=0, token_ids=full_ids[:4], namespace=None,
+                                         candidate_start_token=0, tokens=4, nbytes=32)
+        payload["ready"]["r"] = 4
+        payload["states"]["r"] = connector.local_prefetch_snapshot("r")
+    for _ in range(2):
+        result = connector.sync_early_prefetch(payload)
+        assert result["entries"]["r"]["ticket"] == 0
+        assert len(result["entries"]["r"]["token_ids"]) == 4
+        assert result["ready"] == {"r": 4}
+        assert result["states"]["r"]["metadata_done"]
+        assert connector._prefetch_sessions["r"]["namespace"] is None
+    if comm.is_sync_leader:
+        frames = [data for channel, data in connector._sync_ctx.frames if channel == FlexKVScatterChannel.EARLY_PREFETCH]
+        assert "token_ids" in pickle.loads(frames[0])["entries"]["r"]
+        assert "token_ids" not in pickle.loads(frames[1])["entries"]["r"]
+        assert len(frames[1]) < len(frames[0])
+    assert connector.prefetch_async("r", full_ids) == 0
+    connector._pending_lookups["r"] = 77
+    late = {"entries": {}, "ready": {}, "states": {}}
+    if comm.is_sync_leader:
+        ticket = connector.start_prefetch_local("late", full_ids[:4], namespace=["late"])
+        late["entries"]["late"] = dict(ticket=ticket, token_ids=full_ids[:4], namespace=("late",),
+                                            candidate_start_token=0, tokens=4, nbytes=32)
+        late["ready"]["late"] = 0
+    assert "late" in connector.sync_early_prefetch(late)["entries"]
+    assert connector._pending_lookups["r"] == 77
+    if comm.is_sync_leader:
+        frame_count = len(connector._sync_ctx.frames)
+        connector.cancel_prefetch("late")
+        future, handle = connector.kv_manager.late
+        future.set_result(PrefetchAdmissionResult("admitted", handle))
+        assert connector.kv_manager.released == [handle]
+        assert len(connector._sync_ctx.frames) == frame_count
+    removed = connector.sync_early_prefetch(late)
+    assert removed["entries"] == {} and removed["ready"] == {}
+    assert "late" not in connector._prefetch_sessions
+    assert connector._prefetch_sessions["r"]["early"] is False
+    assert connector._pending_lookups["r"] == 77
+    comm.barrier()
+
+
 def main() -> None:
     dist.init_process_group(backend="gloo", timeout=timedelta(seconds=60))
     rank = int(os.environ["RANK"])
@@ -175,6 +296,8 @@ def main() -> None:
     _check_control_frames(comm)
     _check_admission_observation(comm)
     _check_admission_observation(_make_comm(rank, world_size, "cp"))
+    _check_prefix_and_early_frames(comm)
+    _check_prefix_and_early_frames(_make_comm(rank, world_size, "cp"))
 
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1

@@ -397,6 +397,7 @@ class KVTaskManager:
                         temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
                         namespace: Optional[List[str]] = None,
                         swa_aware: bool = False,
+                        prepared_sequence=None,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -415,7 +416,8 @@ class KVTaskManager:
             dp_client_id=dp_client_id,
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
-            swa_aware=swa_aware)
+            swa_aware=swa_aware,
+            **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.GET,
@@ -1259,22 +1261,58 @@ class KVTaskEngine(KVTaskManager):
             raise RuntimeError("chunked prefetch is not enabled")
         return PrefetchCapabilities(partial_swa_checkpoints=True, admission_observation=True)
 
+    def _canonical_prepared_prefix(self, prefix, client_id):
+        from flexkv.common.block import PreparedPrefix
+
+        if prefix is None:
+            return None
+        if not isinstance(prefix, PreparedPrefix):
+            raise ValueError("Invalid prepared prefix")
+        now = time.monotonic()
+        records = getattr(self, "_prepared_prefix_records", None)
+        if records is None:
+            records = self._prepared_prefix_records = OrderedDict()
+        for key, (_, timestamp) in tuple(records.items()):
+            if now - timestamp >= 30:
+                del records[key]
+        key = client_id, prefix.transport_id
+        prior = records.pop(key, None)
+        if prior is not None:
+            canonical = prior[0]
+            if (canonical.tokens_per_block != prefix.tokens_per_block
+                    or canonical.namespace != prefix.namespace
+                    or not np.array_equal(canonical.tokens, prefix.tokens)):
+                raise ValueError("Prepared prefix identity changed")
+        else:
+            canonical = prefix
+        records[key] = canonical, now
+        while len(records) > 64:
+            records.popitem(last=False)
+        return canonical
+
     @on_runtime
     def start_prefetch(
         self, token_ids: np.ndarray, options: Optional[PrefetchOptions] = None,
-        namespace: Optional[List[str]] = None, dp_client_id: int = 0,
+        namespace: Optional[List[str]] = None, dp_client_id: int = 0, *, prepared_prefix=None,
     ) -> PrefetchHandle:
         self.prefetch_capabilities()
         if self._runtime is None:
             raise RuntimeError("start the task engine before submitting prefetch")
-        return self._prefetch.start(token_ids, options or self._prefetch_options, namespace, dp_client_id)
+        prepared_prefix = self._canonical_prepared_prefix(prepared_prefix, dp_client_id)
+        return self._prefetch.start(
+            token_ids, options or self._prefetch_options, namespace, dp_client_id,
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+        )
 
     @on_runtime
-    def start_prefetch_report(self, token_ids, options=None, namespace=None, dp_client_id=0):
+    def start_prefetch_report(self, token_ids, options=None, namespace=None, dp_client_id=0, *, prepared_prefix=None):
         from flexkv.prefetch.types import (PrefetchAdmissionResult, PrefetchAdmissionClosed,
                                           PrefetchSessionCapacityExhausted)
         try:
-            handle = self.start_prefetch(token_ids, options, namespace, dp_client_id)
+            handle = self.start_prefetch(
+                token_ids, options, namespace, dp_client_id,
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+            )
         except PrefetchSessionCapacityExhausted:
             return PrefetchAdmissionResult("capacity_rejected")
         except PrefetchAdmissionClosed:
@@ -1501,6 +1539,45 @@ class KVTaskEngine(KVTaskManager):
             flexkv_logger.debug(f"sync prefetch task {prefetch_task_id} cost {(end_time - start_time) * 1000} ms")
 
     @on_runtime
+    def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
+                               swa_aware=False, dp_client_id=0, task_id=-1, prepared_prefix=None):
+        """Seal speculative reads and pin a real GET; caller retires the source lease."""
+        session = self._prefetch.sessions.get(handle)
+        snapshot = None
+        same_prefix = False
+        if session is not None:
+            context = session.context
+            if getattr(context, "client_id", dp_client_id) != dp_client_id:
+                raise ValueError("prefetch source belongs to another client")
+            owned = getattr(context, "tokens", None)
+            if owned is not None:
+                end = min(len(owned), len(token_ids)) // self.cache_config.tokens_per_block * self.cache_config.tokens_per_block
+                same_prefix = (tuple(getattr(context, "namespace", None) or ()) == tuple(namespace or ())
+                               and np.array_equal(owned[:end], token_ids[:end]))
+            snapshot = self._prefetch.stop(handle, "lookup")
+        task_id, mask = self.get_match(
+            token_ids=token_ids, token_mask=token_mask, cpu_only=True, namespace=namespace,
+            swa_aware=swa_aware, dp_client_id=dp_client_id, task_id=task_id,
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+        )
+        if session is not None:
+            snapshot = self._prefetch.snapshot(handle)
+        spans = []
+        if same_prefix and snapshot is not None and snapshot.lease_valid and mask is not None:
+            page = self.cache_config.tokens_per_block
+            usable = np.asarray(mask, dtype=np.bool_)
+            for begin, end in snapshot.l3_loaded_spans:
+                begin = (begin + page - 1) // page * page
+                end = min(end, len(usable)) // page * page
+                if end <= begin:
+                    continue
+                blocks = np.flatnonzero(usable[begin:end].reshape(-1, page).all(axis=1))
+                for group in np.split(blocks, np.flatnonzero(np.diff(blocks) != 1) + 1):
+                    if group.size:
+                        spans.append((begin + int(group[0]) * page, begin + (int(group[-1]) + 1) * page))
+        return task_id, mask, tuple(spans)
+
+    @on_runtime
     def get_match(self,
                   token_ids: np.ndarray,
                   dp_client_id: int = 0,
@@ -1508,7 +1585,7 @@ class KVTaskEngine(KVTaskManager):
                   cpu_only: bool = False,
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
-                  swa_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  swa_aware: bool = False, prepared_prefix=None) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
         With ``swa_aware=True`` the Full-KV transfer is clamped to the reusable
@@ -1537,7 +1614,8 @@ class KVTaskEngine(KVTaskManager):
                                                            cpu_only=cpu_only,
                                                            task_id=task_id,
                                                            namespace=namespace,
-                                                           swa_aware=swa_aware)
+                                                           swa_aware=swa_aware,
+                                                           prepared_prefix=prepared_prefix)
         # trace get match request
         self.tracer.trace_request(
             request_type="GET_MATCH",
@@ -1559,7 +1637,7 @@ class KVTaskEngine(KVTaskManager):
                   cpu_only: bool = False,
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
-                  swa_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  swa_aware: bool = False, prepared_prefix=None) -> Tuple[int, np.ndarray]:
         if token_mask is None:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
@@ -1567,6 +1645,10 @@ class KVTaskEngine(KVTaskManager):
         temp_cache_strategy = DEFAULT_CACHE_STRATEGY
         if cpu_only:
             temp_cache_strategy = CPUONLY_CACHE_STRATEGY
+        prepared_sequence = (
+            prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
+            if prepared_prefix is not None else None
+        )
         nvtx.push_range(f"get match: task_id={task_id}", color=get_nvtx_default_color())
         self.create_get_task(task_id=task_id,
                              token_ids=token_ids,
@@ -1576,7 +1658,8 @@ class KVTaskEngine(KVTaskManager):
                              is_fake_slot_mapping=is_fake_slot_mapping,
                              temp_cache_strategy=temp_cache_strategy,
                              namespace=namespace,
-                             swa_aware=swa_aware)
+                             swa_aware=swa_aware,
+                             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self._process_empty_graph(task_id)
         nvtx.pop_range()
         return task_id, self.tasks[task_id].return_mask
@@ -1836,6 +1919,41 @@ class KVTaskEngine(KVTaskManager):
             task_ids = [task_ids]
         for task_id in task_ids:
             self._cancel_task(task_id)
+
+    @property
+    def supports_queued_cpu_prefix_probe(self):
+        return bool(self._runtime is not None and self.cache_engine.index_accel
+                    and not self.cache_config.enable_p2p_cpu)
+
+    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware=False):
+        from queue import Full
+        prefixes = tuple(prefixes)
+        if len(prefixes) > 1024:
+            raise ValueError("CPU probe batch exceeds limit")
+        if not self.supports_queued_cpu_prefix_probe:
+            return None
+        try:
+            return self._runtime.submit(self._probe_prepared_cpu_prefixes, prefixes, swa_aware)
+        except Full:
+            return None
+
+    def _probe_prepared_cpu_prefixes(self, prefixes, swa_aware):
+        from flexkv.server.request import CpuPrefixProbeSpec
+        specs = []
+        for prefix in prefixes:
+            sequence = prefix.sequence()
+            specs.append(CpuPrefixProbeSpec(
+                sequence.block_hashes.view(np.int64), 0, sequence.num_blocks,
+                prefix.tokens_per_block, swa_aware,
+            ))
+        return self.peek_cpu_prefix_batch(specs)
+
+    @on_runtime
+    def peek_cpu_prefix_batch(self, specs):
+        if not specs:
+            return [], []
+        self._update_tasks(timeout=0)
+        return self.cache_engine.peek_cpu_prefix_batch(specs)
 
     def _clear_cpu_cache(self) -> None:
         self.cache_engine.cpu_cache_engine.reset()

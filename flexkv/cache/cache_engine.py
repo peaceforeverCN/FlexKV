@@ -1200,9 +1200,9 @@ class GlobalCacheEngine:
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
-            swa_aware: bool = False) \
+            swa_aware: bool = False, prepared_sequence=None) \
                  -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace)
+        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace, prepared_sequence)
         if req.block_end_idx == 0:
             transfer_graph = TransferOpGraph.create_empty_graph()
             return_mask = np.zeros_like(token_mask, dtype=np.bool_)
@@ -3755,11 +3755,58 @@ class GlobalCacheEngine:
 
         return cpu_matched_result, ssd_matched_result, remote_matched_result
 
+    @_synchronized_cache_tree
+    def peek_cpu_prefix_batch(self, specs):
+        """Observe resident local metadata without GET ownership or LRU promotion."""
+        if not self.index_accel or self.cache_config.enable_p2p_cpu:
+            raise NotImplementedError("no-pin CPU probes require the accelerated local index")
+        if len(specs) > 1024:
+            raise ValueError("CPU probe batch exceeds limit")
+        hits, errors = [], []
+        for spec in specs:
+            try:
+                hashes = spec.block_hashes
+                begin, end = spec.block_start, spec.block_end
+                if (isinstance(spec.tokens_per_block, (bool, np.bool_))
+                        or not isinstance(spec.tokens_per_block, (int, np.integer))
+                        or spec.tokens_per_block != self.tokens_per_block):
+                    raise ValueError("CPU probe page size differs from cache geometry")
+                if (not isinstance(hashes, np.ndarray) or hashes.ndim != 1
+                        or hashes.dtype not in (np.dtype(np.uint64), np.dtype(np.int64))):
+                    raise ValueError("CPU probe hashes must be one-dimensional 64-bit integers")
+                if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in (begin, end)):
+                    raise ValueError("CPU probe bounds must be integers")
+                if not 0 <= begin <= end <= len(hashes):
+                    raise ValueError("CPU probe bounds outside sequence")
+                if not isinstance(spec.swa_aware, bool):
+                    raise ValueError("swa_aware must be bool")
+                cpu = self.cpu_cache_engine
+                usable = begin
+                if begin != end and cpu is not None and self.cache_config.enable_cpu:
+                    hash_tensor = torch.from_numpy(hashes.view(np.int64).copy())
+                    match = cpu.index.match_prefix(hash_tensor, len(hashes), False)
+                    usable = min(int(match.num_matched_blocks), end)
+                    if spec.swa_aware:
+                        swa_end = int(getattr(match, "swa_hit_blocks", 0))
+                        source = getattr(match, "last_swa_node", None)
+                        if (not self.swa_op_constructor.enabled or not cpu.swa_enabled
+                                or source is None or not begin < swa_end <= end
+                                or int(source.swa_host_slot) < 0):
+                            usable = begin
+                        else:
+                            usable = min(usable, swa_end)
+                hits.append(max(0, usable - begin) * self.tokens_per_block)
+                errors.append(None)
+            except Exception as exc:
+                hits.append(None)
+                errors.append(f"{type(exc).__name__}: {exc}")
+        return hits, errors
+
     def _prepare_request(self,
                          token_ids: np.ndarray,
                          token_mask: np.ndarray,
                          slot_mapping: np.ndarray,
-                         namespace: Optional[List[str]]) -> RequestWindow:
+                         namespace: Optional[List[str]], prepared_sequence=None) -> RequestWindow:
         """Shared GET/PUT prologue.
 
         Validates the arrays and resolves the masked whole-block window without
@@ -3782,9 +3829,14 @@ class GlobalCacheEngine:
         assert block_end_idx <= aligned_length // self.tokens_per_block
         gpu_block_ids = self.slot_mapping_to_block_ids(
             slot_mapping, self.tokens_per_block)[:block_end_idx - block_start_idx]
-        sequence_meta = SequenceMeta(token_ids=aligned_token_ids,
-                                     tokens_per_block=self.cache_config.tokens_per_block,
-                                     namespace=namespace)
+        sequence_meta = prepared_sequence
+        if (sequence_meta is None
+                or sequence_meta.tokens_per_block != self.tokens_per_block
+                or tuple(sequence_meta._namespace or ()) != tuple(namespace or ())
+                or not np.array_equal(sequence_meta.token_ids, aligned_token_ids)):
+            sequence_meta = SequenceMeta(token_ids=aligned_token_ids,
+                                         tokens_per_block=self.cache_config.tokens_per_block,
+                                         namespace=namespace)
         return RequestWindow(block_start_idx, block_end_idx, gpu_block_ids, sequence_meta)
 
     def _check_input(self,

@@ -12,6 +12,15 @@ from flexkv.common.request import KVResponseStatus
 RegistrationKey = Tuple[int, int]
 
 
+@dataclass(frozen=True)
+class CpuPrefixProbeSpec:
+    block_hashes: np.ndarray
+    block_start: int
+    block_end: int
+    tokens_per_block: int
+    swa_aware: bool = False
+
+
 @dataclass
 class ControlRequest:
     dp_client_id: int
