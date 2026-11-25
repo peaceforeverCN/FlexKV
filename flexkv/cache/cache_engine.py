@@ -2238,9 +2238,11 @@ class GlobalCacheEngine:
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
-            compact_result: bool = False) \
+            compact_result: bool = False,
+            unbound_gpu_slots: bool = False) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace)
+        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
+                                    unbound_gpu_slots=unbound_gpu_slots)
         block_start_idx, block_end_idx = req.block_start_idx, req.block_end_idx
         # the mask should has a prefix of True
         assert block_start_idx == 0
@@ -3870,7 +3872,8 @@ class GlobalCacheEngine:
                          token_ids: np.ndarray,
                          token_mask: np.ndarray,
                          slot_mapping: np.ndarray,
-                         namespace: Optional[List[str]], prepared_sequence=None) -> RequestWindow:
+                         namespace: Optional[List[str]], prepared_sequence=None,
+                         unbound_gpu_slots: bool = False) -> RequestWindow:
         """Shared GET/PUT prologue.
 
         Validates the arrays and resolves the masked whole-block window without
@@ -3880,9 +3883,10 @@ class GlobalCacheEngine:
         self._check_input(token_ids, token_mask, slot_mapping)
         aligned_length = (token_ids.shape[0] // self.tokens_per_block) * self.tokens_per_block
         aligned_token_ids = token_ids[:aligned_length]
-        block_start_idx, block_end_idx = self._get_block_range(
-            token_mask[:aligned_length]
-        )
+        if token_mask is None:
+            block_start_idx, block_end_idx = 0, aligned_length // self.tokens_per_block
+        else:
+            block_start_idx, block_end_idx = self._get_block_range(token_mask[:aligned_length])
         # block_end_idx is the block just past the LAST True in token_mask. On the
         # plain path the caller marks every non-resident token up to the aligned
         # end, so this equals aligned_length // tokens_per_block. On the SWA-aware
@@ -3891,8 +3895,11 @@ class GlobalCacheEngine:
         # invariant is <= (can never exceed the aligned length), not ==. Nothing
         # downstream uses aligned_length; all sizing keys off block_end_idx.
         assert block_end_idx <= aligned_length // self.tokens_per_block
-        gpu_block_ids = self.slot_mapping_to_block_ids(
-            slot_mapping, self.tokens_per_block)[:block_end_idx - block_start_idx]
+        if unbound_gpu_slots:
+            gpu_block_ids = np.broadcast_to(np.int64(0), (block_end_idx - block_start_idx,))
+        else:
+            gpu_block_ids = self.slot_mapping_to_block_ids(
+                slot_mapping, self.tokens_per_block)[:block_end_idx - block_start_idx]
         sequence_meta = prepared_sequence
         if (sequence_meta is None
                 or sequence_meta.tokens_per_block != self.tokens_per_block
@@ -3911,11 +3918,16 @@ class GlobalCacheEngine:
         # assert token_mask.dtype == np.bool_, f"token_mask.dtype={token_mask.dtype}"
         assert slot_mapping.dtype == np.int64
         assert token_ids.ndim == 1
-        assert token_mask.ndim == 1
         assert slot_mapping.ndim == 1
-        assert token_ids.size == token_mask.size, f"token_ids.size={token_ids.size}, token_mask.size={token_mask.size}"
-        assert slot_mapping.size == token_mask.sum(), \
-            f"slot_mapping.size={slot_mapping.size}, token_mask.sum()={token_mask.sum()}"
+        if token_mask is None:
+            mask_count = token_ids.size
+        else:
+            assert token_mask.ndim == 1
+            assert token_ids.size == token_mask.size, f"token_ids.size={token_ids.size}, token_mask.size={token_mask.size}"
+            mask_count = (np.count_nonzero(token_mask)
+                          if token_mask.dtype == np.bool_ else token_mask.sum())
+        assert slot_mapping.size == mask_count, \
+            f"slot_mapping.size={slot_mapping.size}, token_mask.count={mask_count}"
 
     @staticmethod
     def slot_mapping_to_block_ids(slot_mapping: np.ndarray, tokens_per_block: int) -> np.ndarray:
@@ -3930,6 +3942,9 @@ class GlobalCacheEngine:
 
     def _get_block_range(self,
                          token_mask: np.ndarray) -> Tuple[int, int]:
+        if token_mask.dtype == np.bool_ and token_mask.size and token_mask[-1]:
+            return (int(token_mask.argmax()) // self.tokens_per_block,
+                    (token_mask.size - 1) // self.tokens_per_block + 1)
         mask_idx = np.where(token_mask)[0]
         if len(mask_idx) == 0:
             return 0, 0

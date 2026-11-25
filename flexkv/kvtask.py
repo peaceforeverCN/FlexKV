@@ -474,7 +474,8 @@ class KVTaskManager:
             slot_mapping=slot_mapping,
             dp_client_id=dp_client_id,
             namespace=namespace,
-            compact_result=compact_result)
+            compact_result=compact_result,
+            unbound_gpu_slots=is_fake_slot_mapping and compact_result)
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.PUT,
@@ -1774,7 +1775,8 @@ class KVTaskEngine(KVTaskManager):
                 tokens = request["token_ids"]
                 mask = request.get("token_mask")
                 compact = bool(request.get("compact_result", False))
-                slots = np.zeros_like(tokens)
+                slots = (np.broadcast_to(np.int64(0), tokens.shape)
+                         if compact and mask is None else np.zeros_like(tokens))
                 result = self._put_match_impl(
                     tokens, slots, is_fake_slot_mapping=True,
                     token_mask=mask, dp_client_id=dp_client_id,
@@ -1813,7 +1815,7 @@ class KVTaskEngine(KVTaskManager):
                         task_id: int = -1,
                         namespace: Optional[List[str]] = None,
                         compact_result: bool = False) -> Tuple[int, np.ndarray]:
-        if token_mask is None:
+        if token_mask is None and not compact_result:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
             task_id = self._gen_task_id()
