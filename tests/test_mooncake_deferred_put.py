@@ -387,3 +387,224 @@ def test_p2p_publication_happens_once_for_the_inserted_ready_node():
 
     engine.local_index.insert_and_publish.assert_called_once_with(inserted)
     assert engine.match(sequence).num_matched_blocks == 2
+
+
+class _MooncakePutSDK:
+    def __init__(self):
+        self.values = {}
+        self.writes = []
+        self.exists_calls = []
+        self.entered = threading.Event()
+        self.allow_put = threading.Event()
+        self.allow_put.set()
+        self.fail_put = False
+
+    def batch_is_exist(self, keys):
+        self.exists_calls.append(list(keys))
+        return [int(key in self.values) for key in keys]
+
+    def batch_put_from(self, keys, pointers, sizes):
+        import ctypes
+
+        assert sum(sizes) <= 4
+        self.entered.set()
+        if not self.allow_put.wait(timeout=5):
+            raise TimeoutError("fake Mooncake writer was not released")
+        if self.fail_put:
+            return [-1] * len(keys)
+        for key, pointer, size in zip(keys, pointers, sizes):
+            self.values[key] = ctypes.string_at(pointer, size)
+        self.writes.extend(keys)
+        return [0] * len(keys)
+
+
+def _mooncake_swa_case(swa_enabled=True, num_blocks=3):
+    import torch
+
+    from flexkv.cache.swa_cache_engine import SWAOpConstructor
+    from flexkv.common.config import SWAPoolConfig
+    from flexkv.external.mooncake_store_keys import PoolKind
+    from flexkv.external.mooncake_store_utils import (
+        MooncakeStoreCacheEngine,
+        MooncakeStoreClient,
+        MooncakeStoreConfig,
+    )
+    from flexkv.transfer.backends import MooncakeStoreBackend
+    from flexkv.transfer.workers import CPURemoteTransferWorker
+
+    sequence = SequenceMeta(
+        np.arange(1, num_blocks + 1, dtype=np.int64),
+        tokens_per_block=1,
+        namespace=["model", "snapshotgrid:8"],
+    )
+    manager = _manager(remote_hit=num_blocks)
+    manager.cache_config.enable_swa_transfer = swa_enabled
+    if swa_enabled:
+        manager.cpu_cache_engine = CacheEngine(
+            device_type=DeviceType.CPU, num_total_blocks=32,
+            tokens_per_block=1, evict_ratio=0.1,
+            swa_config=SWAPoolConfig(
+                enabled=True, num_slots=8, pin_memory=False))
+        manager.cache_engines[DeviceType.CPU] = manager.cpu_cache_engine
+    manager.swa_op_constructor = SWAOpConstructor(manager)
+    sdk = _MooncakePutSDK()
+    client = object.__new__(MooncakeStoreClient)
+    client._is_setup = True
+    client._config = MooncakeStoreConfig(max_put_batch_bytes=4)
+    client._store = sdk
+    remote = object.__new__(MooncakeStoreCacheEngine)
+    remote.tokens_per_block = 1
+    remote._swa_enabled = swa_enabled
+    remote.mooncake_store_client = client
+    remote.pp_rank = 1
+    remote.pp_size = 2
+    remote.node_layer_start = 0
+    remote.node_layer_end = 1
+    remote.total_layers = 2
+    for block_hash in sequence.block_hashes:
+        sdk.values[remote._build_pool_key(str(block_hash), PoolKind.KV)] = b"full"
+    manager.remote_cache_engine = remote
+    manager.cache_engines[DeviceType.REMOTE] = remote
+    backend = object.__new__(MooncakeStoreBackend)
+    backend.pool_kind = PoolKind.SWA
+    backend.mooncake_client = client
+    backend.pp_rank = remote.pp_rank
+    backend.pp_size = remote.pp_size
+    backend.node_layer_start = remote.node_layer_start
+    backend.node_layer_end = remote.node_layer_end
+    backend.total_layers = remote.total_layers
+    backend.block_size_bytes = 4
+    backend._cpu_buffer = torch.arange(32, dtype=torch.uint8)
+    worker = object.__new__(CPURemoteTransferWorker)
+    worker.worker_id = 0
+    worker._backend = backend
+    worker._log_transfer_performance = Mock()
+    return manager, sequence, sdk, worker
+
+
+def test_mooncake_put_repairs_missing_remote_swa_when_full_kv_already_exists():
+    from flexkv.external.mooncake_store_keys import PoolKind
+    from flexkv.transfer.worker_op import WorkerTransferOp
+
+    manager, sequence, sdk, worker = _mooncake_swa_case()
+    remote = manager.remote_cache_engine
+    tail_hash = str(sequence.block_hashes[-1])
+    tail_key = remote._build_pool_key(tail_hash, PoolKind.SWA)
+    other_grid = SequenceMeta(
+        sequence.token_ids.copy(), 1, namespace=["model", "snapshotgrid:16"])
+    assert tail_hash != str(other_grid.block_hashes[-1])
+    assert tail_key.endswith("_FlexKV_swa_pp_rank_1_of_2")
+    full_values = dict(sdk.values)
+    matched = remote.match(sequence)
+    assert matched.kv_matched_blocks == sequence.num_blocks
+    assert matched.swa_hit_blocks == 0
+    plan = _plan(manager, 1, sequence)
+    remote_ops = [op for op in plan.transfer_graph._op_map.values()
+                  if op.transfer_type == TransferType.H2REMOTE]
+    assert len(remote_ops) == 1 and remote_ops[0].is_swa
+    remote_op = remote_ops[0]
+    assert remote_op.mooncake_store_swa_block_hashes == [tail_hash]
+    swa_d2h = next(op for op in plan.transfer_graph._op_map.values()
+                   if op.transfer_type == TransferType.D2H and op.is_swa)
+    assert remote_op.predecessors == {swa_d2h.op_id}
+    for op_id in plan.finished_ops_ids:
+        plan.op_callback_dict[op_id]()
+    tier = plan.tier_commits[0]
+    assert tier.committed and tier.pinned_node.lock_cnt > 0
+    assert not tier.pinned_node.has_swa()
+    assert manager.cpu_cache_engine.swa_pool.num_used == 1
+    sdk.allow_put.clear()
+    results = []
+    thread = threading.Thread(target=lambda: results.append(
+        worker._run_backend(WorkerTransferOp(remote_op))))
+    thread.start()
+    try:
+        assert sdk.entered.wait(timeout=5)
+        assert results == []
+        assert tail_key not in sdk.values
+        assert not tier.pinned_node.has_swa()
+        assert manager.cpu_cache_engine.swa_pool.num_used == 1
+    finally:
+        sdk.allow_put.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert len(results) == 1 and results[0].block_results == (True,)
+    assert sdk.writes == [tail_key]
+    slot = int(remote_op.src_block_ids[0])
+    assert sdk.values[tail_key] == bytes(range(slot * 4, slot * 4 + 4))
+    assert {key: sdk.values[key] for key in full_values} == full_values
+    assert remote.match(sequence).swa_hit_blocks == sequence.num_blocks
+    worker._log_transfer_performance.assert_called_once()
+    assert worker._log_transfer_performance.call_args.args[1] == 4
+    manager._transfer_callback(
+        plan.node_to_unlock, plan.buffer_to_free,
+        plan.deferred_inserts, plan.tier_commits, plan.deferred_release)
+    assert tier.pinned_node is None
+    assert manager.cpu_cache_engine.match(sequence).last_node.has_swa()
+
+
+def test_mooncake_put_skips_remote_when_full_and_swa_are_present():
+    from flexkv.external.mooncake_store_keys import PoolKind
+
+    manager, sequence, sdk, _ = _mooncake_swa_case()
+    key = manager.remote_cache_engine._build_pool_key(
+        str(sequence.block_hashes[-1]), PoolKind.SWA)
+    sdk.values[key] = b"swa"
+    plan = _plan(manager, 1, sequence)
+    assert all(op.transfer_type != TransferType.H2REMOTE
+               for op in plan.transfer_graph._op_map.values())
+    assert sdk.writes == []
+    assert sdk.values[key] == b"swa"
+
+
+def test_mooncake_put_without_swa_keeps_existing_full_skip():
+    manager, sequence, sdk, _ = _mooncake_swa_case(swa_enabled=False)
+    plan = _plan(manager, 1, sequence)
+    assert all(not op.is_swa and op.transfer_type != TransferType.H2REMOTE
+               for op in plan.transfer_graph._op_map.values())
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize("tail_present", [False, True])
+def test_mooncake_swa_repair_checks_exact_tail_before_longer_checkpoint(tail_present):
+    from flexkv.external.mooncake_store_keys import PoolKind
+
+    manager, sequence, sdk, _ = _mooncake_swa_case(num_blocks=4)
+    remote = manager.remote_cache_engine
+    sdk.values[remote._build_pool_key(
+        str(sequence.block_hashes[3]), PoolKind.SWA)] = b"later"
+    tail_hash = str(sequence.block_hashes[2])
+    key = remote._build_pool_key(tail_hash, PoolKind.SWA)
+    if tail_present:
+        sdk.values[key] = b"tail"
+    plan = manager._put_impl_global(
+        request_id=1, sequence_meta=sequence,
+        block_mask_start=1, block_mask_end=3,
+        gpu_block_ids=np.array([101, 102], dtype=np.int64),
+        temp_cache_strategy=CacheStrategy(ignore_ssd=True), dp_client_id=0)
+    remote_ops = [op for op in plan.transfer_graph._op_map.values()
+                  if op.transfer_type == TransferType.H2REMOTE]
+    assert [key] in sdk.exists_calls
+    assert len(remote_ops) == int(not tail_present)
+    if remote_ops:
+        assert remote_ops[0].is_swa
+        assert remote_ops[0].mooncake_store_swa_block_hashes == [tail_hash]
+
+
+def test_mooncake_swa_only_writer_failure_reports_no_transferred_bytes():
+    from flexkv.external.mooncake_store_keys import PoolKind
+    from flexkv.transfer.worker_op import WorkerTransferOp
+
+    manager, sequence, sdk, worker = _mooncake_swa_case()
+    plan = _plan(manager, 1, sequence)
+    op = next(op for op in plan.transfer_graph._op_map.values()
+              if op.transfer_type == TransferType.H2REMOTE)
+    sdk.fail_put = True
+    result = worker._run_backend(WorkerTransferOp(op))
+    assert result.block_results == (False,)
+    assert worker._log_transfer_performance.call_args.args[1] == 0
+    key = manager.remote_cache_engine._build_pool_key(
+        str(sequence.block_hashes[-1]), PoolKind.SWA)
+    assert key not in sdk.values
+    assert sdk.writes == []
+    assert manager.cpu_cache_engine.swa_pool.num_used == 1
