@@ -147,3 +147,64 @@ def test_outbox_hides_blocked_send_and_serializes_writes():
     finally:
         unblock.set()
         handle.shutdown()
+
+
+def test_completion_pipe_wakes_owner_before_long_timer():
+    from multiprocessing import Pipe
+    from flexkv.prefetch.runtime import WakeupSocket
+
+    reader, writer = Pipe(duplex=False)
+    engine = Engine()
+    engine.transfer_handles = [NS(completion_reader=reader, error=None)]
+    engine._next_runtime_wakeup = lambda poll_s: 10.0
+    consumed, idled = threading.Event(), threading.Event()
+    original = engine._update_tasks
+
+    def update(timeout):
+        original(timeout)
+        if reader.poll():
+            assert reader.recv() == "complete"
+            consumed.set()
+
+    original_wait = WakeupSocket.wait
+
+    def wait(wake, timeout):
+        idled.set()
+        return original_wait(wake, timeout)
+
+    engine._update_tasks = update
+    from unittest.mock import patch
+    with patch.object(WakeupSocket, "wait", wait):
+        engine._runtime.start()
+        try:
+            assert idled.wait(2)
+            writer.send("complete")
+            assert consumed.wait(2)
+            assert engine.owners == {engine._runtime.thread.ident}
+        finally:
+            engine._runtime.stop()
+            engine._runtime.stop()
+            reader.close()
+            writer.close()
+
+
+def test_completion_notification_does_not_consume_pipe_contents():
+    from multiprocessing import Pipe
+    from flexkv.prefetch.runtime import WakeupSocket
+
+    reader, writer = Pipe(duplex=False)
+    wake = WakeupSocket([reader])
+    try:
+        writer.send("owned")
+        assert wake.wait(1)
+        wake.clear()
+        assert reader.poll()
+        assert reader.recv() == "owned"
+        wake.set()
+        assert wake.wait(1)
+        wake.clear()
+        assert not wake.wait(0)
+    finally:
+        wake.close()
+        reader.close()
+        writer.close()

@@ -2,7 +2,9 @@
 
 from concurrent.futures import Future
 from functools import wraps
+from multiprocessing.connection import wait as wait_for_readers
 import queue
+import socket
 import threading
 
 
@@ -17,13 +19,43 @@ def on_runtime(method):
     return call
 
 
+class WakeupSocket:
+    """Coalesced commands and completion readiness, drained only by the owner."""
+
+    def __init__(self, readers=()):
+        self._reader, self._writer = socket.socketpair()
+        self._reader.setblocking(False)
+        self._writer.setblocking(False)
+        self._readers = (self._reader, *readers)
+
+    def set(self):
+        try:
+            self._writer.send(b"\0")
+        except BlockingIOError:
+            pass
+
+    def clear(self):
+        try:
+            while self._reader.recv(65536):
+                pass
+        except BlockingIOError:
+            pass
+
+    def wait(self, timeout):
+        return bool(wait_for_readers(self._readers, timeout))
+
+    def close(self):
+        self._reader.close()
+        self._writer.close()
+
+
 class TaskRuntime:
     """Own engine state; callers wait on Futures without consuming result pipes.
 
-    Poll active work every 2ms because existing handles lack selectable
-    completion descriptors. When idle, sleep until a command or a retained
-    result expires, so a hot GPU cache does not pay for background polling.
-    Each pass reserves at most one chunk/session to bound control work.
+    Local transfer pipes wake the owner immediately. The existing timer still
+    advances query deadlines and nonselectable handles. Idle work sleeps until
+    a command, completion or retained-result expiry. Each pass reserves at
+    most one chunk/session to bound control work.
     """
 
     def __init__(self, engine, poll_s=0.002):
@@ -70,6 +102,14 @@ class TaskRuntime:
 
     def _run(self):
         try:
+            readers = [reader for handle in self.engine.transfer_handles
+                       if (reader := getattr(handle, "completion_reader", None)) is not None]
+            if readers:
+                with self.state_lock:
+                    wake = WakeupSocket(readers)
+                    if self.wake.is_set():
+                        wake.set()
+                    self.wake = wake
             while not self.stopping:
                 self.wake.clear()
                 for _ in range(64):
@@ -123,11 +163,14 @@ class TaskRuntime:
                 future.set_exception(RuntimeError("FlexKV task runtime stopped"))
             with self.changed:
                 self.changed.notify_all()
+            if isinstance(self.wake, WakeupSocket):
+                self.wake.close()
 
     def stop(self):
         with self.state_lock:
-            self.stopping = True
-        self.wake.set()
+            if not self.stopping:
+                self.stopping = True
+                self.wake.set()
         if not self.is_owner:
             self.thread.join()
 

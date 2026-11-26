@@ -1647,6 +1647,12 @@ class TransferManagerHandle:
     def submit_batch(self, transfer_graphs: List[TransferOpGraph]) -> None:
         self._handle.submit_batch(transfer_graphs)
 
+    @property
+    def completion_reader(self):
+        if isinstance(self._handle, TransferManagerInterProcessHandle):
+            return self._handle.result_parent_conn
+        return None
+
     def wait(self, timeout: Optional[float] = None) -> List[CompletedOp]:
         return self._handle.wait(timeout)
 
