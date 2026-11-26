@@ -18,6 +18,9 @@ Three public objects are exposed:
 from __future__ import annotations
 
 import os
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Optional, Set, Union, Any, List, Tuple, TYPE_CHECKING
 
@@ -267,17 +270,35 @@ class MooncakeStoreClient:
 
     def __init__(self, config: MooncakeStoreConfig, query_only: bool = False) -> None:
         self._config = config
+        concurrency = int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
+        if not 1 <= concurrency <= 8:
+            raise ValueError("FLEXKV_MOONCAKE_GET_CONCURRENCY must be in [1, 8]")
+        self._get_concurrency = 1 if query_only else concurrency
+        self._get_max_inflight_bytes = int(os.getenv(
+            "FLEXKV_MOONCAKE_GET_MAX_INFLIGHT_BYTES", str(512 * 1024 * 1024)
+        ))
+        if self._get_concurrency > 1 and self._get_max_inflight_bytes <= 0:
+            raise ValueError("parallel Get requires a positive aggregate byte budget")
+        self._get_lock = threading.Lock()
+        self._get_closed = False
+        self._get_executor = (
+            ThreadPoolExecutor(max_workers=self._get_concurrency,
+                               thread_name_prefix="flexkv-store-get")
+            if self._get_concurrency > 1 else None
+        )
         self._store = None  # created lazily in setup()
         self._is_setup = False
         self._query_only = query_only
-        self.setup()
-        print("client setup done")
-        if not self._query_only:
-            self.check_server()
-            print("client check server done")
-        if not self._query_only:
-            # only warm up when not in query only mode
-            self.warm_up()
+        try:
+            self.setup()
+            print("client setup done")
+            if not self._query_only:
+                self.check_server()
+                print("client check server done")
+                self.warm_up()
+        except BaseException:
+            self.shutdown_get_workers()
+            raise
 
     def setup(self) -> None:
         """Initialise the underlying MooncakeDistributedStore.
@@ -614,9 +635,75 @@ class MooncakeStoreClient:
         buffer_sizes: list[int],
     ) -> List[bool]:
         """Read blocks, accepting only an exact byte count for each key."""
-        self._ensure_setup()
-        get_results = self.zero_copy_get_impl(key_strs, buffer_ptrs, buffer_sizes)
-        return [actual == expected for actual, expected in zip(get_results, buffer_sizes, strict=True)]
+        with self._get_lock:
+            if self._get_closed:
+                raise RuntimeError("Mooncake Get workers are closed")
+            self._validate_buffers(key_strs, buffer_ptrs, buffer_sizes)
+            limit = self._config.max_get_batch_bytes
+            if limit and any(size > limit for size in buffer_sizes):
+                raise ValueError(f"Mooncake block exceeds the {limit}-byte batch limit")
+            self._ensure_setup()
+            if self._get_executor is not None:
+                return self._parallel_get(key_strs, buffer_ptrs, buffer_sizes, limit)
+            get_results = self.zero_copy_get_impl(key_strs, buffer_ptrs, buffer_sizes)
+            return [actual == expected for actual, expected in
+                    zip(get_results, buffer_sizes, strict=True)]
+
+    def shutdown_get_workers(self) -> None:
+        """Drain accepted reads before deregistering their destination buffers."""
+        with self._get_lock:
+            self._get_closed = True
+            if self._get_executor is not None:
+                self._get_executor.shutdown(wait=True)
+                self._get_executor = None
+
+    def _parallel_get(self, keys, pointers, sizes, limit):
+        if not keys:
+            return []
+        costs = [((int(size) + 4095) // 4096) * 4096 + 8192 for size in sizes]
+        largest = max(costs)
+        if largest > self._get_max_inflight_bytes:
+            raise ValueError("A Mooncake Get object exceeds the aggregate padded-byte budget")
+        concurrency = min(self._get_concurrency, len(keys),
+                          self._get_max_inflight_bytes // largest)
+        share = self._get_max_inflight_bytes // concurrency
+        max_objects = (len(keys) + concurrency - 1) // concurrency
+        batches, start = [], 0
+        while start < len(keys):
+            end, cost, payload = start, 0, 0
+            while (end < len(keys) and end - start < max_objects
+                   and cost + costs[end] <= share
+                   and (not limit or payload + sizes[end] <= limit)):
+                cost += costs[end]
+                payload += sizes[end]
+                end += 1
+            batches.append((start, end))
+            start = end
+        results = [False] * len(keys)
+        pending, offset = {}, 0
+        try:
+            while offset < len(batches) or pending:
+                while offset < len(batches) and len(pending) < concurrency:
+                    begin, end = batches[offset]
+                    future = self._get_executor.submit(
+                        self.zero_copy_get_impl,
+                        keys[begin:end], pointers[begin:end], sizes[begin:end],
+                    )
+                    pending[future] = (begin, end)
+                    offset += 1
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    begin, end = pending.pop(future)
+                    raw = future.result()
+                    self._check_result_count(raw, end - begin, "Get")
+                    results[begin:end] = [actual == expected for actual, expected in
+                                          zip(raw, sizes[begin:end], strict=True)]
+        except BaseException:
+            for future in pending:
+                with suppress(BaseException):
+                    future.result()
+            raise
+        return results
 
     def batch_exists(self, keys_strs: list[str]) -> int:
         """
