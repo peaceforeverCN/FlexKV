@@ -665,3 +665,16 @@ def test_swa_malformed_completion_cannot_publish_checkpoint(swa_env, bitmap):
     assert env.c.snapshot(h).terminal
     assert env.c.snapshot(h).loaded_tokens == 0
     assert env.cpu.swa_pool.num_free == 8
+
+
+def test_transient_pin_admission_retries_instead_of_terminal_miss(env, monkeypatch):
+    context = env.planner.begin(env.tokens, None, 0, PrefetchOptions())
+    context.future.result(timeout=2)
+    original = env.planner._pin_prefix
+    monkeypatch.setattr(env.planner, "_pin_prefix", lambda *args, **kwargs: False)
+    try:
+        assert env.planner.resolve(context) is None
+        monkeypatch.setattr(env.planner, "_pin_prefix", original)
+        assert env.planner.resolve(context) == (0, len(env.tokens))
+    finally:
+        env.planner.release(context)

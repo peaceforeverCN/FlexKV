@@ -60,38 +60,18 @@ class MooncakeChunkPlanner:
     def __init__(self, engine, max_pinned_bytes):
         self.engine = engine
         self.cache = engine.cache_engine
-        self.block_size = engine.cache_config.tokens_per_block
-        from flexkv.common.config import (
-            block_size_in_bytes_for_cache,
-            RankInfo,
-            GLOBAL_CONFIG_FROM_ENV,
-        )
+        from flexkv.prefetch.budget import resolve_prefetch_budget
 
-        self.block_bytes = block_size_in_bytes_for_cache(
-            engine.model_config, engine.cache_config, RankInfo(engine.model_config)
+        if isinstance(max_pinned_bytes, bool) or not isinstance(max_pinned_bytes, int) or max_pinned_bytes <= 0:
+            raise ValueError("max_pinned_bytes must be a positive integer")
+        budget = resolve_prefetch_budget(
+            engine.model_config, engine.cache_config,
+            cpu_blocks=int(self.cache.cpu_cache_engine.num_total_blocks),
         )
-        # Full KV and its SWA/state sidecar use the same rank replication mode.
-        replicas = 1
-        if (
-            engine.model_config.num_kv_heads == 1
-            and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"
-        ):
-            replicas = engine.model_config.effective_tp_size_per_node
-        self.block_bytes *= replicas
-        swa = engine.cache_config.swa
-        self.swa_slot_bytes = 0
-        if swa is not None and swa.enabled:
-            if swa.multi_group and swa.snapshot_bytes is None:
-                raise ValueError(
-                    "multi-group SWA prefetch requires registered snapshot geometry"
-                )
-            self.swa_slot_bytes = replicas * (
-                swa.snapshot_bytes
-                or (
-                    swa.num_swa_layers * self.block_size * swa.bytes_per_token_per_layer
-                )
-            )
-        self.max_pinned_bytes = max_pinned_bytes
+        self.block_size = budget.tokens_per_block
+        self.block_bytes = budget.block_bytes
+        self.swa_slot_bytes = budget.swa_slot_bytes
+        self.max_pinned_bytes = min(max_pinned_bytes, budget.byte_limit)
         self.pinned_bytes = 0
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="flexkv-prefetch-query"
@@ -99,6 +79,9 @@ class MooncakeChunkPlanner:
         self._query_client = None
 
     def begin(self, tokens, namespace, client_id, options):
+        minimum = self.block_bytes + (self.swa_slot_bytes if options.swa_aware else 0)
+        if self.max_pinned_bytes < minimum:
+            raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")
         if options.swa_aware and not self.cache.swa_op_constructor.enabled:
             raise ValueError("SWA prefetch requires enabled SWA storage and transfer")
         tokens = np.asarray(tokens)
@@ -223,14 +206,13 @@ class MooncakeChunkPlanner:
                 # plan no transfer rather than mount a hole.
                 matched = start
             start *= self.block_size
-            if not self._pin_prefix(context, start):
-                raise PrefetchCapacityExhausted(
-                    "prefetch pinned-prefix capacity exhausted"
-                )
+            if not self._pin_prefix(context, start, initial=True):
+                return None
         return start, max(start, matched * self.block_size)
 
     def _pin_prefix(
-        self, context: PrefetchContext, end: int, reserved_to_release: int = 0
+        self, context: PrefetchContext, end: int, reserved_to_release: int = 0,
+        *, initial: bool = False,
     ) -> bool:
         cpu = self.cache.cpu_cache_engine
         prefix = copy(context.sequence)
@@ -254,6 +236,8 @@ class MooncakeChunkPlanner:
         delta = amount - context.pinned_bytes
         reserved = self.engine._prefetch.reserved_bytes - reserved_to_release
         if self.pinned_bytes + delta + reserved > self.max_pinned_bytes:
+            if initial and self.pinned_bytes + delta > self.max_pinned_bytes:
+                raise PrefetchCapacityExhausted("prefetch pinned-prefix capacity exhausted")
             return False
         if node is not None:
             cpu.lock_node(node)
