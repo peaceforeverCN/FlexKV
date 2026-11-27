@@ -425,6 +425,8 @@ class PrefetchCoordinator:
         read = self.chunk_reads.get(completion.graph_id)
         if read is not None and chunk.done and read.completed_at is None:
             read.completed_at = self.clock()
+            if read.stalled:
+                self.stalled_chunks -= 1
         session.version += 1
         return True
 
