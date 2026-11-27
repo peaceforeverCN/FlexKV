@@ -20,7 +20,10 @@ from flexkv.cache.cache_engine import (
 )
 from flexkv.common.block import SequenceMeta
 from flexkv.common.transfer import DeviceType, TransferOp, TransferOpGraph, TransferType
-from flexkv.prefetch.types import PrefetchCapacityExhausted, PrefetchSessionCapacityExhausted
+from flexkv.prefetch.types import (
+    PrefetchCapacityExhausted,
+    PrefetchSessionCapacityExhausted,
+)
 
 
 @dataclass
@@ -49,7 +52,6 @@ class PrefetchContext:
     options: Any = None
     adopted: bool = False
     query_latency_s: Optional[float] = None
-    orphan_timer: Any = None
     remote_observation: Any = None
 
 
@@ -75,10 +77,15 @@ class MooncakeChunkPlanner:
         self.cache = engine.cache_engine
         from flexkv.prefetch.budget import resolve_prefetch_budget
 
-        if isinstance(max_pinned_bytes, bool) or not isinstance(max_pinned_bytes, int) or max_pinned_bytes <= 0:
+        if (
+            isinstance(max_pinned_bytes, bool)
+            or not isinstance(max_pinned_bytes, int)
+            or max_pinned_bytes <= 0
+        ):
             raise ValueError("max_pinned_bytes must be a positive integer")
         budget = resolve_prefetch_budget(
-            engine.model_config, engine.cache_config,
+            engine.model_config,
+            engine.cache_config,
             cpu_blocks=int(self.cache.cpu_cache_engine.num_total_blocks),
         )
         self.block_size = budget.tokens_per_block
@@ -98,7 +105,6 @@ class MooncakeChunkPlanner:
         self._contexts_lock = threading.Lock()
         self._closed = False
         self._max_query_contexts = int(engine.cache_config.prefetch_max_sessions)
-        self._orphan_ttl_s = min(30.0, float(engine.cache_config.prefetch_result_ttl_s))
 
     def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
         from flexkv.common.block import PreparedPrefix
@@ -115,8 +121,9 @@ class MooncakeChunkPlanner:
         if options.candidate_start_token > len(tokens):
             raise ValueError("candidate_start_token exceeds request length")
         if prepared_prefix is not None and (
-                not isinstance(prepared_prefix, PreparedPrefix)
-                or not prepared_prefix.covers(tokens, self.block_size, namespace)):
+            not isinstance(prepared_prefix, PreparedPrefix)
+            or not prepared_prefix.covers(tokens, self.block_size, namespace)
+        ):
             raise ValueError("prepared prefix does not match prefetch query")
         context = PrefetchContext(
             tokens.copy(),
@@ -129,12 +136,16 @@ class MooncakeChunkPlanner:
             options=options,
         )
         context.tokens.setflags(write=False)
-        executor = self._bootstrap_executor if context.bootstrap_query else self.executor
+        executor = (
+            self._bootstrap_executor if context.bootstrap_query else self.executor
+        )
         with self._contexts_lock:
             if self._closed:
                 raise RuntimeError("prefetch planner is closed")
             if len(self._contexts) >= self._max_query_contexts:
-                raise PrefetchSessionCapacityExhausted("prefetch query capacity exhausted")
+                raise PrefetchSessionCapacityExhausted(
+                    "prefetch query capacity exhausted"
+                )
             self._contexts[id(context)] = context
             try:
                 context.future = executor.submit(self._query, context)
@@ -143,12 +154,6 @@ class MooncakeChunkPlanner:
                 raise
         try:
             context.future.add_done_callback(lambda _: self._query_done(context))
-            if context.bootstrap_query:
-                context.orphan_timer = threading.Timer(
-                    self._orphan_ttl_s, self.cancel_unadopted, args=(context,)
-                )
-                context.orphan_timer.daemon = True
-                context.orphan_timer.start()
         except BaseException:
             self.cancel_unadopted(context)
             context.future.add_done_callback(lambda _: self._forget_context(context))
@@ -167,8 +172,6 @@ class MooncakeChunkPlanner:
                 runtime.changed.notify_all()
 
     def _forget_context(self, context):
-        if context.orphan_timer is not None:
-            context.orphan_timer.cancel()
         with self._contexts_lock:
             if self._contexts.get(id(context)) is context:
                 del self._contexts[id(context)]
@@ -198,7 +201,9 @@ class MooncakeChunkPlanner:
         for context in pending:
             self.cancel_unadopted(context)
 
-    def adopt(self, context, tokens, namespace, client_id, options, *, prepared_prefix=None):
+    def adopt(
+        self, context, tokens, namespace, client_id, options, *, prepared_prefix=None
+    ):
         from flexkv.common.block import PreparedPrefix
 
         if not isinstance(context, PrefetchContext):
@@ -207,29 +212,37 @@ class MooncakeChunkPlanner:
         with context.query_lock:
             with self._contexts_lock:
                 registered = self._contexts.get(id(context)) is context
-            if (not registered or context.adopted or context.released
-                    or context.cancel_query.is_set() or context.options != options
-                    or context.bootstrap_query != options.bootstrap_query
-                    or context.client_id != client_id
-                    or tuple(context.namespace or ()) != tuple(namespace or ())
-                    or ids.ndim != 1 or ids.dtype != np.int64
-                    or not np.array_equal(context.tokens, ids)):
+            if (
+                not registered
+                or context.adopted
+                or context.released
+                or context.cancel_query.is_set()
+                or context.options != options
+                or context.bootstrap_query != options.bootstrap_query
+                or context.client_id != client_id
+                or tuple(context.namespace or ()) != tuple(namespace or ())
+                or ids.ndim != 1
+                or ids.dtype != np.int64
+                or not np.array_equal(context.tokens, ids)
+            ):
                 raise ValueError("prefetch query identity mismatch")
             original = context.prepared_prefix
             if original is not prepared_prefix:
-                if (not isinstance(original, PreparedPrefix)
-                        or not isinstance(prepared_prefix, PreparedPrefix)
-                        or original.transport_id != prepared_prefix.transport_id
-                        or original.tokens_per_block != prepared_prefix.tokens_per_block
-                        or original.namespace != prepared_prefix.namespace
-                        or not np.array_equal(original.tokens, prepared_prefix.tokens)):
+                if (
+                    not isinstance(original, PreparedPrefix)
+                    or not isinstance(prepared_prefix, PreparedPrefix)
+                    or original.transport_id != prepared_prefix.transport_id
+                    or original.tokens_per_block != prepared_prefix.tokens_per_block
+                    or original.namespace != prepared_prefix.namespace
+                    or not np.array_equal(original.tokens, prepared_prefix.tokens)
+                ):
                     raise ValueError("prefetch query prepared prefix mismatch")
             context.prepared_prefix = prepared_prefix
             if prepared_prefix is not None and context.remote_observation is not None:
-                prepared_prefix.record_remote_observation(context.swa_aware, context.remote_observation)
+                prepared_prefix.record_remote_observation(
+                    context.swa_aware, context.remote_observation
+                )
             context.adopted = True
-            if context.orphan_timer is not None:
-                context.orphan_timer.cancel()
         return context
 
     @property
@@ -284,7 +297,6 @@ class MooncakeChunkPlanner:
         finally:
             context.query_latency_s = max(0.0, time.monotonic() - started)
 
-
     def _query_impl(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
         # Network queries occur without the radix lock. The query client belongs
         # exclusively to this executor, not foreground GET/PUT. Only the local
@@ -301,11 +313,16 @@ class MooncakeChunkPlanner:
             prefix = context.prepared_prefix
         sequence = (
             prefix.match(context.tokens, self.block_size, context.namespace)
-            if prefix is not None else None
+            if prefix is not None
+            else None
         )
         if sequence is None:
             sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
-        client = self._bootstrap_query_client if context.bootstrap_query else self._query_client
+        client = (
+            self._bootstrap_query_client
+            if context.bootstrap_query
+            else self._query_client
+        )
         if client is None:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
@@ -325,23 +342,37 @@ class MooncakeChunkPlanner:
         # re-asks the store about blocks the CPU tier already holds -- the
         # common case, and every key costs a round trip -- and hides any stored
         # span whose own prefix has since been evicted.
-        start_block = 0 if context.bootstrap_query else self._resume_block(sequence, context.swa_aware)
+        start_block = (
+            0
+            if context.bootstrap_query
+            else self._resume_block(sequence, context.swa_aware)
+        )
         context.query_start_block = start_block
-        observation = prefix.remote_observation(context.swa_aware) if prefix is not None else None
+        observation = (
+            prefix.remote_observation(context.swa_aware) if prefix is not None else None
+        )
         if observation is not None:
             covered, observed_start, observed_end, observed_checkpoints = observation
-            if (sequence.num_blocks <= covered and start_block >= observed_start
-                    and prefix.covers(context.tokens, self.block_size, context.namespace)):
+            if (
+                sequence.num_blocks <= covered
+                and start_block >= observed_start
+                and prefix.covers(context.tokens, self.block_size, context.namespace)
+            ):
                 context.checkpoints = tuple(
                     end for end in observed_checkpoints if end <= len(context.tokens)
                 )
                 matched = max(start_block, min(sequence.num_blocks, observed_end))
                 if context.swa_aware:
-                    matched = max(start_block, max(
-                        (end // self.block_size for end in context.checkpoints), default=0
-                    ))
+                    matched = max(
+                        start_block,
+                        max(
+                            (end // self.block_size for end in context.checkpoints),
+                            default=0,
+                        ),
+                    )
                 self._record_remote_observation(
-                    context, (sequence.num_blocks, start_block, matched, context.checkpoints)
+                    context,
+                    (sequence.num_blocks, start_block, matched, context.checkpoints),
                 )
                 return sequence, matched
         matched = start_block
@@ -374,7 +405,9 @@ class MooncakeChunkPlanner:
             matched += count
             usable = matched
             if context.swa_aware:
-                usable = checkpoints[-1] // self.block_size if checkpoints else start_block
+                usable = (
+                    checkpoints[-1] // self.block_size if checkpoints else start_block
+                )
             self._publish_query(context, sequence, usable, checkpoints)
             if count != len(keys):
                 break
@@ -390,7 +423,8 @@ class MooncakeChunkPlanner:
             )
         if not context.cancel_query.is_set():
             self._record_remote_observation(
-                context, (sequence.num_blocks, start_block, matched, context.checkpoints)
+                context,
+                (sequence.num_blocks, start_block, matched, context.checkpoints),
             )
         return sequence, matched
 
@@ -423,8 +457,12 @@ class MooncakeChunkPlanner:
         return start, target
 
     def _pin_prefix(
-        self, context: PrefetchContext, end: int, reserved_to_release: int = 0,
-        *, initial: bool = False,
+        self,
+        context: PrefetchContext,
+        end: int,
+        reserved_to_release: int = 0,
+        *,
+        initial: bool = False,
     ) -> bool:
         cpu = self.cache.cpu_cache_engine
         prefix = copy(context.sequence)
@@ -449,7 +487,9 @@ class MooncakeChunkPlanner:
         reserved = self.engine._prefetch.reserved_bytes - reserved_to_release
         if self.pinned_bytes + delta + reserved > self.max_pinned_bytes:
             if initial and self.pinned_bytes + delta > self.max_pinned_bytes:
-                raise PrefetchCapacityExhausted("prefetch pinned-prefix capacity exhausted")
+                raise PrefetchCapacityExhausted(
+                    "prefetch pinned-prefix capacity exhausted"
+                )
             return False
         if node is not None:
             cpu.lock_node(node)
@@ -657,8 +697,6 @@ class MooncakeChunkPlanner:
             self._closed = True
             pending = tuple(self._contexts.values())
         for context in pending:
-            if context.orphan_timer is not None:
-                context.orphan_timer.cancel()
             self.cancel_query(context)
         self.executor.shutdown(wait=True, cancel_futures=True)
         self._bootstrap_executor.shutdown(wait=True, cancel_futures=True)

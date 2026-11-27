@@ -217,6 +217,8 @@ class _StoreAdmission:
     retain_slots: bool = False
     reset: bool = False
 
+
+
 @dataclass(frozen=True)
 class _PrefetchLookup:
     """Packed query identity and its unlaunched, asynchronously admitted GET."""
@@ -2687,6 +2689,26 @@ class FlexKVConnector:
         )
 
     @property
+    def has_queued_prefetch_commands(self):
+        return any(
+            entry.get("admission") is not None and not entry["admission"].done()
+            for entry in getattr(self, "_prefetch_sessions", {}).values()
+        )
+
+    @property
+    def formal_prefetch_query_backlog(self):
+        pending = 0
+        for entry in getattr(self, "_prefetch_sessions", {}).values():
+            snapshot = entry.get("progress")
+            if (
+                not entry.get("bootstrap_query", False)
+                and not getattr(snapshot, "terminal", False)
+                and getattr(snapshot, "query_latency_s", None) is None
+            ):
+                pending += 1
+        return pending > 1
+
+    @property
     def tokenizer_prefetch_state(self):
         return {rid: self.local_prefetch_snapshot(rid)
                 for rid in tuple(getattr(self, "_prefetch_sessions", {}))}
@@ -2833,6 +2855,7 @@ class FlexKVConnector:
             lookup=None,
             admission_state="pending",
             early=local,
+            bootstrap_query=bootstrap_query,
             candidate_start_token=candidate_start_token,
         )
         payload = {"ticket": ticket, "error": None}

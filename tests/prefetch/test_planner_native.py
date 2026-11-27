@@ -1001,7 +1001,7 @@ def test_bootstrap_query_context_rebinds_canonical_prepared_observation(env):
         env.planner.release(retry)
 
 
-@pytest.mark.parametrize("stop", ["ttl", "reset", "shutdown"])
+@pytest.mark.parametrize("stop", ["cancel", "reset", "shutdown"])
 def test_bootstrap_unadopted_query_is_bounded_cancelled_and_drained(env, monkeypatch, stop):
     from flexkv.prefetch.types import PrefetchSessionCapacityExhausted
 
@@ -1012,11 +1012,6 @@ def test_bootstrap_unadopted_query_is_bounded_cancelled_and_drained(env, monkeyp
         assert proceed.wait(5)
         return len(keys)
 
-    def timer(interval, function, args):
-        return NS(interval=interval, function=function, args=args,
-                  start=lambda: None, cancel=lambda: None)
-
-    monkeypatch.setattr(threading, "Timer", timer)
     monkeypatch.setattr(env.planner, "_max_query_contexts", 1)
     env.planner._bootstrap_query_client = NS(batch_exists=query)
     options = PrefetchOptions(bootstrap_query=True)
@@ -1026,9 +1021,8 @@ def test_bootstrap_unadopted_query_is_bounded_cancelled_and_drained(env, monkeyp
         with pytest.raises(PrefetchSessionCapacityExhausted):
             env.planner.begin(env.tokens, None, 0, options)
         with env.engine.cache_engine._cache_tree_lock:
-            if stop == "ttl":
-                assert context.orphan_timer.interval == 30
-                context.orphan_timer.function(*context.orphan_timer.args)
+            if stop == "cancel":
+                env.planner.cancel_unadopted(context)
             else:
                 env.c.stop_all(stop)
         assert context.cancel_query.is_set() and not env.c.drained
@@ -1037,11 +1031,15 @@ def test_bootstrap_unadopted_query_is_bounded_cancelled_and_drained(env, monkeyp
         proceed.set()
         context.future.result(timeout=2)
         env.planner.cancel_unadopted(context)
-    assert env.c.drained
+    assert env.c.drained and not env.planner._contexts
+    if stop == "cancel":
+        retry = env.planner.begin(env.tokens, None, 0, options)
+        retry.future.result(timeout=2)
+        env.planner.cancel_unadopted(retry)
+        assert not env.planner._contexts
 
 
-@pytest.mark.parametrize("failure", ["timer_start", "callback"])
-def test_bootstrap_postsubmit_setup_failure_cancels_and_drains(env, monkeypatch, failure):
+def test_bootstrap_postsubmit_setup_failure_cancels_and_drains(env, monkeypatch):
     entered, proceed, forgotten = threading.Event(), threading.Event(), threading.Event()
     contexts = []
     query = env.planner._query
@@ -1060,25 +1058,17 @@ def test_bootstrap_postsubmit_setup_failure_cancels_and_drains(env, monkeypatch,
     monkeypatch.setattr(env.planner, "_query", blocked_query)
     monkeypatch.setattr(env.planner, "_forget_context", record_forget)
     env.planner._bootstrap_query_client = NS(batch_exists=lambda keys: len(keys))
-    if failure == "timer_start":
-        def timer(interval, function, args):
-            def start_timer():
-                assert entered.wait(2)
-                raise RuntimeError("timer start failed")
-            return NS(start=start_timer, cancel=lambda: None)
-        monkeypatch.setattr(threading, "Timer", timer)
-    else:
-        add_callback = Future.add_done_callback
-        calls = []
+    add_callback = Future.add_done_callback
+    calls = []
 
-        def fail_once(future, callback):
-            calls.append(True)
-            if len(calls) == 1:
-                assert entered.wait(2)
-                raise RuntimeError("callback setup failed")
-            return add_callback(future, callback)
+    def fail_once(future, callback):
+        calls.append(True)
+        if len(calls) == 1:
+            assert entered.wait(2)
+            raise RuntimeError("callback setup failed")
+        return add_callback(future, callback)
 
-        monkeypatch.setattr(Future, "add_done_callback", fail_once)
+    monkeypatch.setattr(Future, "add_done_callback", fail_once)
     try:
         with pytest.raises(RuntimeError, match="failed"):
             env.planner.begin(env.tokens, None, 0, PrefetchOptions(bootstrap_query=True))

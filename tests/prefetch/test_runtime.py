@@ -497,8 +497,16 @@ def test_bootstrap_server_validates_before_query_setup(invalid):
     begin.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "query_done", [False, True], ids=["query_running", "query_completed"]
+)
 @pytest.mark.parametrize("outcome", ["admitted", "session_capacity", "query_capacity"])
-def test_bootstrap_native_manager_adopts_same_query_and_canonical_prefix(outcome):
+def test_bootstrap_native_manager_adopts_same_query_and_canonical_prefix(
+    outcome,
+    query_done,
+    monkeypatch,
+):
+    """A valid pending receipt outlives the former orphan TTL, even after query completion."""
     import pickle
     import numpy as np
 
@@ -527,6 +535,26 @@ def test_bootstrap_native_manager_adopts_same_query_and_canonical_prefix(outcome
     backend._closed = False
     backend._max_query_contexts = 1 if outcome == "query_capacity" else 8
     backend._orphan_ttl_s = 30
+    timers = []
+
+    class Timer:
+        def __init__(self, interval, function, args):
+            self.interval, self.function, self.args = interval, function, args
+            self.active = False
+            timers.append(self)
+
+        def start(self):
+            self.active = True
+
+        def cancel(self):
+            self.active = False
+
+        def advance(self, elapsed):
+            if self.active and elapsed >= self.interval:
+                self.active = False
+                self.function(*self.args)
+
+    monkeypatch.setattr(threading, "Timer", Timer)
     query_started, query_finish = threading.Event(), threading.Event()
     contexts = []
     observation = (2, 0, 2, ())
@@ -571,6 +599,16 @@ def test_bootstrap_native_manager_adopts_same_query_and_canonical_prefix(outcome
         )
         assert query_started.wait(2) and not receipt.done()
         assert len(contexts) == 1 and contexts[0].client_id == 7
+        context = contexts[0]
+        if query_done:
+            query_finish.set()
+            context.future.result(timeout=2)
+        for timer in timers:
+            timer.advance(31)
+        assert not receipt.done() and not receipt.running()
+        assert not context.adopted and not context.cancel_query.is_set()
+        assert backend._contexts[id(context)] is context
+        assert not timers
         if outcome == "query_capacity":
             rejected = manager.prefetch_control_async(
                 "start_report", token_ids=ids, options=engine._prefetch_options,
