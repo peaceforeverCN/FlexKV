@@ -1414,6 +1414,8 @@ def test_l3_formal_frame_replicates_target_and_owner_metrics_without_extra_rpc()
     manager.complete_progress(0, terminal=False)
     for connector in (leader, follower):
         assert not connector.check_prefetch_progress("r")
+        if connector is leader:
+            assert mailbox.messages[-1][1]["storage_metrics"] == snapshot.storage_metrics
         assert connector.observed_l3_prefix_end("r") == 8
         assert connector.get_recs_metrics() == snapshot.storage_metrics
     calls = len(manager.prefetch_control_async.mock_calls)
@@ -1425,6 +1427,9 @@ def test_l3_formal_frame_replicates_target_and_owner_metrics_without_extra_rpc()
     manager.complete_progress(1)
     for connector in (leader, follower):
         assert connector.check_prefetch_progress("r")
+        if connector is leader:
+            assert "storage_metrics" not in mailbox.messages[-1][1]
+        assert connector.get_recs_metrics() == snapshot.storage_metrics
         assert connector.observed_l3_prefix_end("r") == 4
         assert connector.peek_prefetch_loaded_span("r") == (2, 2)
     follower_manager.prefetch_control_async.assert_not_called()
@@ -1450,12 +1455,21 @@ def test_l3_early_frame_preserves_promoted_formal_target_without_rpc():
     payload = {"entries": {"r": dict(ticket=ticket, token_ids=ids,
                                       namespace=None, candidate_start_token=0)}}
     leader.sync_early_prefetch(payload)
+    assert "storage_metrics" in frames[-1]
     follower.sync_early_prefetch({})
     assert follower.observed_l3_prefix_end("r") == 8
     assert follower.get_recs_metrics() == leader.get_recs_metrics()
-    assert follower.prefetch_async("r", ids) == ticket
-    leader.sync_early_prefetch({"entries": {}})
+    leader.sync_early_prefetch(payload)
+    assert "storage_metrics" not in frames[-1]
+    assert "token_ids" not in frames[-1]["entries"]["r"]
     follower.sync_early_prefetch({})
+    assert follower.get_recs_metrics() == leader.get_recs_metrics()
+    assert follower.prefetch_async("r", ids) == ticket
+    leader._cache_prefetch_storage_metrics(dict(leader.get_recs_metrics(), reserved_bytes=0))
+    leader.sync_early_prefetch({"entries": {}})
+    assert frames[-1]["storage_metrics"]["reserved_bytes"] == 0
+    follower.sync_early_prefetch({})
+    assert follower.get_recs_metrics()["reserved_bytes"] == 0
     assert follower.observed_l3_prefix_end("r") == 8
     assert not follower._prefetch_sessions["r"]["early"]
     follower_manager.prefetch_control_async.assert_not_called()
@@ -1489,6 +1503,7 @@ def test_l3_metrics_cache_is_optional_validated_and_pure_read():
     manager = _Manager()
     connector = _connector(manager)
     assert connector.get_recs_metrics() == {}
+    assert connector._prefetch_storage_metrics_delta() is None
     connector._cache_prefetch_storage_metrics(None)
     connector._cache_prefetch_storage_metrics(dict(
         scheduler_visible_bw_bps=2e9, native_bw_bps=0,
@@ -1512,6 +1527,37 @@ def test_l3_cancel_and_reset_retire_replication_and_metrics_cache():
     connector.cancel_prefetch("r")
     assert connector.observed_l3_prefix_end("r") == 0
     connector._queued_prefetch_l3_targets["other"] = 8
+    connector._last_synced_prefetch_storage_metrics = dict(connector._prefetch_storage_metrics)
     connector.reset()
     assert connector._queued_prefetch_l3_targets == {}
     assert connector.get_recs_metrics() == {}
+    assert connector._last_synced_prefetch_storage_metrics is None
+
+
+def test_storage_metrics_delta_reuses_state_and_does_not_lose_follower_values():
+    methods = {
+        name: getattr(FlexKVConnector, name) for name in (
+            "_cache_prefetch_storage_metrics", "get_recs_metrics",
+            "_prefetch_storage_metrics_delta",
+        )
+    }
+    observer = type("Observer", (), methods)
+    leader, follower = observer(), observer()
+    values = dict(scheduler_visible_bw_bps=4e9, reserved_bytes=24, stall_ewma=0.1)
+    leader._cache_prefetch_storage_metrics(values)
+    retained = leader._prefetch_storage_metrics
+    leader._cache_prefetch_storage_metrics(dict(values))
+    assert leader._prefetch_storage_metrics is retained
+    first = leader._prefetch_storage_metrics_delta()
+    follower._cache_prefetch_storage_metrics(first)
+    assert follower.get_recs_metrics() == values
+    assert leader._prefetch_storage_metrics_delta() is None
+    follower._cache_prefetch_storage_metrics(None)
+    assert follower.get_recs_metrics() == values
+    leader._cache_prefetch_storage_metrics(dict(values, reserved_bytes=0))
+    second = leader._prefetch_storage_metrics_delta()
+    follower._cache_prefetch_storage_metrics(second)
+    assert first["reserved_bytes"] == 24
+    assert follower.get_recs_metrics()["reserved_bytes"] == 0
+    leader._last_synced_prefetch_storage_metrics = None
+    assert leader._prefetch_storage_metrics_delta() == second

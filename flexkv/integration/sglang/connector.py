@@ -3131,6 +3131,8 @@ class FlexKVConnector:
     def _cache_prefetch_storage_metrics(self, metrics):
         if not isinstance(metrics, dict):
             return
+        if metrics == getattr(self, "_prefetch_storage_metrics", {}):
+            return
         values = {
             name: value for name, value in metrics.items()
             if isinstance(name, str) and not isinstance(value, bool)
@@ -3142,6 +3144,16 @@ class FlexKVConnector:
     def get_recs_metrics(self):
         """Return the last owner observation; never issue a control request."""
         return dict(getattr(self, "_prefetch_storage_metrics", {}))
+
+    def _prefetch_storage_metrics_delta(self):
+        metrics = getattr(self, "_prefetch_storage_metrics", {})
+        if not metrics or metrics == getattr(
+            self, "_last_synced_prefetch_storage_metrics", None
+        ):
+            return None
+        published = dict(metrics)
+        self._last_synced_prefetch_storage_metrics = published
+        return published
 
     def local_prefetch_snapshot(self, rid):
         """Inspect already received owner state without RPC, waits or collectives."""
@@ -3236,7 +3248,10 @@ class FlexKVConnector:
             wire["l3_target_tokens"] = {
                 rid: self.observed_l3_prefix_end(rid) for rid in wire_entries
             }
-            wire["storage_metrics"] = self.get_recs_metrics()
+            wire.pop("storage_metrics", None)
+            metrics_delta = self._prefetch_storage_metrics_delta()
+            if metrics_delta is not None:
+                wire["storage_metrics"] = metrics_delta
             for name in ("ready", "states", "wait"):
                 if isinstance(wire.get(name), dict):
                     wire[name] = {rid: value for rid, value in wire[name].items() if rid in wire_entries}
@@ -3622,7 +3637,7 @@ class FlexKVConnector:
         entry["demand"] = True
         entry["early"] = False
         payload = dict(done=False, error=None, handle=None, loaded_tokens=0, spans=(),
-                       l3_target_tokens=0, storage_metrics={},
+                       l3_target_tokens=0,
                        admission=PrefetchTicketAdmission(entry["ticket"], "pending"))
         if self._sync_ctx.is_sync_leader:
             try:
@@ -3632,7 +3647,7 @@ class FlexKVConnector:
                     entry["ticket"], entry.get("admission_state", "pending"))
                 snapshot = entry["progress"]
                 payload["l3_target_tokens"] = self.observed_l3_prefix_end(rid)
-                payload["storage_metrics"] = self.get_recs_metrics()
+
                 if (
                     self._queued_prefetch_terminal(snapshot)
                     and entry["lookup"] is not None
@@ -3649,6 +3664,9 @@ class FlexKVConnector:
                         )
             except Exception as exc:
                 payload["error"] = str(exc)
+            metrics_delta = self._prefetch_storage_metrics_delta()
+            if metrics_delta is not None:
+                payload["storage_metrics"] = metrics_delta
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 payload, channel=FlexKVScatterChannel.PREFETCH_PROGRESS,
@@ -4043,6 +4061,7 @@ class FlexKVConnector:
         getattr(self, "_early_prefetch_retired", set()).clear()
         self.__dict__.setdefault("_queued_prefetch_l3_targets", {}).clear()
         self._prefetch_storage_metrics = {}
+        self._last_synced_prefetch_storage_metrics = None
         self._drain_pending_store_batch()
         # A deferred batch holds registered transfers that the counter is
         # already waiting for. Launch it before the drain below, or the wait

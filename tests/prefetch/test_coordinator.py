@@ -782,3 +782,28 @@ def test_storage_partial_bytes_do_not_prorate_fixed_swa_snapshot():
         assert metrics["completed_bytes"] == expected_bytes
         assert metrics["wasted_bytes"] == 42 - expected_bytes
         assert metrics["native_bw_bps"] == (8e9 if expected_bytes == 42 else 0)
+
+
+def test_storage_snapshots_reuse_one_published_state_until_values_change():
+    import pickle
+    from unittest.mock import Mock
+
+    c, b, clock, h = setup()
+    c.storage.metrics = Mock(wraps=c.storage.metrics)
+    first = c.snapshot(h)
+    other = c.start(list(range(8)))
+    second = c.snapshot(other)
+    assert first.storage_metrics is second.storage_metrics
+    c.storage.metrics.assert_called_once()
+    restored = pickle.loads(pickle.dumps({h: first, other: second}))
+    assert restored[h].storage_metrics is restored[other].storage_metrics
+    c.storage.note_stall()
+    updated = c.snapshot(h)
+    assert updated.storage_metrics is not first.storage_metrics
+    assert first.storage_metrics["stall_ewma"] == 0
+    assert updated.storage_metrics["stall_ewma"] > 0
+    c.reserved_bytes = 42
+    assert c.snapshot(h).storage_metrics["reserved_bytes"] == 42
+    external = c.storage_metrics()
+    external["reserved_bytes"] = 99
+    assert c.snapshot(h).storage_metrics["reserved_bytes"] == 42

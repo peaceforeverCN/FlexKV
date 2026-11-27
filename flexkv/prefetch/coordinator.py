@@ -97,6 +97,8 @@ class PrefetchCoordinator:
         self.storage = RobustStorageBandwidthTracker()
         self.chunk_reads: Dict[int, ChunkRead] = {}
         self.stalled_chunks = 0
+        self._storage_metrics_key = None
+        self._storage_metrics_snapshot = None
         self._next_id = 0
         self.accepting = True
         freeze_policies()
@@ -187,16 +189,28 @@ class PrefetchCoordinator:
                 self.stalled_chunks += 1
                 self.storage.note_stall()
 
+    def _published_storage_metrics(self):
+        key = (
+            self.reserved_bytes, self.stalled_chunks,
+            self.storage.scheduler_visible_bw_bps, self.storage.native_bw_bps,
+            self.storage.dev_s, self.storage.stall_ewma,
+            self.storage.wasted_bytes, self.storage.completed_bytes,
+        )
+        if key != self._storage_metrics_key:
+            metrics = self.storage.metrics(
+                reserved_bytes=self.reserved_bytes, stalled_chunks=self.stalled_chunks,
+            )
+            values = dict(vars(metrics))
+            values.update(
+                scheduler_visible_bw_bps=metrics.scheduler_visible_bw_bps,
+                wasted_fetch_ratio=metrics.wasted_fetch_ratio,
+            )
+            self._storage_metrics_snapshot = values
+            self._storage_metrics_key = key
+        return self._storage_metrics_snapshot
+
     def storage_metrics(self):
-        metrics = self.storage.metrics(
-            reserved_bytes=self.reserved_bytes, stalled_chunks=self.stalled_chunks,
-        )
-        values = dict(vars(metrics))
-        values.update(
-            scheduler_visible_bw_bps=metrics.scheduler_visible_bw_bps,
-            wasted_fetch_ratio=metrics.wasted_fetch_ratio,
-        )
-        return values
+        return dict(self._published_storage_metrics())
 
     def tick(self):
         self._observe_stalls()
@@ -554,7 +568,7 @@ class PrefetchCoordinator:
 
     def snapshot(self, handle):
         if handle in self.expired:
-            return replace(self.expired[handle], storage_metrics=self.storage_metrics())
+            return replace(self.expired[handle], storage_metrics=self._published_storage_metrics())
         session = self._get(handle)
         terminal = session.terminal_at is not None
         state = "terminal" if terminal else ("draining" if session.reason else "active")
@@ -604,7 +618,7 @@ class PrefetchCoordinator:
                 and session.committed < session.target
                 and session.read_started_at is not None
             ),
-            storage_metrics=self.storage_metrics(),
+            storage_metrics=self._published_storage_metrics(),
         )
 
     def next_wakeup(self, poll_s):
