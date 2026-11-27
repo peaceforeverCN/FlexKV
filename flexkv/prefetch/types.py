@@ -111,6 +111,11 @@ class PrefetchSnapshot:
     sealed_submit_seq: Optional[int]
     lease_valid: bool
     error: Optional[str] = None
+    query_latency_s: Optional[float] = None
+    read_started_at: Optional[float] = None
+    read_latency_s: Optional[float] = None
+    planned_start_token: int = 0
+    read_complete: bool = False
 
     @property
     def loaded_tokens(self) -> int:

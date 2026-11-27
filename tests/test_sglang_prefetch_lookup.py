@@ -1075,3 +1075,52 @@ def test_server_manager_preserves_prepared_prefix_in_all_foreground_paths():
     assert peer.control_async.call_args.kwargs["prepared_prefix"] is prefix
     manager.prefetch_control_async("start_report", **common).result()
     assert peer.control_async.call_args.kwargs["prepared_prefix"] is prefix
+
+
+def test_prefetch_latency_samples_are_bounded_validated_and_recorded_once():
+    connector = _connector(_Manager())
+    assert connector.queued_prefetch_query_p90() is None
+    for index in range(70):
+        entry = dict(
+            progress=SimpleNamespace(
+                query_latency_s=index / 1000, read_latency_s=index / 100
+            )
+        )
+        connector._record_prefetch_latencies(entry)
+        connector._record_prefetch_latencies(entry)
+        if index == 2:
+            assert connector.queued_prefetch_query_p90() is None
+    assert len(connector._prefetch_query_latency) == 64
+    assert len(connector._prefetch_read_latency) == 64
+    assert connector.queued_prefetch_query_p90() == 0.063
+    assert connector.queued_prefetch_read_p90() == 0.63
+    for value in (None, True, -1, float("nan"), float("inf")):
+        connector._record_prefetch_latencies(
+            dict(progress=SimpleNamespace(query_latency_s=value, read_latency_s=value))
+        )
+    assert len(connector._prefetch_query_latency) == 64
+
+
+def test_local_snapshot_distinguishes_partial_metadata_and_final_read_prediction():
+    connector = _connector(_Manager())
+    connector.prefetch_async("r", np.arange(8))
+    entry = connector._prefetch_sessions["r"]
+    entry["progress"] = SimpleNamespace(
+        terminal=False,
+        lease_valid=True,
+        reusable_prefix_end_token=4,
+        l3_loaded_spans=(),
+        planned_end_token=8,
+        planned_start_token=4,
+        query_latency_s=None,
+        read_started_at=10,
+        stop_reason=None,
+    )
+    snapshot = connector.local_prefetch_snapshot("r")
+    assert snapshot["metadata_complete"] and not snapshot["metadata_done"]
+    assert snapshot["read_started_at"] == 10
+    assert snapshot["benefit_tokens"] == 4
+    entry["progress"].query_latency_s = 0.01
+    entry["progress"].read_complete = True
+    snapshot = connector.local_prefetch_snapshot("r")
+    assert snapshot["metadata_done"] and snapshot["read_complete"]

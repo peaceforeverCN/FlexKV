@@ -39,7 +39,7 @@ import signal
 import socket
 import struct
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
@@ -216,8 +216,6 @@ class _StoreAdmission:
     error: str = ""
     retain_slots: bool = False
     reset: bool = False
-
-
 
 @dataclass(frozen=True)
 class _PrefetchLookup:
@@ -2622,6 +2620,38 @@ class FlexKVConnector:
             bootstrap_query=bootstrap_query,
         )
 
+    @staticmethod
+    def _prefetch_latency_p90(samples):
+        if len(samples) < 4:
+            return None
+        ordered = sorted(samples)
+        return ordered[(9 * len(ordered) - 1) // 10]
+
+    def queued_prefetch_query_p90(self):
+        return self._prefetch_latency_p90(getattr(self, "_prefetch_query_latency", ()))
+
+    def queued_prefetch_read_p90(self):
+        return self._prefetch_latency_p90(getattr(self, "_prefetch_read_latency", ()))
+
+    def _record_prefetch_latencies(self, entry):
+        snapshot = entry.get("progress")
+        for kind in ("query", "read"):
+            field = kind + "_latency_s"
+            recorded = field + "_recorded"
+            value = getattr(snapshot, field, None)
+            if (
+                not entry.get(recorded)
+                and not isinstance(value, bool)
+                and isinstance(value, (int, float))
+                and math.isfinite(value)
+                and value >= 0
+            ):
+                samples = self.__dict__.setdefault(
+                    "_prefetch_" + kind + "_latency", deque(maxlen=64)
+                )
+                samples.append(value)
+                entry[recorded] = True
+
     def local_prefetch_snapshot(self, rid):
         """Inspect already received owner state without RPC, waits or collectives."""
         entry = getattr(self, "_prefetch_sessions", {}).get(rid)
@@ -2633,12 +2663,26 @@ class FlexKVConnector:
         terminal = bool(snapshot is not None and snapshot.terminal)
         lease_valid = bool(snapshot is not None and snapshot.lease_valid)
         return dict(
-            ticket=entry["ticket"], admission_state=entry.get("admission_state", "pending"),
-            terminal=terminal, lease_valid=lease_valid,
+            ticket=entry["ticket"],
+            admission_state=entry.get("admission_state", "pending"),
+            terminal=terminal,
+            lease_valid=lease_valid,
             reusable_end=snapshot.reusable_prefix_end_token if lease_valid else 0,
             spans=snapshot.l3_loaded_spans if lease_valid else (),
-            metadata_complete=bool(snapshot is not None and snapshot.planned_end_token is not None),
-            metadata_done=bool(snapshot is not None and snapshot.planned_end_token is not None),
+            metadata_complete=bool(
+                snapshot is not None and snapshot.planned_end_token is not None
+            ),
+            metadata_done=bool(
+                snapshot is not None
+                and (getattr(snapshot, "query_latency_s", None) is not None or terminal)
+            ),
+            read_started_at=getattr(snapshot, "read_started_at", None),
+            read_complete=bool(getattr(snapshot, "read_complete", False)),
+            benefit_tokens=max(
+                0,
+                (getattr(snapshot, "planned_end_token", None) or 0)
+                - getattr(snapshot, "planned_start_token", 0),
+            ),
             error=entry.get("error"),
         )
 
@@ -2779,10 +2823,18 @@ class FlexKVConnector:
         self._release_prefetch_result(rid)
         ticket = getattr(self, "_next_prefetch_ticket", 0)
         self._next_prefetch_ticket = ticket + 1
-        entry = dict(ticket=ticket, admission=None, handle=None, progress=None,
-                     demand=False, error=None, lookup=None,
-                     admission_state="pending", early=local,
-                     candidate_start_token=candidate_start_token)
+        entry = dict(
+            ticket=ticket,
+            admission=None,
+            handle=None,
+            progress=None,
+            demand=False,
+            error=None,
+            lookup=None,
+            admission_state="pending",
+            early=local,
+            candidate_start_token=candidate_start_token,
+        )
         payload = {"ticket": ticket, "error": None}
         if self._sync_ctx.is_sync_leader:
             try:
@@ -2951,6 +3003,7 @@ class FlexKVConnector:
                 snapshots = future.result()
                 for entry in entries:
                     entry["progress"] = snapshots.get(entry["handle"])
+                    self._record_prefetch_latencies(entry)
             except Exception as exc:
                 for entry in entries:
                     entry["error"] = str(exc)

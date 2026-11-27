@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
 import threading
+import time
 from typing import Any, Optional, Tuple
 
 import numpy as np
@@ -47,6 +48,7 @@ class PrefetchContext:
     query_lock: threading.Lock = field(default_factory=threading.Lock)
     options: Any = None
     adopted: bool = False
+    query_latency_s: Optional[float] = None
     orphan_timer: Any = None
     remote_observation: Any = None
 
@@ -276,6 +278,14 @@ class MooncakeChunkPlanner:
         return ready
 
     def _query(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
+        started = time.monotonic()
+        try:
+            return self._query_impl(context)
+        finally:
+            context.query_latency_s = max(0.0, time.monotonic() - started)
+
+
+    def _query_impl(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
         # Network queries occur without the radix lock. The query client belongs
         # exclusively to this executor, not foreground GET/PUT. Only the local
         # boundary match below takes the cache lock, for one radix walk.

@@ -623,3 +623,61 @@ def test_bootstrap_timeout_budget_excludes_reserved_graph_queue():
     finish(c, b.sent[1])
     c.tick()
     assert c.snapshot(early).terminal and c.snapshot(early).loaded_tokens == 4
+
+
+def test_latency_snapshot_distinguishes_confirmed_window_from_final_query():
+    from concurrent.futures import Future
+
+    c, b, clock, h = setup()
+    future = Future()
+    c.sessions[h].context = NS(future=future)
+    b.target = 4
+    b.remote_match_tokens = lambda context: b.target
+    clock.now = 2
+    c.tick()
+    snapshot = c.snapshot(h)
+    assert snapshot.planned_end_token == 4
+    assert snapshot.query_latency_s is None
+    assert snapshot.read_started_at == 2
+    assert not snapshot.read_complete
+    clock.now = 3
+    future.set_result(None)
+    c.converge()
+    assert c.snapshot(h).query_latency_s == 3
+    assert c.snapshot(h).read_complete
+    assert not c.snapshot(h).terminal
+    clock.now = 4
+    c.converge()
+    assert c.snapshot(h).query_latency_s == 3
+    finish(c, b.sent[0])
+    clock.now = 5
+    c.tick()
+    assert c.snapshot(h).read_latency_s == 3
+    assert c.snapshot(h).planned_start_token == 0
+
+
+def test_latency_snapshot_does_not_learn_partial_or_aborted_reads():
+    for aborted in (False, True):
+        c, b, clock, h = setup()
+        c.tick()
+        clock.now = 2
+        if aborted:
+            c.stop(h)
+        for chunk in list(b.sent):
+            finish(c, chunk, success=0 if not aborted else None)
+        c.tick()
+        snapshot = c.snapshot(h)
+        assert snapshot.terminal
+        assert snapshot.read_started_at == 0
+        assert snapshot.read_latency_s is None
+
+
+def test_query_latency_preserves_early_executor_measurement_across_owner_queue():
+    c, b, clock, h = setup()
+    c.sessions[h].context = NS(query_latency_s=0.03)
+    clock.now = 10
+    c.converge()
+    assert c.snapshot(h).query_latency_s == 0.03
+    clock.now = 20
+    c.converge()
+    assert c.snapshot(h).query_latency_s == 0.03

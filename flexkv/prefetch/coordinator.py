@@ -47,6 +47,9 @@ class Session:
     discard_result: bool = False
     sealed_at: Optional[float] = None
     read_budget_s: float = 0.0
+    query_latency_s: Optional[float] = None
+    read_started_at: Optional[float] = None
+    read_latency_s: Optional[float] = None
 
 
 class PrefetchCoordinator:
@@ -209,6 +212,9 @@ class PrefetchCoordinator:
             self.backend.submit_batch(batch)
             for chunk in batch:
                 session = self.graphs[chunk.graph.graph_id]
+                if session.read_started_at is None:
+                    session.read_started_at = self.clock()
+                    session.version += 1
                 if (session.options.bootstrap_query and session.options.policy == "timeout"
                         and session.deadline is None):
                     session.deadline = self.clock() + session.read_budget_s
@@ -264,6 +270,12 @@ class PrefetchCoordinator:
                     session.version += 1
             else:
                 self._extend_remote_target(session)
+            if session.query_latency_s is None and self._remote_query_settled(session):
+                elapsed = getattr(session.context, "query_latency_s", None)
+                session.query_latency_s = (
+                    elapsed if elapsed is not None else max(0.0, self.clock() - session.created)
+                )
+                session.version += 1
             if session.cursor >= session.target:
                 if not self._remote_query_settled(session):
                     return False
@@ -402,6 +414,10 @@ class PrefetchCoordinator:
                 or not self._remote_query_settled(session)):
             return
         session.terminal_at = self.clock()
+        if session.read_started_at is not None and session.reason == "complete":
+            session.read_latency_s = max(
+                0.0, session.terminal_at - session.read_started_at
+            )
         session.version += 1
         logging.getLogger(__name__).info(
             "[FlexKV-Prefetch] epoch=%s session_id=%d policy=%s reason=%s "
@@ -502,6 +518,18 @@ class PrefetchCoordinator:
             session.sealed_seq,
             not session.released and not session.discard_result,
             session.error,
+            query_latency_s=session.query_latency_s,
+            read_started_at=session.read_started_at,
+            read_latency_s=session.read_latency_s,
+            planned_start_token=session.start,
+            read_complete=bool(
+                session.target is not None
+                and session.cursor >= session.target
+                and self._remote_query_settled(session)
+                and session.reason in (None, "complete")
+                and session.committed < session.target
+                and session.read_started_at is not None
+            ),
         )
 
     def next_wakeup(self, poll_s):
