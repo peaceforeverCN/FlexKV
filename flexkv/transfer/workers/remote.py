@@ -33,7 +33,7 @@ def _mooncake_kv_merge_key(op, merge_kv: bool):
         return None
     if getattr(op, "mooncake_store_block_hashes", None) is None:
         return None
-    if op.transfer_type not in (TransferType.REMOTE2H, TransferType.H2REMOTE):
+    if op.transfer_type != TransferType.REMOTE2H:
         return None
     return op.transfer_type
 

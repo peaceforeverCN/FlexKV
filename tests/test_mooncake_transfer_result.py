@@ -265,6 +265,25 @@ class TestMooncakeWorkerCoalesce:
         assert events.index(("op", 5)) < events.index(("control", 9))
         assert events.index(("control", 9)) < events.index(("op", 6))
 
+    def test_adjacent_puts_remain_independent_and_split_read_groups(self, monkeypatch):
+        ops = [
+            _kv_op(1, 1),
+            _kv_op(2, 1),
+            _kv_op(3, 1, TransferType.H2REMOTE),
+            _kv_op(4, 1, TransferType.H2REMOTE),
+            _kv_op(5, 1),
+            _kv_op(6, 1),
+        ]
+        worker, calls, completed, _ = _batch_worker(monkeypatch, ops)
+        worker.run()
+        assert [(call[0], len(call[1])) for call in calls] == [
+            ("get", 2),
+            ("put", 1),
+            ("put", 1),
+            ("get", 2),
+        ]
+        assert [item[0].transfer_op_id for item in completed] == list(range(1, 7))
+
     def test_swa_and_non_mooncake_ops_split_numpy_kv_hashes(self):
         from flexkv.common.pool import PoolId
         from flexkv.transfer.worker import iter_mooncake_transfer_items
