@@ -46,6 +46,7 @@ class Session:
     error: Optional[str] = None
     discard_result: bool = False
     sealed_at: Optional[float] = None
+    read_budget_s: float = 0.0
 
 
 class PrefetchCoordinator:
@@ -84,7 +85,8 @@ class PrefetchCoordinator:
         self.accepting = True
         freeze_policies()
 
-    def start(self, tokens, options=None, namespace=None, client_id=0, *, prepared_prefix=None):
+    def start(self, tokens, options=None, namespace=None, client_id=0, *,
+              prepared_prefix=None, query_context=None):
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
@@ -96,13 +98,33 @@ class PrefetchCoordinator:
         handle = PrefetchHandle(self.epoch, self._next_id)
         self._next_id += 1
         now = self.clock()
-        context = self.backend.begin(
-            tokens, namespace, client_id, options,
-            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
-        )
+        if query_context is not None and not options.bootstrap_query:
+            raise ValueError("query_context requires bootstrap_query")
+        context = query_context
+        if context is None:
+            context = self.backend.begin(
+                tokens, namespace, client_id, options,
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+            )
+        adopt = getattr(self.backend, "adopt", None)
+        if query_context is not None and adopt is None:
+            raise ValueError("backend cannot adopt a prefetch query")
+        if adopt is not None:
+            try:
+                context = adopt(
+                    context, tokens, namespace, client_id, options, prepared_prefix=prepared_prefix,
+                )
+            except Exception:
+                self.backend.cancel_unadopted(context)
+                raise
         n = max(0, len(tokens) - options.candidate_start_token)
-        deadline = now + options.budget(n) if options.policy == "timeout" else None
-        self.sessions[handle] = Session(handle, options, now, deadline, context)
+        deadline = (
+            now + options.budget(n)
+            if options.policy == "timeout" and not options.bootstrap_query else None
+        )
+        self.sessions[handle] = Session(
+            handle, options, now, deadline, context, read_budget_s=options.budget(n)
+        )
         return handle
 
     def _get(self, handle):
@@ -185,6 +207,11 @@ class PrefetchCoordinator:
             # outbox or report a known-not-submitted failure. Ambiguous transport
             # failures keep resources retained and make the runtime unhealthy.
             self.backend.submit_batch(batch)
+            for chunk in batch:
+                session = self.graphs[chunk.graph.graph_id]
+                if (session.options.bootstrap_query and session.options.policy == "timeout"
+                        and session.deadline is None):
+                    session.deadline = self.clock() + session.read_budget_s
         self.reap()
         return len(batch)
 
@@ -211,47 +238,71 @@ class PrefetchCoordinator:
         which does not belong on a control round trip.
         """
         if session.terminal_at is not None or session.reason is not None:
-            return
+            self._finalize(session)
+            return False
         reason = get_policy(session.options.policy)(
             "tick", self.clock(), session.deadline
         )
         if reason:
             self.seal(session, reason)
             self._finalize(session)
-            return
-        if session.target is None:
-            try:
+            return False
+        try:
+            if not session.submitted:
+                settled = self._remote_query_settled(session)
                 bounds = self.backend.resolve(session.context)
-            except PrefetchCapacityExhausted:
-                self.seal(session, "capacity")
-                self._finalize(session)
-                return
-            except Exception as exc:
-                session.error = f"{type(exc).__name__}: {exc}"
-                self.seal(session, "backend_error")
-                self._finalize(session)
-                return
-            if bounds is None:
-                return
-            session.start, session.target = bounds
-            session.cursor = session.committed = session.start
-            session.version += 1
-        if session.cursor >= session.target:
-            self.seal(session, "complete")
+                if bounds is None:
+                    return False
+                if bounds[0] == bounds[1] and not settled:
+                    settled = self._remote_query_settled(session)
+                    bounds = self.backend.resolve(session.context)
+                    if bounds is None or (bounds[0] == bounds[1] and not settled):
+                        return False
+                if (session.start, session.target) != bounds:
+                    session.start, session.target = bounds
+                    session.cursor = session.committed = session.start
+                    session.version += 1
+            else:
+                self._extend_remote_target(session)
+            if session.cursor >= session.target:
+                if not self._remote_query_settled(session):
+                    return False
+                self._extend_remote_target(session)
+                if session.cursor >= session.target:
+                    self.seal(session, "complete")
+                    self._finalize(session)
+                    return False
+        except PrefetchCapacityExhausted:
+            self.seal(session, "capacity")
             self._finalize(session)
+            return False
+        except Exception as exc:
+            session.error = f"{type(exc).__name__}: {exc}"
+            self.seal(session, "backend_error")
+            self._finalize(session)
+            return False
+        return True
+
+    def _extend_remote_target(self, session):
+        if session.target is None or session.reason is not None:
+            return
+        progress = getattr(self.backend, "remote_match_tokens", None)
+        if progress is None:
+            return
+        end = progress(session.context)
+        if (end is not None and end > session.target
+                and end - session.start >= session.options.min_load_tokens):
+            session.target = end
+            session.version += 1
+
+    @staticmethod
+    def _remote_query_settled(session):
+        future = getattr(session.context, "future", None)
+        return future is None or future.done()
 
     def _plan_and_claim(self, session):
         """Reserve one chunk and record ownership before handing it to IPC."""
-        if session.target is None:
-            bounds = self.backend.resolve(session.context)
-            if bounds is None:
-                return None
-            session.start, session.target = bounds
-            session.cursor = session.committed = session.start
-            session.version += 1
-        if session.cursor >= session.target:
-            self.seal(session, "complete")
-            self._finalize(session)
+        if not self._converge(session):
             return None
         if len(session.chunks) >= session.options.max_inflight_chunks:
             return None
@@ -263,8 +314,9 @@ class PrefetchCoordinator:
             self.max_reserved_bytes - self.reserved_bytes,
         )
         if chunk is None:
-            # Do not wait for capacity held by our own pinned prefix.
-            if not session.chunks:
+            # Inflight graphs hold temporary credits; permanent pin pressure
+            # still stops once those graphs have drained.
+            if not session.chunks and not self.reserved_bytes:
                 self.seal(session, "capacity")
                 self._finalize(session)
             return None
@@ -293,8 +345,8 @@ class PrefetchCoordinator:
         session.cursor = chunk.end
         session.submitted += 1
         session.version += 1
-        if session.cursor == session.target:
-            self.seal(session, "complete")
+        if self._remote_query_settled(session):
+            self._converge(session)
         return chunk
 
     def on_completion(self, completion):
@@ -331,6 +383,7 @@ class PrefetchCoordinator:
                     session.sealed_seq = session.submitted
                     if session.sealed_at is None:
                         session.sealed_at = self.clock()
+                    self.backend.cancel_query(session.context)
             self.reserved_bytes -= chunk.nbytes
             del session.chunks[graph_id]
             self.graphs.pop(graph_id, None)
@@ -345,7 +398,8 @@ class PrefetchCoordinator:
             session.spans.append((begin, end))
 
     def _finalize(self, session):
-        if session.reason is None or session.chunks or session.terminal_at is not None:
+        if (session.reason is None or session.chunks or session.terminal_at is not None
+                or not self._remote_query_settled(session)):
             return
         session.terminal_at = self.clock()
         session.version += 1
@@ -483,7 +537,12 @@ class PrefetchCoordinator:
         self.accepting = False
         for handle in list(self.sessions):
             self.stop(handle, reason)
+        cancel_pending = getattr(self.backend, "cancel_unadopted_queries", None)
+        if cancel_pending is not None:
+            cancel_pending()
 
     @property
     def drained(self):
-        return not self.graphs
+        return (not self.graphs and all(
+            self._remote_query_settled(session) for session in self.sessions.values()
+        ) and getattr(self.backend, "metadata_drained", True))

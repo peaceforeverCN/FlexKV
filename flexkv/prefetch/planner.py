@@ -19,7 +19,7 @@ from flexkv.cache.cache_engine import (
 )
 from flexkv.common.block import SequenceMeta
 from flexkv.common.transfer import DeviceType, TransferOp, TransferOpGraph, TransferType
-from flexkv.prefetch.types import PrefetchCapacityExhausted
+from flexkv.prefetch.types import PrefetchCapacityExhausted, PrefetchSessionCapacityExhausted
 
 
 @dataclass
@@ -35,11 +35,20 @@ class PrefetchContext:
     query_start_block: int = 0
     prepared_prefix: Any = None
     min_load_tokens: int = 0
+    bootstrap_query: bool = False
     checkpoints: Tuple[int, ...] = ()
     reusable_end: int = 0
     pinned_bytes: int = 0
     released: bool = False
     cancel_query: threading.Event = field(default_factory=threading.Event)
+    confirmed_blocks: int = 0
+    query_published: bool = False
+    query_invalidated: bool = False
+    query_lock: threading.Lock = field(default_factory=threading.Lock)
+    options: Any = None
+    adopted: bool = False
+    orphan_timer: Any = None
+    remote_observation: Any = None
 
 
 @dataclass
@@ -79,8 +88,20 @@ class MooncakeChunkPlanner:
             max_workers=1, thread_name_prefix="flexkv-prefetch-query"
         )
         self._query_client = None
+        self._bootstrap_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="flexkv-bootstrap-query"
+        )
+        self._bootstrap_query_client = None
+        self._contexts = {}
+        self._contexts_lock = threading.Lock()
+        self._closed = False
+        self._max_query_contexts = int(engine.cache_config.prefetch_max_sessions)
+        self._orphan_ttl_s = min(30.0, float(engine.cache_config.prefetch_result_ttl_s))
 
     def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
+        from flexkv.common.block import PreparedPrefix
+
+        options.validate()
         minimum = self.block_bytes + (self.swa_slot_bytes if options.swa_aware else 0)
         if self.max_pinned_bytes < minimum:
             raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")
@@ -91,6 +112,10 @@ class MooncakeChunkPlanner:
             raise ValueError("prefetch token_ids must be a one-dimensional int64 array")
         if options.candidate_start_token > len(tokens):
             raise ValueError("candidate_start_token exceeds request length")
+        if prepared_prefix is not None and (
+                not isinstance(prepared_prefix, PreparedPrefix)
+                or not prepared_prefix.covers(tokens, self.block_size, namespace)):
+            raise ValueError("prepared prefix does not match prefetch query")
         context = PrefetchContext(
             tokens.copy(),
             list(namespace) if namespace else None,
@@ -98,9 +123,144 @@ class MooncakeChunkPlanner:
             swa_aware=options.swa_aware,
             prepared_prefix=prepared_prefix,
             min_load_tokens=options.min_load_tokens,
+            bootstrap_query=options.bootstrap_query,
+            options=options,
         )
-        context.future = self.executor.submit(self._query, context)
+        context.tokens.setflags(write=False)
+        executor = self._bootstrap_executor if context.bootstrap_query else self.executor
+        with self._contexts_lock:
+            if self._closed:
+                raise RuntimeError("prefetch planner is closed")
+            if len(self._contexts) >= self._max_query_contexts:
+                raise PrefetchSessionCapacityExhausted("prefetch query capacity exhausted")
+            self._contexts[id(context)] = context
+            try:
+                context.future = executor.submit(self._query, context)
+            except BaseException:
+                self._contexts.pop(id(context), None)
+                raise
+        try:
+            context.future.add_done_callback(lambda _: self._query_done(context))
+            if context.bootstrap_query:
+                context.orphan_timer = threading.Timer(
+                    self._orphan_ttl_s, self.cancel_unadopted, args=(context,)
+                )
+                context.orphan_timer.daemon = True
+                context.orphan_timer.start()
+        except BaseException:
+            self.cancel_unadopted(context)
+            context.future.add_done_callback(lambda _: self._forget_context(context))
+            raise
         return context
+
+    def _wake_owner(self):
+        runtime = getattr(self.engine, "_runtime", None)
+        if runtime is not None and not getattr(runtime, "stopping", False):
+            try:
+                runtime.wake.set()
+            except OSError:
+                if not getattr(runtime, "stopping", False):
+                    raise
+            with runtime.changed:
+                runtime.changed.notify_all()
+
+    def _forget_context(self, context):
+        if context.orphan_timer is not None:
+            context.orphan_timer.cancel()
+        with self._contexts_lock:
+            if self._contexts.get(id(context)) is context:
+                del self._contexts[id(context)]
+
+    def _query_done(self, context):
+        if context.cancel_query.is_set() and not context.adopted:
+            self._forget_context(context)
+        self._wake_owner()
+
+    def cancel_unadopted(self, context):
+        if not isinstance(context, PrefetchContext):
+            raise ValueError("invalid prefetch query context")
+        with context.query_lock:
+            if context.adopted:
+                return
+            with self._contexts_lock:
+                if self._contexts.get(id(context)) is not context:
+                    return
+            self.cancel_query(context)
+            if context.future.done():
+                self._forget_context(context)
+        self._wake_owner()
+
+    def cancel_unadopted_queries(self):
+        with self._contexts_lock:
+            pending = tuple(self._contexts.values())
+        for context in pending:
+            self.cancel_unadopted(context)
+
+    def adopt(self, context, tokens, namespace, client_id, options, *, prepared_prefix=None):
+        from flexkv.common.block import PreparedPrefix
+
+        if not isinstance(context, PrefetchContext):
+            raise ValueError("invalid prefetch query context")
+        ids = np.asarray(tokens)
+        with context.query_lock:
+            with self._contexts_lock:
+                registered = self._contexts.get(id(context)) is context
+            if (not registered or context.adopted or context.released
+                    or context.cancel_query.is_set() or context.options != options
+                    or context.bootstrap_query != options.bootstrap_query
+                    or context.client_id != client_id
+                    or tuple(context.namespace or ()) != tuple(namespace or ())
+                    or ids.ndim != 1 or ids.dtype != np.int64
+                    or not np.array_equal(context.tokens, ids)):
+                raise ValueError("prefetch query identity mismatch")
+            original = context.prepared_prefix
+            if original is not prepared_prefix:
+                if (not isinstance(original, PreparedPrefix)
+                        or not isinstance(prepared_prefix, PreparedPrefix)
+                        or original.transport_id != prepared_prefix.transport_id
+                        or original.tokens_per_block != prepared_prefix.tokens_per_block
+                        or original.namespace != prepared_prefix.namespace
+                        or not np.array_equal(original.tokens, prepared_prefix.tokens)):
+                    raise ValueError("prefetch query prepared prefix mismatch")
+            context.prepared_prefix = prepared_prefix
+            if prepared_prefix is not None and context.remote_observation is not None:
+                prepared_prefix.record_remote_observation(context.swa_aware, context.remote_observation)
+            context.adopted = True
+            if context.orphan_timer is not None:
+                context.orphan_timer.cancel()
+        return context
+
+    @property
+    def metadata_drained(self):
+        with self._contexts_lock:
+            return all(context.future.done() for context in self._contexts.values())
+
+    def _record_remote_observation(self, context, observation):
+        with context.query_lock:
+            context.remote_observation = observation
+            prefix = context.prepared_prefix
+            if prefix is not None:
+                prefix.record_remote_observation(context.swa_aware, observation)
+
+    def _publish_query(self, context, sequence, confirmed_blocks, checkpoints):
+        with context.query_lock:
+            context.sequence = sequence
+            context.confirmed_blocks = int(confirmed_blocks)
+            context.checkpoints = tuple(checkpoints)
+            context.query_published = True
+        self._wake_owner()
+
+    def remote_match_tokens(self, context: PrefetchContext) -> Optional[int]:
+        if context.query_invalidated:
+            return None
+        if context.future.done():
+            sequence, matched = context.future.result()
+            context.sequence = sequence
+            return int(matched) * self.block_size if sequence is not None else 0
+        with context.query_lock:
+            if not context.query_published:
+                return None
+            return context.confirmed_blocks * self.block_size
 
     def _resume_block(self, sequence: SequenceMeta, swa_aware: bool) -> int:
         """The CPU-resident prefix this prefetch can extend, in blocks.
@@ -127,17 +287,24 @@ class MooncakeChunkPlanner:
 
         if context.cancel_query.is_set():
             return None, 0
+        with context.query_lock:
+            prefix = context.prepared_prefix
         sequence = (
-            context.prepared_prefix.match(context.tokens, self.block_size, context.namespace)
-            if context.prepared_prefix is not None else None
+            prefix.match(context.tokens, self.block_size, context.namespace)
+            if prefix is not None else None
         )
         if sequence is None:
             sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
-        if self._query_client is None:
+        client = self._bootstrap_query_client if context.bootstrap_query else self._query_client
+        if client is None:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
             )
-            self._query_client = MooncakeStoreClient(config, query_only=True)
+            client = MooncakeStoreClient(config, query_only=True)
+            if context.bootstrap_query:
+                self._bootstrap_query_client = client
+            else:
+                self._query_client = client
         remote = self.cache.remote_cache_engine
         # Anchor the scan at the boundary a transfer could resume from, not at
         # token 0. Publication is contiguous by construction (_pin_prefix
@@ -148,9 +315,8 @@ class MooncakeChunkPlanner:
         # re-asks the store about blocks the CPU tier already holds -- the
         # common case, and every key costs a round trip -- and hides any stored
         # span whose own prefix has since been evicted.
-        start_block = self._resume_block(sequence, context.swa_aware)
+        start_block = 0 if context.bootstrap_query else self._resume_block(sequence, context.swa_aware)
         context.query_start_block = start_block
-        prefix = context.prepared_prefix
         observation = prefix.remote_observation(context.swa_aware) if prefix is not None else None
         if observation is not None:
             covered, observed_start, observed_end, observed_checkpoints = observation
@@ -164,6 +330,9 @@ class MooncakeChunkPlanner:
                     matched = max(start_block, max(
                         (end // self.block_size for end in context.checkpoints), default=0
                     ))
+                self._record_remote_observation(
+                    context, (sequence.num_blocks, start_block, matched, context.checkpoints)
+                )
                 return sequence, matched
         matched = start_block
         checkpoints = []
@@ -176,7 +345,7 @@ class MooncakeChunkPlanner:
                 swa_keys = [
                     remote._build_pool_key(str(h), PoolKind.SWA) for h in hashes
                 ]
-                exists = self._query_client.batch_exists_impl(keys + swa_keys)
+                exists = client.batch_exists_impl(keys + swa_keys)
                 if len(exists) != 2 * len(keys):
                     raise RuntimeError("invalid Mooncake checkpoint metadata result")
                 count = next(
@@ -189,10 +358,14 @@ class MooncakeChunkPlanner:
                     if found == 1
                 )
             else:
-                count = int(self._query_client.batch_exists(keys))
+                count = int(client.batch_exists(keys))
             if not 0 <= count <= len(keys):
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
+            usable = matched
+            if context.swa_aware:
+                usable = checkpoints[-1] // self.block_size if checkpoints else start_block
+            self._publish_query(context, sequence, usable, checkpoints)
             if count != len(keys):
                 break
         context.checkpoints = tuple(checkpoints)
@@ -205,20 +378,18 @@ class MooncakeChunkPlanner:
                 if checkpoints
                 else start_block
             )
-        if prefix is not None and not context.cancel_query.is_set():
-            prefix.record_remote_observation(
-                context.swa_aware,
-                (sequence.num_blocks, start_block, matched, context.checkpoints),
+        if not context.cancel_query.is_set():
+            self._record_remote_observation(
+                context, (sequence.num_blocks, start_block, matched, context.checkpoints)
             )
         return sequence, matched
 
     def resolve(self, context: PrefetchContext) -> Optional[Tuple[int, int]]:
-        if not context.future.done():
+        remote_tokens = self.remote_match_tokens(context)
+        if remote_tokens is None and not context.query_invalidated:
             return None
-        context.sequence, matched = context.future.result()
         if context.sequence is None:
             return 0, 0
-        # Set by _query before it scanned; result() above orders that write.
         queried_from = context.query_start_block
         with self.cache._cache_tree_lock:
             local = self.cache.cpu_cache_engine.match(context.sequence)
@@ -229,14 +400,13 @@ class MooncakeChunkPlanner:
                 min(ready, int(local.swa_hit_blocks)) if context.swa_aware else ready
             )
             if start < queried_from:
-                # The resident prefix shrank while the query ran, so
-                # [start, queried_from) was never probed. A contiguous
-                # publication cannot skip it and nothing above it is reachable:
-                # plan no transfer rather than mount a hole.
-                matched = start
+                context.query_invalidated = True
+                self.cancel_query(context)
             start *= self.block_size
-            target = max(start, matched * self.block_size)
+            target = start if context.query_invalidated else max(start, remote_tokens)
             if target - start < context.min_load_tokens:
+                return start, start
+            if context.bootstrap_query and target == start:
                 return start, start
             if not self._pin_prefix(context, start, initial=True):
                 return None
@@ -273,11 +443,11 @@ class MooncakeChunkPlanner:
             return False
         if node is not None:
             cpu.lock_node(node)
-        if context.node is not None:
-            cpu.unlock(context.node)
         # Full-KV locks and snapshot locks are independent: SWA has its own LRU.
         if swa_node is not None:
             cpu._pin_swa_node(swa_node)
+        if context.node is not None:
+            cpu.unlock(context.node)
         if context.swa_node is not None:
             context.swa_node.dec_swa_lock_ref()
             cpu.index.unlock(context.swa_node)
@@ -451,9 +621,10 @@ class MooncakeChunkPlanner:
     def release(self, context: PrefetchContext) -> None:
         if context.released:
             return
+        self.cancel_query(context)
+        if not context.future.done():
+            raise RuntimeError("cannot release an undrained prefetch query")
         context.released = True
-        context.cancel_query.set()
-        context.future.cancel()
         with self.cache._cache_tree_lock:
             if context.node is not None:
                 self.cache.cpu_cache_engine.unlock(context.node)
@@ -464,6 +635,7 @@ class MooncakeChunkPlanner:
                 context.swa_node = None
             self.pinned_bytes -= context.pinned_bytes
             context.pinned_bytes = 0
+        self._forget_context(context)
 
     @staticmethod
     def cancel_query(context: PrefetchContext) -> None:
@@ -471,4 +643,14 @@ class MooncakeChunkPlanner:
         context.future.cancel()
 
     def shutdown(self) -> None:
+        with self._contexts_lock:
+            self._closed = True
+            pending = tuple(self._contexts.values())
+        for context in pending:
+            if context.orphan_timer is not None:
+                context.orphan_timer.cancel()
+            self.cancel_query(context)
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self._bootstrap_executor.shutdown(wait=True, cancel_futures=True)
+        for context in pending:
+            self._forget_context(context)

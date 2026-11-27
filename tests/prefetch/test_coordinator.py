@@ -494,3 +494,132 @@ def test_expired_result_is_safe_empty_terminal_and_tombstones_are_bounded():
     assert len(c.expired) == 8 and not c.sessions
     with pytest.raises(KeyError):
         c.snapshot(handles[0])
+
+
+def test_confirmed_final_query_race_is_resampled_by_converge():
+    from concurrent.futures import Future
+
+    c, b, clock, h = setup(max_inflight_chunks=1)
+    future = Future()
+    future.set_running_or_notify_cancel()
+    c.sessions[h].context = NS(future=future)
+    b.target = 4
+    b.remote_match_tokens = lambda context: b.target
+    c.tick()
+    assert c.snapshot(h).stop_reason is None
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.snapshot(h).loaded_tokens == 4 and not c.snapshot(h).terminal
+
+    calls = []
+
+    def final_race(context):
+        calls.append(True)
+        if len(calls) == 1:
+            b.target = 8
+            future.set_result(None)
+            return 4
+        return b.target
+
+    b.remote_match_tokens = final_race
+    c.converge()
+    assert c.snapshot(h).planned_end_token == 8
+    assert not c.snapshot(h).terminal and len(b.sent) == 1
+    c.tick()
+    finish(c, b.sent[1])
+    c.tick()
+    assert c.snapshot(h).terminal and c.snapshot(h).loaded_tokens == 8
+
+
+def test_confirmed_empty_resolve_race_samples_before_waiting():
+    from concurrent.futures import Future
+
+    c, b, clock, h = setup()
+    future = Future()
+    future.set_running_or_notify_cancel()
+    c.sessions[h].context = NS(future=future)
+    bounds = iter([(0, 0), (0, 4)])
+    b.resolve = lambda context: next(bounds, (0, 4))
+    b.remote_match_tokens = lambda context: 4
+    c.tick()
+    assert len(b.sent) == 1 and c.snapshot(h).stop_reason is None
+    future.set_result(None)
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.snapshot(h).terminal and c.snapshot(h).loaded_tokens == 4
+
+
+@pytest.mark.parametrize("reason", ["request_abort", "reset", "shutdown"])
+def test_confirmed_running_query_keeps_context_until_drain(reason):
+    from concurrent.futures import Future
+
+    c, b, clock, h = setup()
+    future = Future()
+    future.set_running_or_notify_cancel()
+    c.sessions[h].context = NS(future=future)
+    b.metadata_ready = False
+    b.cancel_query = lambda context: context.future.cancel()
+    c.stop(h, reason)
+    c.release(h)
+    assert not c.drained and not c.snapshot(h).terminal and not b.releases
+    future.set_result(None)
+    c.converge()
+    assert c.drained and c.snapshot(h).terminal and len(b.releases) == 1
+
+
+def test_bootstrap_timeout_budget_starts_at_first_claim_not_query_queue():
+    from concurrent.futures import Future
+
+    clock, b = Clock(), Backend(target=4)
+    c = PrefetchCoordinator(b, clock=clock)
+    h = c.start([1] * 20, PrefetchOptions(
+        policy="timeout", bootstrap_query=True, timeout_budget_s=5,
+        chunk_max_blocks=4,
+    ))
+    future = Future()
+    future.set_running_or_notify_cancel()
+    c.sessions[h].context = NS(future=future)
+    b.metadata_ready = False
+    clock.now = 100
+    c.tick()
+    assert c.sessions[h].deadline is None and not c.snapshot(h).terminal
+    future.set_result(None)
+    b.metadata_ready = True
+    c.converge()
+    assert c.sessions[h].deadline is None
+    submit = b.submit_batch
+
+    def delayed_submit(chunks):
+        assert c.sessions[h].deadline is None
+        clock.now = 150
+        submit(chunks)
+
+    b.submit_batch = delayed_submit
+    clock.now = 110
+    c.tick()
+    assert c.sessions[h].deadline == 155 and len(b.sent) == 1
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.snapshot(h).terminal and c.snapshot(h).loaded_tokens == 4
+
+
+def test_bootstrap_timeout_budget_excludes_reserved_graph_queue():
+    clock, b = Clock(), Backend(target=4)
+    c = PrefetchCoordinator(b, clock=clock, max_reserved_bytes=4)
+    foreground = c.start([1] * 20, PrefetchOptions(chunk_max_blocks=4))
+    early = c.start([2] * 20, PrefetchOptions(
+        policy="timeout", bootstrap_query=True, timeout_budget_s=5,
+        chunk_max_blocks=4,
+    ))
+    c.tick()
+    assert c.snapshot(foreground).submitted_chunks == 1
+    assert c.snapshot(early).submitted_chunks == 0
+    assert c.snapshot(early).stop_reason is None and c.sessions[early].deadline is None
+    clock.now = 100
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.snapshot(foreground).terminal
+    assert c.snapshot(early).submitted_chunks == 1 and c.sessions[early].deadline == 105
+    finish(c, b.sent[1])
+    c.tick()
+    assert c.snapshot(early).terminal and c.snapshot(early).loaded_tokens == 4

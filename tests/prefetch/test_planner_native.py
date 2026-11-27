@@ -397,9 +397,11 @@ def test_metadata_query_is_outside_cache_lock_and_stops_between_batches(env):
     assert entered.wait(2)
     env.c.demand([h])
     env.c.tick()
-    assert env.c.snapshot(h).terminal
+    assert not env.c.snapshot(h).terminal and not env.c.drained
     proceed.set()
     env.c.sessions[h].context.future.result(timeout=2)
+    env.c.tick()
+    assert env.c.snapshot(h).terminal and env.c.drained
     assert calls == [256]
     assert env.sent == []
 
@@ -715,3 +717,397 @@ def test_transient_pin_admission_retries_instead_of_terminal_miss(env, monkeypat
         assert env.planner.resolve(context) == (0, len(env.tokens))
     finally:
         env.planner.release(context)
+
+
+def test_confirmed_first_window_reads_while_second_exists_is_blocked(env):
+    entered, proceed = threading.Event(), threading.Event()
+    calls = []
+
+    def query(keys):
+        calls.append(len(keys))
+        if len(calls) == 2:
+            entered.set()
+            assert proceed.wait(5)
+        return len(keys)
+
+    env.planner._query_client = NS(batch_exists=query)
+    handle = env.c.start(np.arange(1200, dtype=np.int64), PrefetchOptions(chunk_max_blocks=2))
+    context = env.c.sessions[handle].context
+    try:
+        assert entered.wait(2)
+        assert not context.future.done()
+        env.c.converge()
+        assert env.c.snapshot(handle).planned_end_token == 1024
+        env.c.tick()
+        assert len(env.sent) == 1 and env.c.snapshot(handle).stop_reason is None
+        finish(env, env.sent[0])
+        env.c.tick()
+        assert env.c.snapshot(handle).loaded_tokens == 8
+        assert not context.future.done() and calls == [256, 44]
+        env.c.stop(handle)
+        assert not env.c.drained and not env.c.snapshot(handle).terminal
+    finally:
+        proceed.set()
+        context.future.result(timeout=2)
+
+
+def test_bootstrap_query_does_not_block_foreground_executor(env):
+    entered, proceed = threading.Event(), threading.Event()
+
+    def bootstrap(keys):
+        entered.set()
+        assert proceed.wait(5)
+        return len(keys)
+
+    env.planner._bootstrap_query_client = NS(batch_exists=bootstrap)
+    early = env.c.start(env.tokens, PrefetchOptions(bootstrap_query=True))
+    context = env.c.sessions[early].context
+    try:
+        assert entered.wait(2)
+        foreground = env.c.start(env.tokens, PrefetchOptions(chunk_max_blocks=2))
+        env.c.sessions[foreground].context.future.result(timeout=2)
+        env.c.tick()
+        assert env.c.snapshot(foreground).submitted_chunks == 1
+        assert env.c.snapshot(early).submitted_chunks == 0 and not context.future.done()
+        env.c.release(early)
+        assert early in env.c.sessions and not env.c.drained
+    finally:
+        proceed.set()
+        context.future.result(timeout=2)
+        env.c.tick()
+    assert early not in env.c.sessions
+
+
+@pytest.mark.parametrize("final_count,expected", [(44, 1), (2, 0)])
+def test_bootstrap_minload_waits_for_later_confirmed_window(env, final_count, expected):
+    entered, proceed = threading.Event(), threading.Event()
+    calls = []
+
+    def query(keys):
+        calls.append(len(keys))
+        if len(calls) == 2:
+            entered.set()
+            assert proceed.wait(5)
+            return final_count
+        return len(keys)
+
+    env.planner._bootstrap_query_client = NS(batch_exists=query)
+    handle = env.c.start(np.arange(1200, dtype=np.int64), PrefetchOptions(
+        bootstrap_query=True, min_load_tokens=1056, chunk_max_blocks=2,
+    ))
+    context = env.c.sessions[handle].context
+    try:
+        assert entered.wait(2)
+        env.c.converge()
+        env.c.tick()
+        assert not env.sent and env.c.snapshot(handle).planned_end_token is None
+        assert not env.c.snapshot(handle).terminal and env.planner.pinned_bytes == 0
+    finally:
+        proceed.set()
+        context.future.result(timeout=2)
+    env.c.tick()
+    assert len(env.sent) == expected
+    if not expected:
+        assert env.c.snapshot(handle).terminal and env.c.snapshot(handle).loaded_tokens == 0
+
+
+def test_confirmed_narrow_query_prefix_shrink_does_not_mount_unprobed_gap(env):
+    tokens = np.arange(1200, dtype=np.int64)
+    sequence = SequenceMeta(tokens, 4)
+    env.cpu.insert(sequence, env.cpu.take(2), num_insert_blocks=2)
+    entered, proceed = threading.Event(), threading.Event()
+    calls = []
+
+    def query(keys):
+        calls.append(len(keys))
+        if len(calls) == 2:
+            entered.set()
+            assert proceed.wait(5)
+        return len(keys)
+
+    env.planner._query_client = NS(batch_exists=query)
+    handle = env.c.start(tokens, PrefetchOptions(
+        min_load_tokens=1100, chunk_max_blocks=2,
+    ))
+    context = env.c.sessions[handle].context
+    try:
+        assert entered.wait(2)
+        env.c.converge()
+        assert context.query_start_block == 2 and env.planner.pinned_bytes == 0
+        physical = env.cpu.take(64, strict=True)
+        env.cpu.recycle(physical)
+        assert env.cpu.match(sequence).num_matched_blocks == 0
+        env.c.tick()
+        assert context.query_invalidated and not env.sent
+    finally:
+        proceed.set()
+        context.future.result(timeout=2)
+    env.c.converge()
+    env.c.tick()
+    assert env.c.snapshot(handle).terminal and env.c.snapshot(handle).loaded_tokens == 0
+    assert not env.sent and calls == [256, 42]
+
+
+def test_confirmed_first_read_reconfirms_extended_prefix_pin(env, monkeypatch):
+    sequence = SequenceMeta(env.tokens, 4)
+    env.cpu.insert(sequence, env.cpu.take(2), num_insert_blocks=2)
+    handle = env.c.start(env.tokens, PrefetchOptions(chunk_max_blocks=2))
+    context = env.c.sessions[handle].context
+    context.future.result(timeout=2)
+    env.c.converge()
+    assert env.planner.pinned_bytes == 2 * env.planner.block_bytes
+    env.cpu.insert(sequence, env.cpu.take(2), num_insert_blocks=4)
+    events = []
+    lock, unlock = env.cpu.lock_node, env.cpu.unlock
+
+    def record_lock(node):
+        events.append("lock")
+        return lock(node)
+
+    def record_unlock(node):
+        events.append("unlock")
+        return unlock(node)
+
+    monkeypatch.setattr(env.cpu, "lock_node", record_lock)
+    monkeypatch.setattr(env.cpu, "unlock", record_unlock)
+    env.c.tick()
+    assert events[:2] == ["lock", "unlock"]
+    assert env.planner.pinned_bytes == 4 * env.planner.block_bytes
+    assert next(iter(env.sent[0]._op_map.values())).src_block_ids.tolist() == [4, 5]
+
+
+def test_confirmed_swa_metadata_does_not_report_durable_checkpoint(swa_env):
+    env = swa_env
+    tokens = np.arange(1200, dtype=np.int64)
+    sequence = SequenceMeta(tokens, 4)
+    tail = str(sequence.block_hashes[-1])
+    entered, proceed = threading.Event(), threading.Event()
+    calls = []
+
+    def query(keys):
+        calls.append(len(keys))
+        if len(calls) == 2:
+            entered.set()
+            assert proceed.wait(5)
+        return [int(key.startswith("KV:") or key.split(":")[1] == tail) for key in keys]
+
+    env.planner._bootstrap_query_client = NS(batch_exists_impl=query)
+    handle = env.c.start(tokens, PrefetchOptions(
+        bootstrap_query=True, swa_aware=True, chunk_max_blocks=2,
+    ))
+    context = env.c.sessions[handle].context
+    try:
+        assert entered.wait(2)
+        env.c.tick()
+        assert not env.sent and env.c.snapshot(handle).loaded_tokens == 0
+        assert env.planner.pinned_bytes == 0
+    finally:
+        proceed.set()
+        context.future.result(timeout=2)
+    env.c.tick()
+    assert len(env.sent) == 1 and env.c.snapshot(handle).loaded_tokens == 0
+    env.c.stop(handle)
+    finish_swa(env, env.sent[0])
+    env.c.tick()
+    assert env.c.snapshot(handle).terminal and env.c.snapshot(handle).loaded_tokens == 0
+    assert env.cpu.match(sequence).swa_hit_blocks == 0
+
+
+def test_bootstrap_preadmission_queries_under_tree_lock_and_adopts_same_context(env):
+    from unittest.mock import Mock
+
+    sequence = SequenceMeta(env.tokens, 4)
+    env.cpu.insert(sequence, env.cpu.take(2), num_insert_blocks=2)
+    exists = Mock(side_effect=lambda keys: len(keys))
+    env.planner._bootstrap_query_client = NS(batch_exists=exists)
+    wake = threading.Event()
+    env.engine._runtime = NS(wake=wake, changed=threading.Condition())
+    options = PrefetchOptions(bootstrap_query=True, chunk_max_blocks=2)
+    with env.engine.cache_engine._cache_tree_lock:
+        context = env.planner.begin(env.tokens, None, 0, options)
+        context.future.result(timeout=2)
+    assert wake.wait(2) and context.query_start_block == 0
+    assert exists.call_args.args[0] == [str(h) for h in sequence.block_hashes]
+    handle = env.c.start(env.tokens, options, query_context=context)
+    assert env.c.sessions[handle].context is context and context.adopted
+    env.planner.cancel_unadopted(context)
+    assert not context.cancel_query.is_set()
+    env.c.tick()
+    assert env.c.sessions[handle].start == 8 and exists.call_count == 1
+    assert next(iter(env.sent[0]._op_map.values())).src_block_ids.tolist() == [2, 3]
+    with pytest.raises(ValueError, match="identity"):
+        env.c.start(env.tokens, options, query_context=context)
+
+
+@pytest.mark.parametrize("mismatch", ["tokens", "namespace", "client", "options", "forged"])
+def test_bootstrap_query_context_rejects_identity_mismatch(env, mismatch):
+    from copy import copy
+    from dataclasses import replace
+
+    options = PrefetchOptions(bootstrap_query=True)
+    env.planner._bootstrap_query_client = NS(batch_exists=lambda keys: len(keys))
+    context = env.planner.begin(env.tokens, ["tenant"], 0, options)
+    context.future.result(timeout=2)
+    tokens, namespace, client, requested = env.tokens, ["tenant"], 0, options
+    supplied = context
+    if mismatch == "tokens":
+        tokens = env.tokens.copy()
+        tokens[-1] += 1
+    elif mismatch == "namespace":
+        namespace = ["other"]
+    elif mismatch == "client":
+        client = 1
+    elif mismatch == "options":
+        requested = replace(options, min_load_tokens=4)
+    else:
+        supplied = copy(context)
+    try:
+        with pytest.raises(ValueError, match="identity"):
+            env.c.start(tokens, requested, namespace, client, query_context=supplied)
+        assert not env.c.sessions and not env.sent and not context.adopted
+        if mismatch == "forged":
+            assert not context.cancel_query.is_set()
+    finally:
+        env.planner.cancel_unadopted(context)
+
+
+def test_bootstrap_query_context_rebinds_canonical_prepared_observation(env):
+    import pickle
+    from flexkv.common.block import PreparedPrefix
+    from unittest.mock import Mock
+
+    original = PreparedPrefix(env.tokens, 4, ["tenant"])
+    canonical = pickle.loads(pickle.dumps(original))
+    options = PrefetchOptions(bootstrap_query=True)
+    exists = Mock(side_effect=lambda keys: len(keys))
+    env.planner._bootstrap_query_client = NS(batch_exists=exists)
+    context = env.planner.begin(
+        env.tokens[:16], ["tenant"], 0, options, prepared_prefix=original,
+    )
+    context.future.result(timeout=2)
+    assert canonical.remote_observation(False) is None
+    handle = env.c.start(
+        env.tokens[:16], options, ["tenant"], 0,
+        prepared_prefix=canonical, query_context=context,
+    )
+    assert env.c.sessions[handle].context is context and context.prepared_prefix is canonical
+    assert canonical.remote_observation(False) == original.remote_observation(False)
+    retry = env.planner.begin(
+        env.tokens[:8], ["tenant"], 0, options, prepared_prefix=canonical,
+    )
+    try:
+        assert retry.future.result(timeout=2)[1] == 2 and exists.call_count == 1
+    finally:
+        env.planner.release(retry)
+
+
+@pytest.mark.parametrize("stop", ["ttl", "reset", "shutdown"])
+def test_bootstrap_unadopted_query_is_bounded_cancelled_and_drained(env, monkeypatch, stop):
+    from flexkv.prefetch.types import PrefetchSessionCapacityExhausted
+
+    entered, proceed = threading.Event(), threading.Event()
+
+    def query(keys):
+        entered.set()
+        assert proceed.wait(5)
+        return len(keys)
+
+    def timer(interval, function, args):
+        return NS(interval=interval, function=function, args=args,
+                  start=lambda: None, cancel=lambda: None)
+
+    monkeypatch.setattr(threading, "Timer", timer)
+    monkeypatch.setattr(env.planner, "_max_query_contexts", 1)
+    env.planner._bootstrap_query_client = NS(batch_exists=query)
+    options = PrefetchOptions(bootstrap_query=True)
+    context = env.planner.begin(env.tokens, None, 0, options)
+    try:
+        assert entered.wait(2)
+        with pytest.raises(PrefetchSessionCapacityExhausted):
+            env.planner.begin(env.tokens, None, 0, options)
+        with env.engine.cache_engine._cache_tree_lock:
+            if stop == "ttl":
+                assert context.orphan_timer.interval == 30
+                context.orphan_timer.function(*context.orphan_timer.args)
+            else:
+                env.c.stop_all(stop)
+        assert context.cancel_query.is_set() and not env.c.drained
+        assert not env.c.sessions and not env.sent and env.planner.pinned_bytes == 0
+    finally:
+        proceed.set()
+        context.future.result(timeout=2)
+        env.planner.cancel_unadopted(context)
+    assert env.c.drained
+
+
+@pytest.mark.parametrize("failure", ["timer_start", "callback"])
+def test_bootstrap_postsubmit_setup_failure_cancels_and_drains(env, monkeypatch, failure):
+    entered, proceed, forgotten = threading.Event(), threading.Event(), threading.Event()
+    contexts = []
+    query = env.planner._query
+    forget = env.planner._forget_context
+
+    def blocked_query(context):
+        contexts.append(context)
+        entered.set()
+        assert proceed.wait(5)
+        return query(context)
+
+    def record_forget(context):
+        forget(context)
+        forgotten.set()
+
+    monkeypatch.setattr(env.planner, "_query", blocked_query)
+    monkeypatch.setattr(env.planner, "_forget_context", record_forget)
+    env.planner._bootstrap_query_client = NS(batch_exists=lambda keys: len(keys))
+    if failure == "timer_start":
+        def timer(interval, function, args):
+            def start_timer():
+                assert entered.wait(2)
+                raise RuntimeError("timer start failed")
+            return NS(start=start_timer, cancel=lambda: None)
+        monkeypatch.setattr(threading, "Timer", timer)
+    else:
+        add_callback = Future.add_done_callback
+        calls = []
+
+        def fail_once(future, callback):
+            calls.append(True)
+            if len(calls) == 1:
+                assert entered.wait(2)
+                raise RuntimeError("callback setup failed")
+            return add_callback(future, callback)
+
+        monkeypatch.setattr(Future, "add_done_callback", fail_once)
+    try:
+        with pytest.raises(RuntimeError, match="failed"):
+            env.planner.begin(env.tokens, None, 0, PrefetchOptions(bootstrap_query=True))
+        context = contexts[0]
+        assert context.cancel_query.is_set() and not env.c.drained
+        assert not env.c.sessions and env.planner.pinned_bytes == 0
+    finally:
+        proceed.set()
+        contexts[0].future.result(timeout=2)
+    assert forgotten.wait(2) and env.c.drained and not env.planner._contexts
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_bootstrap_late_metadata_wake_ignores_only_stopping_socket(env, stopped):
+    calls = []
+    runtime = NS(stopping=stopped, changed=threading.Condition(), state_lock=threading.Lock())
+
+    def close_during_wake():
+        calls.append(True)
+        runtime.stopping = True
+        raise OSError("wake socket closed")
+
+    runtime.wake = NS(set=close_during_wake)
+    env.engine._runtime = runtime
+    with runtime.state_lock:
+        env.planner._wake_owner()
+    assert len(calls) == (0 if stopped else 1)
+    runtime.stopping = False
+    runtime.wake = NS(set=lambda: (_ for _ in ()).throw(OSError("unexpected wake failure")))
+    with pytest.raises(OSError, match="unexpected"):
+        env.planner._wake_owner()
+    runtime.stopping = True

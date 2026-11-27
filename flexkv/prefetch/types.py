@@ -47,11 +47,14 @@ class PrefetchOptions:
     candidate_start_token: int = 0
     swa_aware: bool = False
     min_load_tokens: int = 0
+    bootstrap_query: bool = False
 
     def validate(self) -> None:
         from .policy import get_policy
 
         get_policy(self.policy)
+        if not isinstance(self.bootstrap_query, bool):
+            raise ValueError("bootstrap_query must be a boolean")
         for name in ("chunk_max_blocks", "max_inflight_chunks"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
