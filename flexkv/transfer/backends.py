@@ -1130,30 +1130,53 @@ class MooncakeStoreBackend(StorageBackend):
         completes hangs its graph and leaks every cache block the plan holds,
         which is strictly worse than completing with all-False.
         """
-        expected = int(op.valid_block_num)
+        return self.transfer_merged_blocks(
+            worker, [(op, src_block_ids, dst_block_ids)])[0]
+
+    def transfer_merged_blocks(
+        self,
+        worker: "TransferWorkerBase",
+        entries: List[Tuple["WorkerTransferOp", torch.Tensor, torch.Tensor]],
+    ) -> List[Tuple[Tuple[bool, ...], int]]:
+        """Share one SDK call, retaining each original op's result span."""
+        if not entries:
+            return []
+        counts = [int(op.valid_block_num) for op, _, _ in entries]
+        expected = sum(counts)
+        ptrs: List[int] = []
         sizes: List[int] = []
+        keys: List[str] = []
+        direction = entries[0][0].transfer_type
         try:
-            ptrs, sizes, keys = self._keys_and_ptrs(
-                op, src_block_ids, dst_block_ids)
-            if len(keys) != expected:
-                raise ValueError(
-                    "Mooncake key count does not match transfer block count: "
-                    f"keys={len(keys)}, blocks={expected}")
-            if op.transfer_type == TransferType.H2REMOTE:
+            for (op, src_block_ids, dst_block_ids), count in zip(entries, counts):
+                if op.transfer_type != direction:
+                    raise ValueError("Mooncake batch cannot mix reads and writes")
+                op_ptrs, op_sizes, op_keys = self._keys_and_ptrs(
+                    op, src_block_ids, dst_block_ids)
+                if not (len(op_ptrs) == len(op_sizes) == len(op_keys) == count):
+                    raise ValueError(
+                        "Mooncake pointer/size/key count does not match transfer "
+                        f"block count for op {op.transfer_op_id}: "
+                        f"ptrs={len(op_ptrs)}, sizes={len(op_sizes)}, "
+                        f"keys={len(op_keys)}, blocks={count}")
+                ptrs.extend(op_ptrs)
+                sizes.extend(op_sizes)
+                keys.extend(op_keys)
+            if direction == TransferType.H2REMOTE:
                 results = self.mooncake_client.batch_put(keys, ptrs, sizes)
                 verb = "put"
-            elif op.transfer_type == TransferType.REMOTE2H:
+            elif direction == TransferType.REMOTE2H:
                 results = self.mooncake_client.batch_get(keys, ptrs, sizes)
                 verb = "get"
                 if is_mooncake_fault_inject_enabled():
-                    results = inject_mooncake_fault(results, op.transfer_type)
+                    results = inject_mooncake_fault(results, direction)
                     flexkv_logger.info(
                         "Mooncake-store batch get results after fault "
                         f"injection: {results}")
             else:
                 raise ValueError(
                     "MooncakeStoreBackend only supports H2REMOTE/REMOTE2H, "
-                    f"got {op.transfer_type}")
+                    f"got {direction}")
             if len(results) != expected:
                 raise ValueError(
                     "Mooncake result count does not match transfer block "
@@ -1164,17 +1187,21 @@ class MooncakeStoreBackend(StorageBackend):
                 flexkv_logger.warning(
                     f"Mooncake-store batch {verb} partially failed for "
                     f"{len(failed)}/{len(block_results)} block(s) "
-                    f"(op {op.transfer_op_id}, graph {op.transfer_graph_id}); "
+                    f"(ops {[op.transfer_op_id for op, _, _ in entries]}); "
                     f"first failing key(s): {[keys[i] for i in failed[:4]]}")
         except Exception:
             flexkv_logger.error(
                 "Mooncake transfer failed; reporting all blocks unsuccessful "
-                f"for op_id={op.transfer_op_id}",
+                f"for op_ids={[op.transfer_op_id for op, _, _ in entries]}",
                 exc_info=True,
             )
             block_results = (False,) * expected
-        # Bytes actually moved, not the batch's nominal size: a miss transfers
-        # nothing, and counting it inflates the bandwidth the trace reports.
-        moved = sum(
-            size for size, ok in zip(sizes, block_results) if ok)
-        return block_results, moved
+        completions = []
+        offset = 0
+        for count in counts:
+            op_results = block_results[offset:offset + count]
+            moved = sum(size for size, ok in zip(
+                sizes[offset:offset + count], op_results) if ok)
+            completions.append((op_results, moved))
+            offset += count
+        return completions

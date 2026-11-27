@@ -40,6 +40,7 @@ from flexkv.transfer.workers import (  # noqa: F401
     ensure_cuda_device,
     import_tensor_handles,
 )
+from flexkv.transfer.workers.remote import iter_mooncake_transfer_items
 
 # Not workers either. These are the geometry check and the Mooncake external-MR
 # helpers, which live beside the code that runs them (``workers/gpu_cpu.py``
@@ -62,6 +63,7 @@ __all__ = [
     "WorkerHandle",
     "ensure_cuda_device",
     "import_tensor_handles",
+    "iter_mooncake_transfer_items",
     "shared_transfer_kv_blocks_remote_read",
     "transfer_kv_blocks_remote",
     "_validate_multi_group_chunk_layout",

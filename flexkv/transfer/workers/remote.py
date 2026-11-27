@@ -5,6 +5,7 @@ This edge has no native engine: every byte moves through a ``StorageBackend``
 geometry those backends read in ``attach``.
 """
 
+import time
 from multiprocessing.connection import Connection
 from typing import List, Union
 
@@ -12,12 +13,52 @@ import torch
 from torch.multiprocessing import Queue as MPQueue
 
 from flexkv.common.debug import flexkv_logger
+from flexkv.common.pool import PoolId
 from flexkv.common.storage import KVCacheLayout
+from flexkv.common.transfer import TransferType
+from flexkv.external.mooncake_store_keys import PoolKind
 from flexkv.storage.allocator import HugePageTensorHandle, materialize_worker_tensor
-from flexkv.transfer.backends import StorageBackend
+from flexkv.transfer.backends import MooncakeStoreBackend, StorageBackend
 from flexkv.transfer.geometry import ChunkStrides, EdgeGeometry, HostSide
 from flexkv.transfer.worker_op import WorkerTransferOp, WorkerTransferResult
 from flexkv.transfer.workers.runtime import TransferWorkerBase
+
+
+def _mooncake_kv_merge_key(op, merge_kv: bool):
+    if not merge_kv or isinstance(op, dict):
+        return None
+    if (getattr(op, "pool_id", PoolId.FULL_KV) != PoolId.FULL_KV
+            or getattr(op, "is_swa", False)
+            or getattr(op, "mooncake_store_swa_block_hashes", None) is not None):
+        return None
+    if getattr(op, "mooncake_store_block_hashes", None) is None:
+        return None
+    if op.transfer_type not in (TransferType.REMOTE2H, TransferType.H2REMOTE):
+        return None
+    return op.transfer_type
+
+
+def iter_mooncake_transfer_items(batch_ops, merge_kv: bool = False):
+    """Group only adjacent same-direction FULL KV ops from one pipe drain."""
+    items = []
+    pending = []
+    pending_key = None
+    for op in batch_ops:
+        key = _mooncake_kv_merge_key(op, merge_kv)
+        if key is None or key != pending_key:
+            if pending:
+                items.append(pending if len(pending) > 1 else pending[0])
+            pending = []
+            pending_key = key
+            if key is None:
+                items.append(op)
+            else:
+                pending.append(op)
+        else:
+            pending.append(op)
+    if pending:
+        items.append(pending if len(pending) > 1 else pending[0])
+    return items
 
 
 class CPURemoteTransferWorker(TransferWorkerBase):
@@ -35,6 +76,54 @@ class CPURemoteTransferWorker(TransferWorkerBase):
     (``PcfsRemoteBackend``, ``MooncakeStoreBackend``), and adding a third
     remote tier adds no worker at all.
     """
+
+    def _iter_transfer_items(self, batch_ops):
+        backend = self._backend
+        merge_kv = (isinstance(backend, MooncakeStoreBackend)
+                    and backend.pool_kind == PoolKind.KV)
+        return iter_mooncake_transfer_items(batch_ops, merge_kv=merge_kv)
+
+    def _run_merged_mooncake_kv(self, ops) -> None:
+        transfer_start_ns = time.perf_counter_ns()
+        start_time = time.time()
+        completions = None
+        try:
+            backend = self._backend
+            assert isinstance(backend, MooncakeStoreBackend)
+            entries = []
+            for op in ops:
+                src, dst = self.get_transfer_block_ids(
+                    op, pinned=backend.needs_pinned_block_ids)
+                entries.append((op, src, dst))
+            completions = backend.transfer_merged_blocks(self, entries)
+            if len(completions) != len(ops):
+                raise ValueError("Mooncake completion count does not match original ops")
+        except Exception:
+            flexkv_logger.error(
+                "Merged Mooncake transfer failed; reporting all blocks unsuccessful "
+                f"for op_ids={[op.transfer_op_id for op in ops]}",
+                exc_info=True,
+            )
+            completions = None
+        end_time = time.time()
+        for index, op in enumerate(ops):
+            block_results = (False,) * int(op.valid_block_num)
+            try:
+                if completions is not None:
+                    block_results, moved = completions[index]
+                    if len(block_results) != int(op.valid_block_num):
+                        raise ValueError("Mooncake block result count does not match original op")
+                    self._log_transfer_performance(op, moved, start_time, end_time)
+            except Exception:
+                flexkv_logger.error(
+                    f"Merged Mooncake completion failed for op {op.transfer_op_id}; "
+                    "reporting all blocks unsuccessful",
+                    exc_info=True,
+                )
+                block_results = (False,) * int(op.valid_block_num)
+            self._emit_transfer_result(
+                op, WorkerTransferResult(op.transfer_op_id, block_results),
+                transfer_start_ns)
 
     def __init__(self,
                  worker_id: int,

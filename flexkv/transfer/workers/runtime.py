@@ -690,6 +690,70 @@ class TransferWorkerBase(ABC):
             }
         self.transfer_conn.send(reply)
 
+    def _iter_transfer_items(self, batch_ops):
+        return batch_ops
+
+    def _run_merged_mooncake_kv(self, ops) -> None:
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot merge Mooncake KV transfers")
+
+    def _emit_transfer_result(self, op, transfer_status, transfer_start_ns) -> None:
+        """Report one original op, independently of diagnostics or other ops."""
+        if transfer_status is DEFERRED_COMPLETION:
+            return
+        if isinstance(transfer_status, WorkerTransferResult):
+            expected = (len(op.src_block_ids_h2d)
+                        if op.transfer_type == TransferType.LAYERWISE
+                        else int(op.valid_block_num))
+            try:
+                if (transfer_status.transfer_op_id != op.transfer_op_id
+                        or transfer_status.block_results is None
+                        or len(transfer_status.block_results) != expected):
+                    raise ValueError("Worker result id/count does not match original op")
+            except Exception:
+                flexkv_logger.error(
+                    f"[worker {self.worker_id}] invalid typed result for "
+                    f"op {op.transfer_op_id}; reporting all blocks unsuccessful",
+                    exc_info=True,
+                )
+                transfer_status = WorkerTransferResult(
+                    op.transfer_op_id, (False,) * expected)
+        launched_ns = time.perf_counter_ns()
+        metrics = None
+        try:
+            is_h2d = (op.transfer_type == TransferType.H2D
+                      or op.transfer_type == TransferType.LAYERWISE)
+            metrics = trace.build_worker_metrics(
+                op,
+                getattr(op, "prof_submitted_ns", 0),
+                getattr(op, "_received_ns", launched_ns),
+                transfer_start_ns,
+                launched_ns,
+                self.worker_id,
+                self._trace_bytes_per_block(),
+                getattr(self, "kv_dim", 2),
+                is_h2d,
+            )
+        except Exception as e:
+            flexkv_logger.error(
+                f"[worker {self.worker_id}] build_worker_metrics "
+                f"failed for op {op.transfer_op_id}: {e}",
+                exc_info=True,
+            )
+        try:
+            if isinstance(transfer_status, WorkerTransferResult):
+                self.finished_ops_queue.put((transfer_status, True, metrics))
+            elif transfer_status:
+                self.finished_ops_queue.put((op.transfer_op_id, True, metrics))
+            else:
+                self.finished_ops_queue.put((op.transfer_op_id, False, None))
+        except Exception as e:
+            flexkv_logger.error(
+                f"[worker {self.worker_id}] failed to report result "
+                f"for op {op.transfer_op_id}: {e}",
+                exc_info=True,
+            )
+
     def run(self) -> None:
         """Main loop for the worker process.
 
@@ -751,7 +815,11 @@ class TransferWorkerBase(ABC):
                     if not isinstance(op, dict):
                         op._received_ns = time.perf_counter_ns()
                     batch_ops.append(op)
-                for op in batch_ops:
+                for item in self._iter_transfer_items(batch_ops):
+                    if isinstance(item, list):
+                        self._run_merged_mooncake_kv(item)
+                        continue
+                    op = item
                     if isinstance(op, dict) and op.get("type") == "control":
                         self._reply_control(op)
                         continue
@@ -789,67 +857,8 @@ class TransferWorkerBase(ABC):
                     finally:
                         if nvtx_pushed:
                             nvtx.pop_range()
-                    launched_ns = time.perf_counter_ns()
-                    # Metrics are diagnostics: they must never decide whether
-                    # a result is reported. Before this guard, a throw here
-                    # (or anywhere below) escaped to the outer handler and
-                    # dropped the results of *every remaining op in the
-                    # batch*, hanging their graphs forever.
-                    metrics = None
-                    try:
-                        is_h2d = (op.transfer_type == TransferType.H2D
-                                  or op.transfer_type == TransferType.LAYERWISE)
-                        metrics = trace.build_worker_metrics(
-                            op,
-                            getattr(op, "prof_submitted_ns", 0),
-                            getattr(op, "_received_ns", launched_ns),
-                            transfer_start_ns,
-                            launched_ns,
-                            self.worker_id,
-                            self._trace_bytes_per_block(),
-                            getattr(self, "kv_dim", 2),
-                            is_h2d,
-                        )
-                    except Exception as e:  # noqa: BLE001
-                        flexkv_logger.error(
-                            f"[worker {self.worker_id}] build_worker_metrics "
-                            f"failed for op {op.transfer_op_id}: {e}",
-                            exc_info=True,
-                        )
-                    # Report the outcome, success or failure: a dropped op
-                    # leaves its graph incomplete forever and leaks every
-                    # resource its plan holds. A bare int still means success,
-                    # so the queue format stays compatible.
-                    try:
-                        if transfer_status is DEFERRED_COMPLETION:
-                            # Launched but not landed: the worker took over
-                            # reporting (see _reap_layerwise). Checked by
-                            # identity and before the truthiness branch below,
-                            # which would otherwise read a deferred op as a
-                            # failed one.
-                            pass
-                        elif isinstance(transfer_status, WorkerTransferResult):
-                            # Partial-capable backends report completion even
-                            # when zero blocks succeeded, so the graph can
-                            # clean up and the caller can fall back rather
-                            # than hang. Carry metrics so the trace still
-                            # sees the op.
-                            self.finished_ops_queue.put(
-                                (transfer_status, True, metrics))
-                        elif transfer_status:
-                            self.finished_ops_queue.put(
-                                (op.transfer_op_id, True, metrics))
-                        else:
-                            self.finished_ops_queue.put(
-                                (op.transfer_op_id, False, None))
-                    except Exception as e:  # noqa: BLE001
-                        # Queue put failing is unrecoverable for this op, but
-                        # must not take the rest of the batch down with it.
-                        flexkv_logger.error(
-                            f"[worker {self.worker_id}] failed to report result "
-                            f"for op {op.transfer_op_id}: {e}",
-                            exc_info=True,
-                        )
+                    self._emit_transfer_result(
+                        op, transfer_status, transfer_start_ns)
                 # The pipe drain is the batch boundary: submit any layerwise
                 # ops collected for a merged (per-layer ordered) submission.
                 # No-op on workers that do not implement the merge path.
