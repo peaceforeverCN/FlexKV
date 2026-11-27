@@ -565,6 +565,10 @@ class TransferWorkerBase(ABC):
         return WorkerTransferResult(
             transfer_op_id=transfer_op.transfer_op_id,
             block_results=block_results,
+            native_bw_bps=(
+                getattr(transfer_op, "native_bw_bps", 0.0)
+                if block_results and all(block_results) else 0.0
+            ),
         )
 
     def get_transfer_block_ids(self,

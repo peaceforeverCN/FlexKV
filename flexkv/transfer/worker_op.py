@@ -13,6 +13,7 @@ class WorkerTransferResult:
 
     transfer_op_id: int
     block_results: Optional[Tuple[bool, ...]] = None
+    native_bw_bps: float = 0.0
 
 
 class _DeferredCompletion:
@@ -65,6 +66,7 @@ class WorkerTransferOp:
     layer_id: int = 0
     layer_granularity: int = -1
     prof_submitted_ns: int = 0
+    native_bw_bps: float = 0.0
 
     @property
     def is_swa(self) -> bool:

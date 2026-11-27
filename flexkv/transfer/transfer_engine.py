@@ -1025,9 +1025,11 @@ class TransferEngine:
                                 op_succeeded = True
                                 metrics = None
                                 block_results = None
+                                native_bw_bps = 0.0
                                 if isinstance(payload, WorkerTransferResult):
                                     op_id = payload.transfer_op_id
                                     block_results = payload.block_results
+                                    native_bw_bps = getattr(payload, "native_bw_bps", 0.0)
                                 elif isinstance(payload, tuple):
                                     if len(payload) >= 3:
                                         first, op_succeeded, metrics = (
@@ -1037,6 +1039,7 @@ class TransferEngine:
                                     if isinstance(first, WorkerTransferResult):
                                         op_id = first.transfer_op_id
                                         block_results = first.block_results
+                                        native_bw_bps = getattr(first, "native_bw_bps", 0.0)
                                     else:
                                         op_id = first
                                 else:
@@ -1065,6 +1068,9 @@ class TransferEngine:
                                     # its duration is the max, not whichever
                                     # replica happened to be dequeued last.
                                     self._accumulate_timing(parent_op, timing)
+                                    parent_op.native_bw_bps = max(
+                                        parent_op.native_bw_bps, native_bw_bps
+                                    )
                                     parent_op.pending_count -= 1
                                     if parent_op.pending_count == 0:
                                         self._finalize_or_discard(parent_op, finished_ops)
@@ -1076,6 +1082,7 @@ class TransferEngine:
                                     self._merge_block_results(op, block_results)
                                     timing = self._emit_xfer_trace(op_id, metrics)
                                     self._accumulate_timing(op, timing)
+                                    op.native_bw_bps += native_bw_bps
                                     op.pending_count -= 1
                                     if op.pending_count == 0:
                                         self._finalize_or_discard(op, finished_ops)
@@ -1333,6 +1340,7 @@ class TransferEngine:
             wait_ms=timing[0] if timing is not None else 0.0,
             xfer_ms=timing[1] if timing is not None else 0.0,
             e2e_ms=timing[2] if timing is not None else 0.0,
+            native_bw_bps=op.native_bw_bps,
         ))
         finished_ops.append(op)
         del self.op_id_to_op[op.op_id]

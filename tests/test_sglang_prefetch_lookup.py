@@ -134,6 +134,7 @@ def _connector(manager, *, leader=True, scatter=None):
         "_pending_lookup_contexts", "_prefetch_contexts", "_ongoing_prefetches",
         "_prefetch_planned_tokens", "_inflight_loads", "_launched_load_contexts",
         "_inflight_stores", "_inflight_store_contexts",
+        "_queued_prefetch_l3_targets", "_prefetch_storage_metrics",
     ):
         setattr(connector, name, {})
     connector._pending_layerwise_launch = []
@@ -1358,3 +1359,159 @@ def test_local_snapshot_distinguishes_partial_metadata_and_final_read_prediction
     assert snapshot["metadata_done"] and snapshot["read_complete"]
     entry["progress"].error = "backend read failed"
     assert connector.local_prefetch_snapshot("r")["error"] == "backend read failed"
+
+
+def test_l3_target_tracks_confirmed_metadata_and_actual_partial_spans():
+    manager = _Manager(delay_admission=True)
+    connector = _connector(manager)
+    connector.prefetch_async("r", np.arange(16))
+    entry = connector._prefetch_sessions["r"]
+    assert connector.observed_l3_prefix_end("r") == 0
+    snapshot = SimpleNamespace(
+        terminal=False, lease_valid=True, planned_start_token=4,
+        planned_end_token=8, stop_reason=None, l3_loaded_spans=(),
+    )
+    entry["progress"] = snapshot
+    calls = len(manager.prefetch_control_async.mock_calls)
+    assert connector.observed_l3_prefix_end("r") == 8
+    snapshot.planned_end_token = 12
+    snapshot.stop_reason = "complete"
+    snapshot.l3_loaded_spans = ((4, 6),)
+    assert connector.observed_l3_prefix_end("r") == 12
+    snapshot.stop_reason = "deadline"
+    assert connector.observed_l3_prefix_end("r") == 6
+    snapshot.terminal = True
+    snapshot.stop_reason = "complete"
+    assert connector.observed_l3_prefix_end("r") == 6
+    snapshot.lease_valid = False
+    assert connector.observed_l3_prefix_end("r") == 0
+    snapshot.terminal = False
+    snapshot.lease_valid = True
+    snapshot.planned_end_token = snapshot.planned_start_token
+    snapshot.l3_loaded_spans = ()
+    assert connector.observed_l3_prefix_end("r") == 0
+    assert len(manager.prefetch_control_async.mock_calls) == calls
+    connector.cancel_prefetch("r")
+
+
+def test_l3_formal_frame_replicates_target_and_owner_metrics_without_extra_rpc():
+    mailbox = _Mailbox()
+    manager = _Manager(delay_progress=True)
+    leader = _connector(manager, scatter=mailbox.leader)
+    follower_manager = _Manager()
+    follower = _connector(follower_manager, leader=False, scatter=mailbox.follower)
+    for connector in (leader, follower):
+        connector.prefetch_async("r", np.arange(8), candidate_start_token=2)
+        assert not connector.check_prefetch_progress("r")
+    snapshot = manager.progress_batches[0][0][1]
+    snapshot.planned_start_token = 2
+    snapshot.planned_end_token = 8
+    snapshot.stop_reason = None
+    snapshot.storage_metrics = dict(
+        scheduler_visible_bw_bps=2e9, native_bw_bps=0,
+        reserved_bytes=123, stall_ewma=0.2,
+    )
+    manager.complete_progress(0, terminal=False)
+    for connector in (leader, follower):
+        assert not connector.check_prefetch_progress("r")
+        assert connector.observed_l3_prefix_end("r") == 8
+        assert connector.get_recs_metrics() == snapshot.storage_metrics
+    calls = len(manager.prefetch_control_async.mock_calls)
+    copied = follower.get_recs_metrics()
+    copied["reserved_bytes"] = 0
+    assert follower.get_recs_metrics()["reserved_bytes"] == 123
+    assert leader.observed_l3_prefix_end("r") == 8
+    assert len(manager.prefetch_control_async.mock_calls) == calls
+    manager.complete_progress(1)
+    for connector in (leader, follower):
+        assert connector.check_prefetch_progress("r")
+        assert connector.observed_l3_prefix_end("r") == 4
+        assert connector.peek_prefetch_loaded_span("r") == (2, 2)
+    follower_manager.prefetch_control_async.assert_not_called()
+    assert not mailbox.messages
+
+
+def test_l3_early_frame_preserves_promoted_formal_target_without_rpc():
+    frames = []
+    leader = _connector(_Manager(delay_admission=True),
+                        scatter=Mock(side_effect=lambda payload, **kw: frames.append(payload) or payload))
+    follower_manager = _Manager()
+    follower = _connector(follower_manager, leader=False,
+                          scatter=Mock(side_effect=lambda *a, **kw: frames[-1]))
+    ids = np.arange(8, dtype=np.int64)
+    ticket = leader.start_prefetch_local("r", ids)
+    leader._prefetch_sessions["r"]["progress"] = SimpleNamespace(
+        terminal=False, lease_valid=True, planned_start_token=0,
+        planned_end_token=8, stop_reason="complete", l3_loaded_spans=(),
+    )
+    leader._cache_prefetch_storage_metrics(dict(
+        scheduler_visible_bw_bps=4e9, native_bw_bps=0, reserved_bytes=64, stall_ewma=0,
+    ))
+    payload = {"entries": {"r": dict(ticket=ticket, token_ids=ids,
+                                      namespace=None, candidate_start_token=0)}}
+    leader.sync_early_prefetch(payload)
+    follower.sync_early_prefetch({})
+    assert follower.observed_l3_prefix_end("r") == 8
+    assert follower.get_recs_metrics() == leader.get_recs_metrics()
+    assert follower.prefetch_async("r", ids) == ticket
+    leader.sync_early_prefetch({"entries": {}})
+    follower.sync_early_prefetch({})
+    assert follower.observed_l3_prefix_end("r") == 8
+    assert not follower._prefetch_sessions["r"]["early"]
+    follower_manager.prefetch_control_async.assert_not_called()
+    follower.cancel_prefetch("r", ticket=ticket)
+    assert follower.observed_l3_prefix_end("r") == 0
+
+
+def test_l3_old_progress_cannot_restore_target_after_ticket_replacement():
+    manager = _Manager(delay_progress=True)
+    connector = _connector(manager)
+    old_ticket = connector.prefetch_async("r", np.arange(8))
+    assert not connector.check_prefetch_progress("r")
+    old_snapshot = manager.progress_batches[0][0][1]
+    old_snapshot.planned_start_token = 0
+    old_snapshot.planned_end_token = 8
+    connector.cancel_prefetch("r", ticket=old_ticket)
+    new_ticket = connector.prefetch_async("r", np.arange(8) + 1)
+    assert new_ticket != old_ticket
+    manager.complete_progress(0, terminal=False)
+    connector._poll_queued_prefetch()
+    assert connector.observed_l3_prefix_end("r") == 0
+    connector._queued_prefetch_l3_targets["r"] = 8
+    assert connector.cancel_prefetch("r", ticket=old_ticket) is False
+    assert connector._queued_prefetch_l3_targets["r"] == 8
+    connector.cancel_prefetch("r", ticket=new_ticket)
+    assert connector.observed_l3_prefix_end("r") == 0
+    assert "r" not in connector._queued_prefetch_l3_targets
+
+
+def test_l3_metrics_cache_is_optional_validated_and_pure_read():
+    manager = _Manager()
+    connector = _connector(manager)
+    assert connector.get_recs_metrics() == {}
+    connector._cache_prefetch_storage_metrics(None)
+    connector._cache_prefetch_storage_metrics(dict(
+        scheduler_visible_bw_bps=2e9, native_bw_bps=0,
+        reserved_bytes=4, stall_ewma=0.1, bad=True, negative=-1,
+        nan=float("nan"), infinity=float("inf"), text="invalid",
+    ))
+    assert connector.get_recs_metrics() == dict(
+        scheduler_visible_bw_bps=2e9, native_bw_bps=0,
+        reserved_bytes=4, stall_ewma=0.1,
+    )
+    manager.prefetch_control_async.assert_not_called()
+
+
+def test_l3_cancel_and_reset_retire_replication_and_metrics_cache():
+    connector = _connector(_Manager(), leader=False)
+    connector._queued_prefetch_l3_targets = {"r": 8}
+    connector._prefetch_storage_metrics = {"scheduler_visible_bw_bps": 4e9}
+    connector._prefetch_loaded_tokens["r"] = 6
+    connector._prefetch_loaded_spans["r"] = ((2, 8),)
+    assert connector.observed_l3_prefix_end("r") == 8
+    connector.cancel_prefetch("r")
+    assert connector.observed_l3_prefix_end("r") == 0
+    connector._queued_prefetch_l3_targets["other"] = 8
+    connector.reset()
+    assert connector._queued_prefetch_l3_targets == {}
+    assert connector.get_recs_metrics() == {}

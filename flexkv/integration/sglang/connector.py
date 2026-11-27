@@ -430,6 +430,8 @@ class FlexKVConnector:
         # stores that may still commit blocks an arrival GET could not see.
         self._arrival_store_guard: Dict[str, Tuple[Optional[Tuple[str, ...]], Any, int]] = {}
         self._prefetch_loaded_spans = {}
+        self._queued_prefetch_l3_targets = {}
+        self._prefetch_storage_metrics = {}
         self._queued_prefetch = (
             self._chunked_prefetch or self.model_config.dp_size > 1
             or self.model_config.instance_num > 1
@@ -3102,6 +3104,45 @@ class FlexKVConnector:
                 samples.append(value)
                 entry[recorded] = True
 
+    @staticmethod
+    def _snapshot_l3_prefix_end(snapshot):
+        if snapshot is None or not getattr(snapshot, "lease_valid", False):
+            return 0
+        loaded_end = max((end for _, end in getattr(snapshot, "l3_loaded_spans", ())), default=0)
+        if (getattr(snapshot, "terminal", False)
+                or getattr(snapshot, "stop_reason", None) not in (None, "complete")
+                or getattr(snapshot, "error", None)):
+            return loaded_end
+        target = getattr(snapshot, "planned_end_token", None)
+        start = getattr(snapshot, "planned_start_token", 0)
+        return max(loaded_end, target if target is not None and target > start else 0)
+
+    def observed_l3_prefix_end(self, rid):
+        """Read an absolute L3 planning hint without RPCs, polling or collectives."""
+        entry = getattr(self, "_prefetch_sessions", {}).get(rid)
+        if entry is not None:
+            if self.is_prefetch_leader:
+                if entry.get("error") or not getattr(self, "_chunked_prefetch", False):
+                    return 0
+                return self._snapshot_l3_prefix_end(entry.get("progress"))
+            return getattr(self, "_queued_prefetch_l3_targets", {}).get(rid, 0)
+        return max((end for _, end in getattr(self, "_prefetch_loaded_spans", {}).get(rid, ())), default=0)
+
+    def _cache_prefetch_storage_metrics(self, metrics):
+        if not isinstance(metrics, dict):
+            return
+        values = {
+            name: value for name, value in metrics.items()
+            if isinstance(name, str) and not isinstance(value, bool)
+            and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+        }
+        if values:
+            self._prefetch_storage_metrics = values
+
+    def get_recs_metrics(self):
+        """Return the last owner observation; never issue a control request."""
+        return dict(getattr(self, "_prefetch_storage_metrics", {}))
+
     def local_prefetch_snapshot(self, rid):
         """Inspect already received owner state without RPC, waits or collectives."""
         entry = getattr(self, "_prefetch_sessions", {}).get(rid)
@@ -3192,6 +3233,10 @@ class FlexKVConnector:
             wire["entries"] = wire_entries
             retired = tuple(getattr(self, "_early_prefetch_retired", ()))
             wire["retired"] = retired
+            wire["l3_target_tokens"] = {
+                rid: self.observed_l3_prefix_end(rid) for rid in wire_entries
+            }
+            wire["storage_metrics"] = self.get_recs_metrics()
             for name in ("ready", "states", "wait"):
                 if isinstance(wire.get(name), dict):
                     wire[name] = {rid: value for rid, value in wire[name].items() if rid in wire_entries}
@@ -3275,6 +3320,15 @@ class FlexKVConnector:
                         and existing["ticket"] == previous[rid]["ticket"]):
                     self._prefetch_sessions.pop(rid)
                     getattr(self, "_prefetch_admissions", {}).pop(rid, None)
+                    getattr(self, "_queued_prefetch_l3_targets", {}).pop(rid, None)
+            targets = self.__dict__.setdefault("_queued_prefetch_l3_targets", {})
+            for rid, record in restored.items():
+                entry = self._prefetch_sessions.get(rid)
+                if entry is not None and entry["ticket"] == record["ticket"]:
+                    target = wire.get("l3_target_tokens", {}).get(rid, 0)
+                    if isinstance(target, int) and not isinstance(target, bool) and 0 <= target <= len(record["token_ids"]):
+                        targets[rid] = target
+            self._cache_prefetch_storage_metrics(wire.get("storage_metrics"))
         self._early_prefetch_sync_entries = restored
         self._early_prefetch_sync_active = True
         if self.is_prefetch_leader:
@@ -3317,6 +3371,9 @@ class FlexKVConnector:
                     existing["early"] = False
                 return existing["ticket"]
         self._release_prefetch_result(rid)
+        getattr(self, "_queued_prefetch_l3_targets", {}).pop(rid, None)
+        self._prefetch_loaded_spans.pop(rid, None)
+        self._prefetch_loaded_tokens.pop(rid, None)
         ticket = getattr(self, "_next_prefetch_ticket", 0)
         self._next_prefetch_ticket = ticket + 1
         entry = dict(
@@ -3501,6 +3558,9 @@ class FlexKVConnector:
                 for entry in entries:
                     entry["progress"] = snapshots.get(entry["handle"])
                     self._record_prefetch_latencies(entry)
+                    self._cache_prefetch_storage_metrics(
+                        getattr(entry["progress"], "storage_metrics", None)
+                    )
             except Exception as exc:
                 for entry in entries:
                     entry["error"] = str(exc)
@@ -3562,6 +3622,7 @@ class FlexKVConnector:
         entry["demand"] = True
         entry["early"] = False
         payload = dict(done=False, error=None, handle=None, loaded_tokens=0, spans=(),
+                       l3_target_tokens=0, storage_metrics={},
                        admission=PrefetchTicketAdmission(entry["ticket"], "pending"))
         if self._sync_ctx.is_sync_leader:
             try:
@@ -3570,6 +3631,8 @@ class FlexKVConnector:
                 payload["admission"] = PrefetchTicketAdmission(
                     entry["ticket"], entry.get("admission_state", "pending"))
                 snapshot = entry["progress"]
+                payload["l3_target_tokens"] = self.observed_l3_prefix_end(rid)
+                payload["storage_metrics"] = self.get_recs_metrics()
                 if (
                     self._queued_prefetch_terminal(snapshot)
                     and entry["lookup"] is not None
@@ -3593,6 +3656,8 @@ class FlexKVConnector:
         if not hasattr(self, "_prefetch_admissions"):
             self._prefetch_admissions = {}
         self._prefetch_admissions[rid] = payload["admission"]
+        self.__dict__.setdefault("_queued_prefetch_l3_targets", {})[rid] = payload.get("l3_target_tokens", 0)
+        self._cache_prefetch_storage_metrics(payload.get("storage_metrics"))
         if payload["error"]:
             # A failed prefetch denies this request an accelerator, not a
             # correct result: there is nothing for the scheduler to repair, and
@@ -3614,6 +3679,7 @@ class FlexKVConnector:
         self._prefetch_result_sessions[rid] = payload["handle"]
         self._prefetch_loaded_tokens[rid] = payload["loaded_tokens"]
         self._prefetch_loaded_spans[rid] = payload["spans"]
+        self._queued_prefetch_l3_targets[rid] = max((end for _, end in payload["spans"]), default=0)
         return True
 
     def _retire_prefetch_admission(self, admission, lookup=None):
@@ -3728,6 +3794,7 @@ class FlexKVConnector:
             )
 
     def _release_prefetch_result(self, rid):
+        getattr(self, "_queued_prefetch_l3_targets", {}).pop(rid, None)
         lookup = getattr(self, "_prepared_lookups", {}).pop(rid, None)
         handle = getattr(self, "_prefetch_result_sessions", {}).pop(rid, None)
         if handle is not None and self._sync_ctx.is_sync_leader:
@@ -3802,6 +3869,7 @@ class FlexKVConnector:
             raise RuntimeError("Cannot cancel a layerwise batch with unknown launch status")
         if rid in getattr(self, "_prepared_layerwise_loads", {}):
             self.release_pending(rid)
+        getattr(self, "_queued_prefetch_l3_targets", {}).pop(rid, None)
         self.release_prepared_cpu_prefix(rid)
         admission = getattr(self, "_prefetch_admissions", {}).pop(rid, None)
         self._drop_arrival_lookup(rid)
@@ -3973,6 +4041,8 @@ class FlexKVConnector:
         self._early_prefetch_sync_entries = {}
         self._early_prefetch_sync_active = False
         getattr(self, "_early_prefetch_retired", set()).clear()
+        self.__dict__.setdefault("_queued_prefetch_l3_targets", {}).clear()
+        self._prefetch_storage_metrics = {}
         self._drain_pending_store_batch()
         # A deferred batch holds registered transfers that the counter is
         # already waiting for. Launch it before the drain below, or the wait

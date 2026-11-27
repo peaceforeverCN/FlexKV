@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -1146,6 +1147,9 @@ class MooncakeStoreBackend(StorageBackend):
         sizes: List[int] = []
         keys: List[str] = []
         direction = entries[0][0].transfer_type
+        elapsed = 0.0
+        for op, _, _ in entries:
+            op.native_bw_bps = 0.0
         try:
             for (op, src_block_ids, dst_block_ids), count in zip(entries, counts):
                 if op.transfer_type != direction:
@@ -1165,7 +1169,9 @@ class MooncakeStoreBackend(StorageBackend):
                 results = self.mooncake_client.batch_put(keys, ptrs, sizes)
                 verb = "put"
             elif direction == TransferType.REMOTE2H:
+                started = time.perf_counter_ns()
                 results = self.mooncake_client.batch_get(keys, ptrs, sizes)
+                elapsed = (time.perf_counter_ns() - started) / 1e9
                 verb = "get"
                 if is_mooncake_fault_inject_enabled():
                     results = inject_mooncake_fault(results, direction)
@@ -1197,10 +1203,15 @@ class MooncakeStoreBackend(StorageBackend):
             block_results = (False,) * expected
         completions = []
         offset = 0
-        for count in counts:
+        for (op, _, _), count in zip(entries, counts):
             op_results = block_results[offset:offset + count]
             moved = sum(size for size, ok in zip(
                 sizes[offset:offset + count], op_results) if ok)
+            if (
+                direction == TransferType.REMOTE2H and elapsed > 0
+                and block_results and all(block_results)
+            ):
+                op.native_bw_bps = moved / elapsed
             completions.append((op_results, moved))
             offset += count
         return completions

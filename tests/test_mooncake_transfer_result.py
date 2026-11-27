@@ -415,10 +415,25 @@ class TestMooncakeWorkerCoalesce:
         worker._log_transfer_performance = log
         worker.run()
 
-        assert [item[0] for item in completed] == [
-            WorkerTransferResult(1, (False, False)),
-            WorkerTransferResult(2, (True, True)),
+        assert [item[0].transfer_op_id for item in completed] == [1, 2]
+        assert [item[0].block_results for item in completed] == [
+            (False, False), (True, True),
         ]
+        assert completed[0][0].native_bw_bps == 0
+        assert completed[1][0].native_bw_bps > 0
+
+    def test_native_read_bandwidth_is_split_once_across_merged_ops(self, monkeypatch):
+        ops = [_kv_op(1, 2), _kv_op(2, 3)]
+        worker, _, completed, _ = _batch_worker(monkeypatch, ops)
+        worker._backend.mooncake_client.batch_get = Mock(return_value=[True] * 5)
+        clock = iter([0, 1000000000, 2000000000])
+        monkeypatch.setattr(
+            "flexkv.transfer.backends.time.perf_counter_ns",
+            lambda: next(clock, 3000000000),
+        )
+        worker._run_merged_mooncake_kv(ops)
+        assert [item[0].native_bw_bps for item in completed] == [32.0, 48.0]
+        assert sum(item[0].native_bw_bps for item in completed) == 80.0
 
     def test_swa_and_non_mooncake_backends_disable_merge(self, monkeypatch):
         ops = [_kv_op(1, 2), _kv_op(2, 2)]

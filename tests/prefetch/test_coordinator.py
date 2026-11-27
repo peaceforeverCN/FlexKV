@@ -1,6 +1,5 @@
 """Deterministic policy/ownership tests; no GPU, native extension, or sleeps."""
 
-from dataclasses import replace
 import random
 from types import SimpleNamespace as NS
 
@@ -681,3 +680,105 @@ def test_query_latency_preserves_early_executor_measurement_across_owner_queue()
     clock.now = 20
     c.converge()
     assert c.snapshot(h).query_latency_s == 0.03
+
+
+def test_storage_snapshot_reports_global_credit_without_policy_changes():
+    c, b, clock, first = setup()
+    second = c.start(list(range(20)), c.sessions[first].options)
+    assert c.snapshot(first).storage_metrics["reserved_bytes"] == 0
+    c.tick()
+    assert c.snapshot(first).storage_metrics["reserved_bytes"] == 8
+    assert c.snapshot(second).storage_metrics["reserved_bytes"] == 8
+    clock.now = 2
+    c.converge()
+    assert c.snapshot(first).storage_metrics["stall_ewma"] > 0
+    assert c.snapshot(first).storage_metrics["native_bw_bps"] == 0
+    assert c.snapshot(first).stop_reason is None
+    assert c.snapshot(second).stop_reason is None
+    assert c.storage_metrics()["stalled_chunks"] == 2
+    c.converge()
+    assert c.storage_metrics()["stalled_chunks"] == 2
+    assert len(b.sent) == 2
+
+
+def test_storage_samples_include_commit_delay_and_are_counted_once():
+    from math import isclose
+
+    c, b, clock, h = setup()
+    b.target = 4
+    c.tick()
+    clock.now = 0.1
+    finish(c, b.sent[0])
+    clock.now = 0.3
+    c.tick()
+    metrics = c.snapshot(h).storage_metrics
+    assert metrics["completed_bytes"] == 4
+    assert metrics["reserved_bytes"] == 0
+    assert isclose(metrics["tail_excess_s"], 0.3 - 4 / 4e9)
+    c.tick()
+    assert c.storage_metrics()["completed_bytes"] == 4
+    assert not c.chunk_reads
+
+
+def test_storage_partial_sample_and_expired_snapshot_use_current_metrics():
+    c, b, clock, h = setup()
+    b.target = 4
+    c.tick()
+    clock.now = 0.1
+    finish(c, b.sent[0], success=2)
+    c.tick()
+    snapshot = c.snapshot(h)
+    assert snapshot.storage_metrics["completed_bytes"] == 2
+    assert snapshot.storage_metrics["wasted_bytes"] == 2
+    assert snapshot.storage_metrics["stall_ewma"] > 0
+    c.release(h)
+    c.reserved_bytes = 7
+    expired = c.snapshot(h)
+    assert not expired.lease_valid
+    assert expired.storage_metrics["reserved_bytes"] == 7
+    assert snapshot.storage_metrics["reserved_bytes"] == 0
+
+
+def test_storage_read_completion_stops_active_stall_observation():
+    c, b, clock, h = setup()
+    b.target = 4
+    c.tick()
+    clock.now = 0.1
+    finish(c, b.sent[0])
+    clock.now = 2
+    c.converge()
+    assert c.storage_metrics()["stalled_chunks"] == 0
+    c.tick()
+    assert c.storage_metrics()["stall_ewma"] > 0
+    assert c.snapshot(h).outcome == "complete"
+
+
+def test_storage_partial_bytes_do_not_prorate_fixed_swa_snapshot():
+    for published, expected_bytes, swa_results in (
+        (2, 16, None), (4, 42, None), (4, 32, (False,)), (4, 42, (True,)),
+    ):
+        c, b, clock, h = setup()
+        b.target = 4
+        b.block_size = 2
+        b.block_bytes = 16
+        c.max_reserved_bytes = 100
+        reserve = b.reserve
+
+        def reserve_with_snapshot(*args):
+            chunk = reserve(*args)
+            chunk.nbytes = 42
+            chunk.completion = NS(native_bw_bps=8e9)
+            if swa_results is not None:
+                chunk.swa_op_id = 999
+                chunk.swa_completion = NS(block_results=swa_results)
+            return chunk
+
+        b.reserve = reserve_with_snapshot
+        c.tick()
+        clock.now = 0.01
+        finish(c, b.sent[0], success=published)
+        c.tick()
+        metrics = c.snapshot(h).storage_metrics
+        assert metrics["completed_bytes"] == expected_bytes
+        assert metrics["wasted_bytes"] == 42 - expected_bytes
+        assert metrics["native_bw_bps"] == (8e9 if expected_bytes == 42 else 0)

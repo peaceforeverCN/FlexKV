@@ -13,6 +13,7 @@ import time
 import uuid
 from typing import Any, Dict, Optional
 
+from .budget import RobustStorageBandwidthTracker
 from .policy import freeze_policies, get_policy
 from .types import (
     PrefetchCapacityExhausted,
@@ -22,6 +23,15 @@ from .types import (
     PrefetchOptions,
     PrefetchSnapshot,
 )
+
+
+@dataclass
+class ChunkRead:
+    submitted_at: float
+    expected_s: float
+    stall_at: float
+    stalled: bool = False
+    completed_at: Optional[float] = None
 
 
 @dataclass
@@ -84,6 +94,9 @@ class PrefetchCoordinator:
         self.expired = OrderedDict()
         self.graphs = {}
         self.reserved_bytes = 0
+        self.storage = RobustStorageBandwidthTracker()
+        self.chunk_reads: Dict[int, ChunkRead] = {}
+        self.stalled_chunks = 0
         self._next_id = 0
         self.accepting = True
         freeze_policies()
@@ -166,7 +179,27 @@ class PrefetchCoordinator:
             if reason:
                 self.seal(session, reason)
 
+    def _observe_stalls(self):
+        now = self.clock()
+        for read in self.chunk_reads.values():
+            if read.completed_at is None and not read.stalled and now >= read.stall_at:
+                read.stalled = True
+                self.stalled_chunks += 1
+                self.storage.note_stall()
+
+    def storage_metrics(self):
+        metrics = self.storage.metrics(
+            reserved_bytes=self.reserved_bytes, stalled_chunks=self.stalled_chunks,
+        )
+        values = dict(vars(metrics))
+        values.update(
+            scheduler_visible_bw_bps=metrics.scheduler_visible_bw_bps,
+            wasted_fetch_ratio=metrics.wasted_fetch_ratio,
+        )
+        return values
+
     def tick(self):
+        self._observe_stalls()
         batch = []
         # Rotate active requests for fair bounded admission.
         for handle in list(self.sessions):
@@ -209,6 +242,13 @@ class PrefetchCoordinator:
             # The backend must either accept all descriptors into its bounded
             # outbox or report a known-not-submitted failure. Ambiguous transport
             # failures keep resources retained and make the runtime unhealthy.
+            submitted_at = self.clock()
+            for chunk in batch:
+                expected_s = chunk.nbytes / self.storage.bw_eff_bps
+                self.chunk_reads[chunk.graph.graph_id] = ChunkRead(
+                    submitted_at, expected_s,
+                    submitted_at + self.storage.stall_limit(expected_s),
+                )
             self.backend.submit_batch(batch)
             for chunk in batch:
                 session = self.graphs[chunk.graph.graph_id]
@@ -229,6 +269,7 @@ class PrefetchCoordinator:
         a cache mutation failure there has ambiguous ownership and must stop the
         runtime, not surface as one caller's RPC error.
         """
+        self._observe_stalls()
         for handle in list(self.sessions):
             session = self.sessions.get(handle)
             if session is not None:
@@ -367,6 +408,9 @@ class PrefetchCoordinator:
             return False
         chunk = session.chunks[completion.graph_id]
         self.backend.complete(chunk, completion)
+        read = self.chunk_reads.get(completion.graph_id)
+        if read is not None and chunk.done and read.completed_at is None:
+            read.completed_at = self.clock()
         session.version += 1
         return True
 
@@ -377,7 +421,9 @@ class PrefetchCoordinator:
             graph_id, chunk = next(iter(session.chunks.items()))
             if not chunk.done:
                 break
-            if session.discard_result or chunk.begin != session.committed:
+            discard = session.discard_result or chunk.begin != session.committed
+            end = chunk.begin
+            if discard:
                 self.backend.discard(session.context, chunk)
             else:
                 try:
@@ -399,6 +445,31 @@ class PrefetchCoordinator:
                     if session.sealed_at is None:
                         session.sealed_at = self.clock()
                     self.backend.cancel_query(session.context)
+            read = self.chunk_reads.pop(graph_id, None)
+            if read is not None:
+                block_size = getattr(self.backend, "block_size", 0)
+                block_bytes = getattr(self.backend, "block_bytes", 0)
+                if block_size > 0 and block_bytes > 0:
+                    committed_bytes = min(chunk.nbytes, (end - chunk.begin) // block_size * block_bytes)
+                    if end == chunk.end:
+                        swa = getattr(chunk, "swa_completion", None)
+                        outcomes = getattr(swa, "block_results", None)
+                        if (getattr(chunk, "swa_op_id", None) is None
+                                or (outcomes and all(outcomes))):
+                            committed_bytes = chunk.nbytes
+                else:
+                    committed_bytes = chunk.nbytes * (end - chunk.begin) // (chunk.end - chunk.begin)
+                visible_at = self.clock() if committed_bytes else read.completed_at
+                if visible_at is None:
+                    visible_at = self.clock()
+                result = getattr(chunk, "completion", None)
+                self.storage.record_chunk(
+                    chunk.nbytes, max(0.0, visible_at - read.submitted_at),
+                    committed_bytes=committed_bytes, expected_s=read.expected_s,
+                    native_bw_bps=getattr(result, "native_bw_bps", 0.0),
+                    read_failed=not discard and committed_bytes < chunk.nbytes,
+                    timed_out=session.reason == "deadline", stall_observed=read.stalled,
+                )
             self.reserved_bytes -= chunk.nbytes
             del session.chunks[graph_id]
             self.graphs.pop(graph_id, None)
@@ -483,7 +554,7 @@ class PrefetchCoordinator:
 
     def snapshot(self, handle):
         if handle in self.expired:
-            return self.expired[handle]
+            return replace(self.expired[handle], storage_metrics=self.storage_metrics())
         session = self._get(handle)
         terminal = session.terminal_at is not None
         state = "terminal" if terminal else ("draining" if session.reason else "active")
@@ -533,6 +604,7 @@ class PrefetchCoordinator:
                 and session.committed < session.target
                 and session.read_started_at is not None
             ),
+            storage_metrics=self.storage_metrics(),
         )
 
     def next_wakeup(self, poll_s):

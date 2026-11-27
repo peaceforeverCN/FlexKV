@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 
 class PrefetchCapacityExhausted(RuntimeError):
@@ -116,6 +116,7 @@ class PrefetchSnapshot:
     read_latency_s: Optional[float] = None
     planned_start_token: int = 0
     read_complete: bool = False
+    storage_metrics: Optional[Dict[str, float]] = None
 
     @property
     def loaded_tokens(self) -> int:

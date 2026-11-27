@@ -54,6 +54,7 @@ class CompletedOp:
     # one of its ops failed. Defaults False so the message stays pickle- and
     # constructor-compatible with existing producers/consumers.
     failed: bool = False
+    native_bw_bps: float = 0.0
 
     def is_graph_completed(self) -> bool:
         return self.op_id == -1 and not self.failed
@@ -74,6 +75,10 @@ class CompletedOp:
             self,
             num_blocks=count,
             block_results=self.block_results[offset:end],
+            native_bw_bps=(
+                self.native_bw_bps * count / len(self.block_results)
+                if self.block_results else 0.0
+            ),
         )
 
     def to_tuple(self) -> Tuple[int, int]:
@@ -250,6 +255,7 @@ class TransferOp:
     span_gate: Tuple[Tuple[int, int], ...] = ()
     # Filled by the scheduler as partial-capable worker completions arrive.
     block_results: Optional[Tuple[bool, ...]] = field(default=None, init=False)
+    native_bw_bps: float = field(default=0.0, init=False)
 
     def __post_init__(self, is_swa: Optional[bool] = None) -> None:
         if is_swa is not None:

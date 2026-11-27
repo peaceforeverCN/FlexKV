@@ -53,3 +53,67 @@ def test_registered_swa_sidecar_and_full_only_geometry(geometry):
 def test_a_configuration_default_remains_two_gib(geometry):
     _, cache = geometry
     assert cache.prefetch_max_pinned_bytes == 2 * 1024**3
+
+
+def test_storage_tracker_outliers_and_fault_decay():
+    from math import isclose
+    from flexkv.prefetch.budget import RobustStorageBandwidthTracker
+
+    tracker = RobustStorageBandwidthTracker()
+    nbytes = 40_000_000
+    for _ in range(32):
+        tracker.record_chunk(nbytes, 0.01, committed_bytes=nbytes, native_bw_bps=8e9)
+    tracker.record_chunk(nbytes, 9.5, committed_bytes=0, native_bw_bps=nbytes / 9.5)
+    tracker.record_chunk(nbytes, 0.01, committed_bytes=nbytes // 2, read_failed=True)
+    assert isclose(tracker.bw_eff_bps, 4e9)
+    assert isclose(tracker.native_bw_bps, 8e9)
+    assert tracker.stall_ewma > 0
+    assert tracker.metrics().tail_excess_s > 0
+    assert isclose(tracker.metrics().wasted_fetch_ratio, 1.5 / 34)
+    for _ in range(80):
+        tracker.record_chunk(nbytes, 0.01, committed_bytes=nbytes, native_bw_bps=8e9)
+    assert tracker.stall_ewma == tracker.metrics().tail_excess_s == 0
+
+
+def test_storage_tracker_recovers_after_sustained_fast_completions():
+    from math import isclose
+    from flexkv.prefetch.budget import RobustStorageBandwidthTracker
+
+    tracker = RobustStorageBandwidthTracker()
+    for _ in range(8):
+        tracker.record_chunk(40_000_000, 0.02, committed_bytes=40_000_000)
+    initial = tracker.bw_eff_bps
+    for failed in (False, True, False):
+        tracker.record_chunk(40_000_000, 40_000_000 / 25e9,
+                             committed_bytes=40_000_000, read_failed=failed)
+    assert tracker.bw_eff_bps == initial
+    for _ in range(64):
+        tracker.record_chunk(40_000_000, 40_000_000 / 25e9, committed_bytes=40_000_000)
+    assert isclose(tracker.bw_eff_bps, 25e9, rel_tol=0.05)
+
+
+def test_storage_tracker_cold_timeout_preserves_unknown_native():
+    from math import isclose
+    from flexkv.prefetch.budget import RobustStorageBandwidthTracker
+
+    tracker = RobustStorageBandwidthTracker()
+    tracker.record_chunk(4_000_000, 9.5, committed_bytes=4_000_000)
+    assert tracker.bw_eff_bps == 4e9
+    assert tracker.native_bw_bps == 0
+    assert tracker.stall_ewma > 0
+    assert isclose(tracker.metrics().tail_excess_s, 9.499)
+
+
+def test_storage_tracker_timeout_does_not_age_bandwidth_window():
+    from math import isclose
+    from flexkv.prefetch.budget import RobustStorageBandwidthTracker
+
+    tracker = RobustStorageBandwidthTracker(window=8)
+    for _ in range(8):
+        tracker.record_chunk(40_000_000, 0.01, committed_bytes=40_000_000)
+    for _ in range(16):
+        tracker.record_chunk(40_000_000, 9.5, committed_bytes=40_000_000, timed_out=True)
+    assert isclose(tracker.bw_eff_bps, 4e9)
+    for _ in range(16):
+        tracker.record_chunk(40_000_000, 0.08, committed_bytes=40_000_000)
+    assert tracker.bw_eff_bps < 1e9

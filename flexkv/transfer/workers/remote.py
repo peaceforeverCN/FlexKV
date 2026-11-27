@@ -122,7 +122,13 @@ class CPURemoteTransferWorker(TransferWorkerBase):
                 )
                 block_results = (False,) * int(op.valid_block_num)
             self._emit_transfer_result(
-                op, WorkerTransferResult(op.transfer_op_id, block_results),
+                op, WorkerTransferResult(
+                    op.transfer_op_id, block_results,
+                    native_bw_bps=(
+                        getattr(op, "native_bw_bps", 0.0)
+                        if block_results and all(block_results) else 0.0
+                    ),
+                ),
                 transfer_start_ns)
 
     def __init__(self,
