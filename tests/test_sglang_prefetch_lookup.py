@@ -1124,3 +1124,5 @@ def test_local_snapshot_distinguishes_partial_metadata_and_final_read_prediction
     entry["progress"].read_complete = True
     snapshot = connector.local_prefetch_snapshot("r")
     assert snapshot["metadata_done"] and snapshot["read_complete"]
+    entry["progress"].error = "backend read failed"
+    assert connector.local_prefetch_snapshot("r")["error"] == "backend read failed"

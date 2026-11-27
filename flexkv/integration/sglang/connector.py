@@ -2685,7 +2685,7 @@ class FlexKVConnector:
                 (getattr(snapshot, "planned_end_token", None) or 0)
                 - getattr(snapshot, "planned_start_token", 0),
             ),
-            error=entry.get("error"),
+            error=entry.get("error") or getattr(snapshot, "error", None),
         )
 
     @property
