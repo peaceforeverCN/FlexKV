@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -130,6 +130,7 @@ class GetMatchRequest:
     # SWA-aware match: clamp the Full-KV transfer to the reusable SWA window; the
     # SWA window is the trailing block of the returned mask.
     swa_aware: bool = False
+    prepared_prefix: Any = None
 
 
 

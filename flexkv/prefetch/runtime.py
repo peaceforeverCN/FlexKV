@@ -100,6 +100,36 @@ class TaskRuntime:
             self.wake.set()
         return future
 
+    def submit_with_setup(self, fn, *args, setup, cleanup, **kwargs):
+        """Start pure query setup before the owner, with bounded pending admission.
+
+        ``cleanup`` must only cancel an unadopted setup context, never mutate
+        radix state or release pins. The owner receives the exact local context.
+        """
+        if "query_context" in kwargs:
+            raise ValueError("query_context is internal")
+        future = Future()
+        with self.state_lock:
+            if self.error:
+                raise RuntimeError(
+                    "FlexKV task runtime failed; inflight buffers retained"
+                ) from self.error
+            if self.stopping:
+                raise RuntimeError("FlexKV task runtime is stopped")
+            if self.commands.full():
+                raise queue.Full
+            context = setup()
+            future.add_done_callback(lambda _: cleanup(context))
+            try:
+                self.commands.put_nowait((
+                    future, fn, args, dict(kwargs, query_context=context),
+                ))
+            except BaseException:
+                future.cancel()
+                raise
+            self.wake.set()
+        return future
+
     def _run(self):
         try:
             readers = [reader for handle in self.engine.transfer_handles
@@ -117,6 +147,11 @@ class TaskRuntime:
                         future, fn, args, kwargs = self.commands.get_nowait()
                     except queue.Empty:
                         break
+                    if not future.running() and not future.set_running_or_notify_cancel():
+                        continue
+                    if self.stopping:
+                        future.set_exception(RuntimeError("FlexKV task runtime stopped"))
+                        continue
                     try:
                         future.set_result(fn(*args, **kwargs))
                     except Exception as exc:
@@ -160,7 +195,8 @@ class TaskRuntime:
                     future, _, _, _ = self.commands.get_nowait()
                 except queue.Empty:
                     break
-                future.set_exception(RuntimeError("FlexKV task runtime stopped"))
+                if not future.done():
+                    future.set_exception(RuntimeError("FlexKV task runtime stopped"))
             with self.changed:
                 self.changed.notify_all()
             if isinstance(self.wake, WakeupSocket):

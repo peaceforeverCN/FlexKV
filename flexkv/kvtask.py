@@ -1290,10 +1290,37 @@ class KVTaskEngine(KVTaskManager):
             records.popitem(last=False)
         return canonical
 
+    def begin_prefetch_query(
+        self, token_ids, options=None, namespace=None, dp_client_id=0, *, prepared_prefix=None,
+    ):
+        """Pure bootstrap metadata setup; admission and tree work stay on owner."""
+        options = options or self._prefetch_options
+        options.validate()
+        if not options.bootstrap_query:
+            return None
+        if self._runtime is None:
+            raise RuntimeError("start the task engine before submitting prefetch")
+        if prepared_prefix is not None:
+            from flexkv.common.block import PreparedPrefix
+
+            if not isinstance(prepared_prefix, PreparedPrefix):
+                raise ValueError("Invalid prepared prefix")
+            if not prepared_prefix.covers(token_ids, self._prefetch.backend.block_size, namespace):
+                raise ValueError("Prepared prefix does not match bootstrap query")
+        return self._prefetch.backend.begin(
+            token_ids, namespace, dp_client_id, options,
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+        )
+
+    def cancel_unadopted_prefetch_query(self, context):
+        if context is not None:
+            self._prefetch.backend.cancel_unadopted(context)
+
     @on_runtime
     def start_prefetch(
         self, token_ids: np.ndarray, options: Optional[PrefetchOptions] = None,
         namespace: Optional[List[str]] = None, dp_client_id: int = 0, *, prepared_prefix=None,
+        query_context=None,
     ) -> PrefetchHandle:
         self.prefetch_capabilities()
         if self._runtime is None:
@@ -1302,16 +1329,21 @@ class KVTaskEngine(KVTaskManager):
         return self._prefetch.start(
             token_ids, options or self._prefetch_options, namespace, dp_client_id,
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+            **({"query_context": query_context} if query_context is not None else {}),
         )
 
     @on_runtime
-    def start_prefetch_report(self, token_ids, options=None, namespace=None, dp_client_id=0, *, prepared_prefix=None):
+    def start_prefetch_report(
+        self, token_ids, options=None, namespace=None, dp_client_id=0, *, prepared_prefix=None,
+        query_context=None,
+    ):
         from flexkv.prefetch.types import (PrefetchAdmissionResult, PrefetchAdmissionClosed,
                                           PrefetchSessionCapacityExhausted)
         try:
             handle = self.start_prefetch(
                 token_ids, options, namespace, dp_client_id,
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                **({"query_context": query_context} if query_context is not None else {}),
             )
         except PrefetchSessionCapacityExhausted:
             return PrefetchAdmissionResult("capacity_rejected")

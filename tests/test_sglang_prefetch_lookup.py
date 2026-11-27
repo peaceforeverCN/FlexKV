@@ -693,10 +693,13 @@ def test_early_local_offer_does_not_scatter_and_formal_request_reuses_ticket():
     ids = np.arange(4, dtype=np.int64)
     prefix = connector.prepare_tokenizer_prefix(ids, ["salt"])
     connector.bind_tokenizer_prefix("r", prefix)
-    ticket = connector.start_prefetch_local("r", ids, ["salt"], prepared_prefix=prefix)
+    ticket = connector.start_prefetch_local(
+        "r", ids, ["salt"], prepared_prefix=prefix, bootstrap_query=True,
+    )
     assert connector.prefetch_async("r", ids, namespace=["salt"]) == ticket
     assert len(manager.admissions) == 1
     assert manager.prefetch_control_async.call_args.kwargs["prepared_prefix"] is prefix
+    assert manager.prefetch_control_async.call_args.kwargs["options"].bootstrap_query is True
     assert connector.local_prefetch_snapshot("r")["admission_state"] == "pending"
     scatter.assert_not_called()
     with pytest.raises(ValueError, match="identity"):
@@ -1032,3 +1035,43 @@ def test_old_ticket_cancel_cannot_remove_new_rid_binding_or_held_get():
     connector.cancel_prefetch("r", ticket=ticket)
     manager.admit(2)
     assert not manager.leases and not manager.pins
+
+
+def test_server_manager_preserves_prepared_prefix_in_all_foreground_paths():
+    from flexkv.common.block import PreparedPrefix
+    from flexkv.kvmanager import KVManager
+    from flexkv.server.client import KVDPClient
+    from flexkv.server.server import KVServer
+
+    ids = np.arange(8, dtype=np.int64)
+    prefix = PreparedPrefix(ids, 2, ["tenant"])
+    mask = np.ones(8, dtype=np.bool_)
+    peer = KVDPClient.__new__(KVDPClient)
+    peer.dp_client_id = 0
+    peer._get_task_id = Mock(return_value=17)
+    peer.send_to_server = Mock()
+    peer.recv_from_server = Mock()
+    peer.recv_from_server.recv_pyobj.return_value = SimpleNamespace(error_msg=None, mask=mask)
+    peer.control_async = Mock(return_value=_resolved((17, mask)))
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode = True
+    manager.dp_client = peer
+    common = dict(token_ids=ids, namespace=["tenant"], prepared_prefix=prefix)
+
+    manager.get_match(**common)
+    request = peer.send_to_server.send_pyobj.call_args.args[0]
+    assert request.prepared_prefix is prefix
+    server = KVServer.__new__(KVServer)
+    server.kv_task_engine = SimpleNamespace(get_match=Mock(return_value=(17, mask)), shutdown=Mock())
+    server.client_manager = SimpleNamespace(get_zmq=Mock(return_value=Mock()))
+    server._handle_get_match_request(request)
+    assert server.kv_task_engine.get_match.call_args.kwargs["prepared_prefix"] is prefix
+
+    manager.get_match_async(**common).result()
+    assert peer.control_async.call_args.args == ("get_match",)
+    assert peer.control_async.call_args.kwargs["prepared_prefix"] is prefix
+    manager.get_match_with_prefetch(handle="source", **common)
+    assert peer.control_async.call_args.args == ("get_match_with_prefetch",)
+    assert peer.control_async.call_args.kwargs["prepared_prefix"] is prefix
+    manager.prefetch_control_async("start_report", **common).result()
+    assert peer.control_async.call_args.kwargs["prepared_prefix"] is prefix

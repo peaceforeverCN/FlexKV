@@ -478,6 +478,8 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             swa_aware=req.swa_aware,
+            **({"prepared_prefix": req.prepared_prefix}
+               if getattr(req, "prepared_prefix", None) is not None else {}),
         )
         response = Response(dp_client_id=req.dp_client_id,
                             task_id=req_id, mask=mask)
@@ -527,12 +529,45 @@ class KVServer:
             self._control_replies[key] = reply
         result, error = None, None
         closing = False
+        query_contexts = []
+        setup_rejections = {}
         try:
             if req.protocol_version != 1:
                 raise ValueError("unsupported control protocol version")
             if req.dp_client_id not in self.client_manager.client_dict:
                 raise ValueError("unregistered control client")
+            if not isinstance(req.payload, dict):
+                raise ValueError("invalid control payload")
+            calls = req.payload["calls"] if req.action == "batch" else [(req.action, req.payload)]
+            if not isinstance(calls, (list, tuple)) or not 1 <= len(calls) <= 1024:
+                raise ValueError("invalid control batch")
+            for call in calls:
+                if (not isinstance(call, (list, tuple)) or len(call) != 2
+                        or not isinstance(call[0], str) or not isinstance(call[1], dict)):
+                    raise ValueError("invalid control call")
+                if "query_context" in call[1]:
+                    raise ValueError("query_context is internal")
             runtime = getattr(self.kv_task_engine, "_runtime", None)
+            for index, (action, payload) in enumerate(calls):
+                context = None
+                if action == "start_report" and runtime is not None:
+                    from queue import Full
+                    from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchSessionCapacityExhausted
+
+                    with runtime.state_lock:
+                        if runtime.error:
+                            raise RuntimeError("FlexKV task runtime failed") from runtime.error
+                        if runtime.stopping:
+                            raise RuntimeError("FlexKV task runtime is stopped")
+                        if runtime.commands.full():
+                            raise Full
+                        try:
+                            context = self.kv_task_engine.begin_prefetch_query(
+                                dp_client_id=req.dp_client_id, **payload,
+                            )
+                        except PrefetchSessionCapacityExhausted:
+                            setup_rejections[index] = PrefetchAdmissionResult("capacity_rejected")
+                query_contexts.append(context)
             if runtime:
                 live = runtime.call(
                     lambda: set(self.kv_task_engine._prefetch.sessions)
@@ -544,11 +579,16 @@ class KVServer:
                 self._prefetch_endpoints = {
                     h: port for h, port in self._prefetch_endpoints.items() if h in live
                 }
-            calls = req.payload["calls"] if req.action == "batch" else [(req.action, req.payload)]
             result = []
-            for action, payload in calls:
+            for index, ((action, payload), query_context) in enumerate(zip(calls, query_contexts)):
                 try:
-                    value = self._dispatch_control(req, action, payload)
+                    if index in setup_rejections:
+                        value = setup_rejections[index]
+                    else:
+                        value = self._dispatch_control(
+                            req, action, payload,
+                            **({"query_context": query_context} if query_context is not None else {}),
+                        )
                     result.append(ControlResponse(result=value))
                 except Exception as exc:
                     cleanup_task_ids = getattr(exc, "task_ids", None)
@@ -566,6 +606,10 @@ class KVServer:
                 result, error = result[0].result, result[0].error
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+        finally:
+            for context in query_contexts:
+                if context is not None:
+                    self.kv_task_engine.cancel_unadopted_prefetch_query(context)
         try:
             reply.send_pyobj(ControlResponse(result, error, req.request_id))
         finally:
@@ -657,7 +701,9 @@ class KVServer:
                 action, exc,
             )
 
-    def _dispatch_control(self, req, action, payload):
+    def _dispatch_control(self, req, action, payload, *, query_context=None):
+        if "query_context" in payload:
+            raise ValueError("query_context is internal")
         engine = self.kv_task_engine
         if action == "cpu_prefix_probe_capabilities":
             cache = engine.cache_engine
@@ -724,7 +770,10 @@ class KVServer:
             )
             return matches
         if action == "start_report":
-            result = engine.start_prefetch_report(dp_client_id=req.dp_client_id, **payload)
+            result = engine.start_prefetch_report(
+                dp_client_id=req.dp_client_id, **payload,
+                **({"query_context": query_context} if query_context is not None else {}),
+            )
             if result.handle is not None:
                 self._prefetch_clients[result.handle] = req.dp_client_id
                 self._prefetch_endpoints[result.handle] = req.reply_port

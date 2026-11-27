@@ -299,10 +299,10 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         ])
         assert hits == [8, None] and probe_errors[0] is None and probe_errors[1]
         assert cpu.match(SequenceMeta(probe_ids, 2, ["probe"])).num_matched_blocks == 4
-        early = client.control(
+        early = manager.prefetch_control_async(
             "start_report", token_ids=probe_ids, namespace=["probe"],
             prepared_prefix=prepared, options=PrefetchOptions(policy="best_effort"),
-        )
+        ).result(timeout=2)
         assert early.state == "admitted" and early.handle is not None
         early_context = engine._runtime.call(
             lambda: engine._prefetch.sessions[early.handle].context

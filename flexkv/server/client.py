@@ -255,6 +255,7 @@ class KVDPClient:
         cpu_only: bool = False,
         namespace: Optional[List[str]] = None,
         swa_aware: bool = False,
+        prepared_prefix=None,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = GetMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -264,6 +265,7 @@ class KVDPClient:
             task_id=self._get_task_id(),
             namespace=namespace,
             swa_aware=swa_aware,
+            prepared_prefix=prepared_prefix,
         )
         self.send_to_server.send_pyobj(req)
         response: Response = self.recv_from_server.recv_pyobj()
@@ -280,20 +282,23 @@ class KVDPClient:
         cpu_only: bool = False,
         namespace: Optional[List[str]] = None,
         swa_aware: bool = False,
+        prepared_prefix=None,
     ):
         """Reserve through the same persistent control owner as prefetch."""
         return self.control_async(
             "get_match", token_ids=token_ids, token_mask=token_mask,
             cpu_only=cpu_only, namespace=namespace, swa_aware=swa_aware,
             task_id=self._get_task_id(),
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
 
     def get_match_with_prefetch_async(self, token_ids, handle, token_mask=None, namespace=None,
-                                      swa_aware=False):
+                                      swa_aware=False, prepared_prefix=None):
         return self.control_async(
             "get_match_with_prefetch", token_ids=token_ids, handle=handle,
             token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
             task_id=self._get_task_id(),
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
 
     def launch_tasks(

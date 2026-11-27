@@ -264,7 +264,8 @@ class KVManager:
                                                      token_mask,
                                                      cpu_only=cpu_only,
                                                      namespace=namespace,
-                                                     swa_aware=swa_aware)
+                                                     swa_aware=swa_aware,
+                                                     **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}))
         else:
             task_id, mask = self.kv_task_engine.get_match(
                 token_ids=token_ids,
@@ -286,6 +287,7 @@ class KVManager:
         if self.server_client_mode:
             return self.dp_client.get_match_with_prefetch_async(
                 token_ids, handle, token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             ).result(timeout=30)
         return self.kv_task_engine.get_match_with_prefetch(
             token_ids=token_ids, handle=handle, token_mask=token_mask, namespace=namespace,
@@ -314,6 +316,7 @@ class KVManager:
                 return self.dp_client.get_match_async(
                     token_ids, token_mask, cpu_only=cpu_only,
                     namespace=namespace, swa_aware=swa_aware,
+                    **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
                 )
             engine = self.kv_task_engine
             kwargs = dict(
@@ -456,17 +459,30 @@ class KVManager:
 
     def prefetch_control_async(self, action: str, **payload):
         """Submit to the existing state owner; never move tree work to IPC threads."""
+        if "query_context" in payload:
+            raise ValueError("query_context is internal")
         if self.server_client_mode:
-            payload.pop("prepared_prefix", None)
             return self.dp_client.control_async(action, **payload)
         engine = self.kv_task_engine
         runtime = engine._runtime
         if runtime is None:
             raise RuntimeError("asynchronous prefetch control requires a server or task runtime")
-        if action == "start":
-            return runtime.submit(engine.start_prefetch, **payload)
-        if action == "start_report":
-            return runtime.submit(engine.start_prefetch_report, **payload)
+        if action in ("start", "start_report"):
+            payload.setdefault("dp_client_id", self.dp_client_id)
+            start = engine.start_prefetch if action == "start" else engine.start_prefetch_report
+            from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchSessionCapacityExhausted
+
+            try:
+                return runtime.submit_with_setup(
+                    start, setup=lambda: engine.begin_prefetch_query(**payload),
+                    cleanup=engine.cancel_unadopted_prefetch_query, **payload,
+                )
+            except PrefetchSessionCapacityExhausted:
+                if action != "start_report":
+                    raise
+                receipt = Future()
+                receipt.set_result(PrefetchAdmissionResult("capacity_rejected"))
+                return receipt
         if action == "progress":
             return runtime.submit(engine.progress_prefetch, **payload)
         if action == "release":

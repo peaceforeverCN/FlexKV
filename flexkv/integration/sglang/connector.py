@@ -2612,13 +2612,14 @@ class FlexKVConnector:
         return payload
 
     def start_prefetch_local(self, rid, token_ids, namespace=None, candidate_start_token=0,
-                             prepared_prefix=None, min_load_tokens=0):
+                             prepared_prefix=None, min_load_tokens=0, bootstrap_query=False):
         """Scheduler-leader local offer; never performs a rank collective."""
         if not self.is_prefetch_leader or not getattr(self, "_chunked_prefetch", False) or not rid:
             return -1
         return self._start_chunked_prefetch(
             rid, token_ids, candidate_start_token, namespace, local=True,
             prepared_prefix=prepared_prefix, min_load_tokens=min_load_tokens,
+            bootstrap_query=bootstrap_query,
         )
 
     def local_prefetch_snapshot(self, rid):
@@ -2746,7 +2747,8 @@ class FlexKVConnector:
         return bool(getattr(self, "_queued_prefetch", getattr(self, "_chunked_prefetch", False)))
 
     def _start_chunked_prefetch(self, rid, token_ids, candidate_start_token=0, namespace=None,
-                                *, local=False, prepared_prefix=None, min_load_tokens=0):
+                                *, local=False, prepared_prefix=None, min_load_tokens=0,
+                                bootstrap_query=False):
         if (isinstance(candidate_start_token, bool) or not isinstance(candidate_start_token, int)
                 or not 0 <= candidate_start_token <= len(token_ids) or candidate_start_token % self.page_size):
             raise ValueError("candidate_start_token must be a page-aligned request offset")
@@ -2804,6 +2806,7 @@ class FlexKVConnector:
                         candidate_start_token=candidate_start_token,
                         swa_aware=self._swa_kv_pool is not None,
                         min_load_tokens=min_load_tokens,
+                        bootstrap_query=bootstrap_query,
                     )
                     if prefix is not None:
                         kwargs["prepared_prefix"] = prefix
