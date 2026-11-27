@@ -57,6 +57,7 @@ class FlexKVScatterChannel(str, Enum):
     STORE_START = "store_start"
     STORE_RESET = "store_reset"
     STORE_READY = "store_ready"
+    PREFETCH_ADMISSION = "prefetch_admission"
 
 
 _SCATTER_CHANNEL_OFFSETS = {
@@ -69,6 +70,7 @@ _SCATTER_CHANNEL_OFFSETS = {
     FlexKVScatterChannel.STORE_START: 7,
     FlexKVScatterChannel.STORE_RESET: 8,
     FlexKVScatterChannel.STORE_READY: 9,
+    FlexKVScatterChannel.PREFETCH_ADMISSION: 10,
 }
 _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.LOOKUP: dict,
@@ -80,6 +82,7 @@ _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.STORE_START: dict,
     FlexKVScatterChannel.STORE_RESET: dict,
     FlexKVScatterChannel.STORE_READY: list,
+    FlexKVScatterChannel.PREFETCH_ADMISSION: dict,
 }
 
 _CONTROL_FRAME_SIZE = 4096

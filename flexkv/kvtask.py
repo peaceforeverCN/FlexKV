@@ -1257,7 +1257,7 @@ class KVTaskEngine(KVTaskManager):
     def prefetch_capabilities(self) -> PrefetchCapabilities:
         if not hasattr(self, "_prefetch"):
             raise RuntimeError("chunked prefetch is not enabled")
-        return PrefetchCapabilities(partial_swa_checkpoints=True)
+        return PrefetchCapabilities(partial_swa_checkpoints=True, admission_observation=True)
 
     @on_runtime
     def start_prefetch(
@@ -1268,6 +1268,18 @@ class KVTaskEngine(KVTaskManager):
         if self._runtime is None:
             raise RuntimeError("start the task engine before submitting prefetch")
         return self._prefetch.start(token_ids, options or self._prefetch_options, namespace, dp_client_id)
+
+    @on_runtime
+    def start_prefetch_report(self, token_ids, options=None, namespace=None, dp_client_id=0):
+        from flexkv.prefetch.types import (PrefetchAdmissionResult, PrefetchAdmissionClosed,
+                                          PrefetchSessionCapacityExhausted)
+        try:
+            handle = self.start_prefetch(token_ids, options, namespace, dp_client_id)
+        except PrefetchSessionCapacityExhausted:
+            return PrefetchAdmissionResult("capacity_rejected")
+        except PrefetchAdmissionClosed:
+            return PrefetchAdmissionResult("other_rejected")
+        return PrefetchAdmissionResult("admitted", handle)
 
     @on_runtime
     def progress_prefetch(

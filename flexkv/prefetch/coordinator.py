@@ -16,6 +16,8 @@ from typing import Any, Dict, Optional
 from .policy import freeze_policies, get_policy
 from .types import (
     PrefetchCapacityExhausted,
+    PrefetchAdmissionClosed,
+    PrefetchSessionCapacityExhausted,
     PrefetchHandle,
     PrefetchOptions,
     PrefetchSnapshot,
@@ -86,11 +88,11 @@ class PrefetchCoordinator:
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
-            raise RuntimeError("prefetch admission is closed")
+            raise PrefetchAdmissionClosed("prefetch admission is closed")
         self.reap()
         # Include retained result leases in the admission bound.
         if len(self.sessions) >= self.max_sessions:
-            raise RuntimeError("prefetch session capacity exhausted")
+            raise PrefetchSessionCapacityExhausted("prefetch session capacity exhausted")
         handle = PrefetchHandle(self.epoch, self._next_id)
         self._next_id += 1
         now = self.clock()

@@ -702,6 +702,12 @@ class KVServer:
                 for match in matches
             )
             return matches
+        if action == "start_report":
+            result = engine.start_prefetch_report(dp_client_id=req.dp_client_id, **payload)
+            if result.handle is not None:
+                self._prefetch_clients[result.handle] = req.dp_client_id
+                self._prefetch_endpoints[result.handle] = req.reply_port
+            return result
         # A lease can vanish while its client still holds the handle: TTL reap
         # retires the session, the bounded `expired` history drops the tombstone
         # (its capacity counts handles, not seconds -- at a few hundred

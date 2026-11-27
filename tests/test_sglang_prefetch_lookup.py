@@ -136,6 +136,8 @@ def _connector(manager, *, leader=True, scatter=None):
         "_inflight_stores", "_inflight_store_contexts",
     ):
         setattr(connector, name, {})
+    connector._pending_layerwise_launch = []
+    connector._pending_retrieves = []
     connector._completed_layerwise = []
     connector._launched_load_tids = []
     connector.layer_done_counter = None
@@ -585,3 +587,75 @@ def test_control_owner_fails_queued_futures_when_reply_is_lost(monkeypatch):
     finally:
         server.close(linger=0)
         context.term()
+
+
+@pytest.mark.parametrize("decision", ["admitted", "capacity_rejected", "other_rejected", "transport_unknown"])
+def test_typed_admission_observation_is_nonblocking_and_not_progress(decision):
+    from flexkv.prefetch.types import PrefetchAdmissionResult
+
+    manager = _Manager(delay_admission=True)
+    manager.prefetch_control_async = Mock(side_effect=lambda action, **kw: manager._control(
+        "start" if action == "start_report" else action, **kw))
+    connector = _connector(manager)
+    connector._admission_observation = True
+    ticket = connector.prefetch_async("r", np.arange(4))
+    snapshot = connector.observe_prefetch_admissions(["r"])["r"]
+    assert snapshot.ticket == ticket and snapshot.state == "pending"
+    assert not manager.lookups and not manager.progress_batches
+    future = manager.admissions[0][1]
+    if decision == "transport_unknown":
+        future.set_exception(RuntimeError("lost reply"))
+    else:
+        if decision == "admitted":
+            manager.leases.add(1)
+        future.set_result(PrefetchAdmissionResult(decision, 1 if decision == "admitted" else None))
+    snapshot = connector.observe_prefetch_admissions(["r"])["r"]
+    assert snapshot.ticket == ticket and snapshot.state == decision
+    assert not manager.lookups and not manager.progress_batches
+    connector.cancel_prefetch("r")
+    assert connector.observe_prefetch_admissions(["r"]) == {}
+    assert not manager.leases
+
+
+def test_capacity_survives_uncached_fallback_and_does_not_pollute_new_ticket():
+    from flexkv.prefetch.types import PrefetchAdmissionResult
+
+    manager = _Manager(delay_admission=True)
+    connector = _connector(manager)
+    old = connector.prefetch_async("r", np.arange(4))
+    manager.admissions[0][1].set_result(PrefetchAdmissionResult("capacity_rejected"))
+    assert connector.check_prefetch_progress("r")
+    assert connector.observe_prefetch_admissions(["r"])["r"].state == "capacity_rejected"
+    new = connector.prefetch_async("r", np.arange(4))
+    assert new != old
+    assert connector.observe_prefetch_admissions(["r"])["r"].state == "pending"
+    connector.cancel_prefetch("r")
+    manager.leases.add(2)
+    manager.admissions[1][1].set_result(PrefetchAdmissionResult("admitted", 2))
+    assert connector.observe_prefetch_admissions(["r"]) == {}
+    assert not manager.leases
+
+
+def test_typed_late_admission_releases_actual_handle_after_cancel():
+    from flexkv.prefetch.types import PrefetchAdmissionResult
+
+    manager = _Manager(delay_admission=True)
+    connector = _connector(manager)
+    connector.prefetch_async("r", np.arange(4))
+    connector.cancel_prefetch("r")
+    manager.leases.add(1)
+    manager.admissions[0][1].set_result(PrefetchAdmissionResult("admitted", 1))
+    assert not manager.leases
+    assert manager.prefetch_control_async.call_args.kwargs == {"handle": 1}
+
+
+def test_admission_observer_followers_only_receive_one_owner_snapshot():
+    from flexkv.prefetch.types import PrefetchTicketAdmission
+
+    manager = _Manager()
+    expected = {"r": PrefetchTicketAdmission(3, "capacity_rejected")}
+    scatter = Mock(return_value=expected)
+    connector = _connector(manager, leader=False, scatter=scatter)
+    assert connector.observe_prefetch_admissions(["different-local-queue"]) == expected
+    manager.prefetch_control_async.assert_not_called()
+    scatter.assert_called_once_with({}, channel=FlexKVScatterChannel.PREFETCH_ADMISSION)

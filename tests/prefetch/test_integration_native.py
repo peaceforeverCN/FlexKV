@@ -257,7 +257,7 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         )
         before = time.monotonic()
         assert client.control("capabilities") == PrefetchCapabilities(
-            partial_swa_checkpoints=True
+            partial_swa_checkpoints=True, admission_observation=True
         )
         assert time.monotonic() - before < 2
         assert server._pending_waits and not legacy_responses
@@ -281,6 +281,14 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         assert snapshot.stop_reason in ("demand", "complete")
         client.control("release", handle=h)
         client.control("release", handle=h)
+        engine._runtime.call(lambda: setattr(engine._prefetch, "max_sessions", 1))
+        admitted = client.control("start_report", token_ids=np.arange(32, dtype=np.int64))
+        assert admitted.state == "admitted" and admitted.handle is not None
+        rejected = client.control("start_report", token_ids=np.arange(32, dtype=np.int64))
+        assert rejected.state == "capacity_rejected" and rejected.handle is None
+        with pytest.raises(RuntimeError, match="another client"):
+            other.control("release", handle=admitted.handle)
+        client.control("release", handle=admitted.handle)
         assert not legacy_responses
     finally:
         client.close_control()

@@ -15,6 +15,26 @@ class PrefetchHandle:
     session_id: int
 
 
+class PrefetchSessionCapacityExhausted(RuntimeError):
+    """No session was created because all session slots are occupied."""
+
+
+class PrefetchAdmissionClosed(RuntimeError):
+    """No session was created because the coordinator stopped accepting."""
+
+
+@dataclass(frozen=True)
+class PrefetchAdmissionResult:
+    state: str
+    handle: Optional[PrefetchHandle] = None
+
+
+@dataclass(frozen=True)
+class PrefetchTicketAdmission:
+    ticket: int
+    state: str
+
+
 @dataclass(frozen=True)
 class PrefetchOptions:
     policy: str = "wait_complete"
@@ -97,3 +117,4 @@ class PrefetchCapabilities:
     stop_and_drain: bool = True
     partial_dense: bool = True
     partial_swa_checkpoints: bool = False
+    admission_observation: bool = False

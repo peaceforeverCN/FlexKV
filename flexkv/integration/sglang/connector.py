@@ -65,6 +65,7 @@ from flexkv.common.config import (
 from flexkv.common.request import KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.integration.config import FlexKVConfig
+from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchTicketAdmission
 from flexkv.kvmanager import KVManager
 from flexkv.server.client import KVTPClient
 from flexkv.transfer.layer_eventfd import build_layerwise_eventfd_socket_path
@@ -594,10 +595,11 @@ class FlexKVConnector:
             self._wait_kv_manager_ready()
 
         if self._chunked_prefetch:
-            status = {"error": None}
+            status = {"error": None, "admission_observation": False}
             if self._sync_ctx.is_sync_leader:
                 try:
                     caps = self.kv_manager.prefetch_capabilities()
+                    status["admission_observation"] = getattr(caps, "admission_observation", False)
                     if not caps.stop_and_drain or caps.protocol_version != 1:
                         raise RuntimeError("server lacks chunked prefetch stop/drain support")
                     if self._swa_kv_pool is not None and not caps.partial_swa_checkpoints:
@@ -608,6 +610,7 @@ class FlexKVConnector:
                 status = self._sync_ctx.scatter(
                     status, channel=FlexKVScatterChannel.PREFETCH_START
                 )
+            self._admission_observation = status["admission_observation"]
             if status["error"]:
                 raise RuntimeError(status["error"])
 
@@ -637,6 +640,7 @@ class FlexKVConnector:
         # Prefetches
         self._ongoing_prefetches: Dict[str, int] = {}  # rid -> fkv_task_id
         self._prefetch_contexts: Dict[str, _CacheOpContext] = {}
+        self._prefetch_admissions = {}
         self._prefetch_planned_tokens: Dict[str, int] = {}
         self._prefetch_loaded_tokens: Dict[str, int] = {}
         self._prefetch_enabled = bool(
@@ -2497,6 +2501,7 @@ class FlexKVConnector:
         self._next_prefetch_ticket = ticket + 1
         entry = dict(ticket=ticket, admission=None, handle=None, progress=None,
                      demand=False, error=None, lookup=None,
+                     admission_state="pending",
                      candidate_start_token=candidate_start_token)
         payload = {"ticket": ticket, "error": None}
         if self._sync_ctx.is_sync_leader:
@@ -2519,9 +2524,10 @@ class FlexKVConnector:
                     )
                 else:
                     kwargs["swa_aware"] = self._swa_kv_pool is not None
-                entry["admission"] = self.kv_manager.prefetch_control_async(
-                    "start" if self._chunked_prefetch else "legacy_start", **kwargs,
-                )
+                action = "legacy_start"
+                if self._chunked_prefetch:
+                    action = "start_report" if getattr(self, "_admission_observation", False) else "start"
+                entry["admission"] = self.kv_manager.prefetch_control_async(action, **kwargs)
             except Exception as exc:
                 payload["error"] = str(exc)
         if self._sync_ctx.needs_sync:
@@ -2532,6 +2538,9 @@ class FlexKVConnector:
             raise RuntimeError("FlexKV prefetch submission failed: " + payload["error"])
         entry["ticket"] = payload["ticket"]
         self._prefetch_sessions[rid] = entry
+        if not hasattr(self, "_prefetch_admissions"):
+            self._prefetch_admissions = {}
+        self._prefetch_admissions[rid] = PrefetchTicketAdmission(entry["ticket"], "pending")
         # A ticket represents pending admission, not a cache miss. No scheduler
         # thread waits for the server to assign the actual handle.
         return entry["ticket"]
@@ -2600,14 +2609,50 @@ class FlexKVConnector:
         except Exception as exc:
             logger.debug("[FlexKV] prefetch progress refresh deferred: %s", exc)
 
+    def _harvest_prefetch_admission(self, entry):
+        admission = entry.get("admission")
+        if (entry["handle"] is not None or entry["error"] or admission is None
+                or not admission.done()):
+            return
+        try:
+            result = admission.result()
+            if isinstance(result, PrefetchAdmissionResult):
+                entry["admission_state"] = result.state
+                if result.state != "admitted":
+                    entry["error"] = result.state
+                    return
+                if result.handle is None:
+                    raise RuntimeError("admitted prefetch lacks a handle")
+                result = result.handle
+            entry["handle"] = result
+            entry["admission_state"] = "admitted"
+        except Exception as exc:
+            entry["admission_state"] = "transport_unknown"
+            entry["error"] = str(exc)
+
+    def observe_prefetch_admissions(self, rids):
+        payload = {}
+        if self._sync_ctx.is_sync_leader:
+            for rid in rids:
+                entry = self._prefetch_sessions.get(rid)
+                if entry is not None:
+                    self._harvest_prefetch_admission(entry)
+                    payload[rid] = PrefetchTicketAdmission(
+                        entry["ticket"], entry.get("admission_state", "pending"))
+                else:
+                    previous = getattr(self, "_prefetch_admissions", {}).get(rid)
+                    if previous is not None:
+                        payload[rid] = previous
+        if self._sync_ctx.needs_sync:
+            payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.PREFETCH_ADMISSION)
+        if not hasattr(self, "_prefetch_admissions"):
+            self._prefetch_admissions = {}
+        self._prefetch_admissions.update(payload)
+        return payload
+
     def _poll_queued_prefetch(self):
         for entry in self._prefetch_sessions.values():
-            admission = entry["admission"]
-            if entry["handle"] is None and not entry["error"] and admission.done():
-                try:
-                    entry["handle"] = admission.result()
-                except Exception as exc:
-                    entry["error"] = str(exc)
+            self._harvest_prefetch_admission(entry)
         pending = getattr(self, "_prefetch_progress_batch", None)
         if pending is not None:
             future, entries = pending
@@ -2676,11 +2721,14 @@ class FlexKVConnector:
         if entry is None:
             return True
         entry["demand"] = True
-        payload = dict(done=False, error=None, handle=None, loaded_tokens=0, spans=())
+        payload = dict(done=False, error=None, handle=None, loaded_tokens=0, spans=(),
+                       admission=PrefetchTicketAdmission(entry["ticket"], "pending"))
         if self._sync_ctx.is_sync_leader:
             try:
                 self._poll_queued_prefetch()
                 payload["error"] = entry["error"]
+                payload["admission"] = PrefetchTicketAdmission(
+                    entry["ticket"], entry.get("admission_state", "pending"))
                 snapshot = entry["progress"]
                 if (
                     self._queued_prefetch_terminal(snapshot)
@@ -2702,6 +2750,9 @@ class FlexKVConnector:
             payload = self._sync_ctx.scatter(
                 payload, channel=FlexKVScatterChannel.PREFETCH_PROGRESS,
             )
+        if not hasattr(self, "_prefetch_admissions"):
+            self._prefetch_admissions = {}
+        self._prefetch_admissions[rid] = payload["admission"]
         if payload["error"]:
             # A failed prefetch denies this request an accelerator, not a
             # correct result: there is nothing for the scheduler to repair, and
@@ -2744,6 +2795,11 @@ class FlexKVConnector:
         def admitted(future):
             try:
                 handle = future.result()
+                if isinstance(handle, PrefetchAdmissionResult):
+                    if handle.handle is None:
+                        retired.set_result(None)
+                        return
+                    handle = handle.handle
             except Exception:
                 retired.set_result(None)  # No session was created.
                 return
@@ -2848,7 +2904,10 @@ class FlexKVConnector:
         failure may have created one on the server, which its TTL reap
         collects. Either way no lease can leak from here.
         """
+        admission = getattr(self, "_prefetch_admissions", {}).get(rid)
         self.cancel_prefetch(rid)
+        if admission is not None:
+            self._prefetch_admissions[rid] = admission
         # Rate limited: admission refusals are a per-request event once the
         # coordinator is saturated, and this runs on the scheduler's hot path.
         total = getattr(self, "_abandoned_prefetches", 0) + 1
@@ -2885,6 +2944,7 @@ class FlexKVConnector:
         return int(self._prefetch_loaded_tokens.pop(rid, 0))
 
     def cancel_prefetch(self, rid: str) -> None:
+        getattr(self, "_prefetch_admissions", {}).pop(rid, None)
         self._drop_arrival_lookup(rid)
         if self._uses_queued_prefetch():
             entry = self._prefetch_sessions.pop(rid, None)
@@ -3175,6 +3235,7 @@ class FlexKVConnector:
                 context, "complete", "cancelled", reason="connector_reset"
             )
         self._prefetch_contexts.clear()
+        getattr(self, "_prefetch_admissions", {}).clear()
         self._ongoing_prefetches.clear()
         getattr(self, "_prefetch_planned_tokens", {}).clear()
         getattr(self, "_prefetch_loaded_tokens", {}).clear()

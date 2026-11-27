@@ -443,6 +443,8 @@ class KVManager:
             raise RuntimeError("asynchronous prefetch control requires a server or task runtime")
         if action == "start":
             return runtime.submit(engine.start_prefetch, **payload)
+        if action == "start_report":
+            return runtime.submit(engine.start_prefetch_report, **payload)
         if action == "progress":
             return runtime.submit(engine.progress_prefetch, **payload)
         if action == "release":

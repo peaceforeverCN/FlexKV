@@ -137,6 +137,33 @@ def _check_control_frames(comm: FlexKVComm) -> None:
         dist.barrier()
 
 
+def _check_admission_observation(comm):
+    from flexkv.prefetch.types import PrefetchAdmissionResult
+
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._sync_ctx = comm
+    connector._prefetch_sessions = {}
+    connector._prefetch_admissions = {}
+    if comm.is_sync_leader:
+        future = Future()
+        connector._prefetch_sessions["head"] = dict(
+            ticket=7, admission=future, handle=None, error=None, admission_state="pending")
+    for state in ("pending", "capacity_rejected", "other_rejected", "transport_unknown"):
+        if comm.is_sync_leader and state != "pending":
+            future = Future()
+            if state == "transport_unknown":
+                future.set_exception(RuntimeError("lost reply"))
+            else:
+                future.set_result(PrefetchAdmissionResult(state))
+            connector._prefetch_sessions["head"] = dict(
+                ticket=7, admission=future, handle=None, error=None, admission_state="pending")
+        local_queue = ["head"] if comm.is_sync_leader else [str(comm.world_rank)] * comm.world_rank
+        result = connector.observe_prefetch_admissions(local_queue)
+        assert result["head"].state == state and result["head"].ticket == 7
+    assert connector._prefetch_admissions["head"].state == "transport_unknown"
+    comm.barrier()
+
+
 def main() -> None:
     dist.init_process_group(backend="gloo", timeout=timedelta(seconds=60))
     rank = int(os.environ["RANK"])
@@ -146,6 +173,8 @@ def main() -> None:
         _check_control_frames(_make_comm(rank, world_size, axis))
     comm = _make_comm(rank, world_size, "tp")
     _check_control_frames(comm)
+    _check_admission_observation(comm)
+    _check_admission_observation(_make_comm(rank, world_size, "cp"))
 
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
