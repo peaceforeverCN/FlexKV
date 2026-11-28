@@ -371,6 +371,8 @@ class PrefetchCoordinator:
         return True
 
     def _commit_ready(self, session):
+        if getattr(self, "fatal_error", None) is not None:
+            raise self.fatal_error
         while session.chunks:
             graph_id, chunk = next(iter(session.chunks.items()))
             if not chunk.done:
@@ -384,6 +386,7 @@ class PrefetchCoordinator:
                     # A cache mutation failure has ambiguous ownership; stop the
                     # runtime instead of double-freeing partially inserted data.
                     session.error = f"publication failure: {exc}"
+                    self.fatal_error = exc
                     raise
                 if not chunk.begin <= end <= chunk.end:
                     raise RuntimeError("invalid published prefetch prefix")

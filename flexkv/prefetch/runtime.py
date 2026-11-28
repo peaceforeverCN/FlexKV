@@ -18,9 +18,10 @@ def on_runtime(method=None, *, inline=False):
     def call(self, *args, **kwargs):
         runtime = getattr(self, "_runtime", None)
         if runtime is not None and not runtime.is_owner:
+            if inline:
+                return runtime.call_inline(method, self, *args, **kwargs)
             return runtime.call(method, self, *args, **kwargs)
         return method(self, *args, **kwargs)
-
     call._flexkv_inline = inline
     return call
 
@@ -294,6 +295,7 @@ class TaskRuntime:
                     self.wake = wake
             while not self.stopping:
                 self.wake.clear()
+                served_caller = False
                 with self._gate:
                     for _ in range(64):
                         try:
@@ -311,6 +313,9 @@ class TaskRuntime:
                             future.set_exception(exc)
                             if not isinstance(exc, Exception):
                                 raise
+                        if self._callers_waiting > 0:
+                            served_caller = True
+                            break
                     for handle in self.engine.transfer_handles:
                         if handle.error:
                             raise RuntimeError(
@@ -346,6 +351,8 @@ class TaskRuntime:
                         elif self._pause_deadlines:
                             expiry = max(0, min(self._pause_deadlines.values()) - now)
                             timeout = expiry if timeout is None else min(timeout, expiry)
+                if served_caller:
+                    time.sleep(0)
                 self.wake.wait(timeout)
         except BaseException as exc:
             self.error = exc
