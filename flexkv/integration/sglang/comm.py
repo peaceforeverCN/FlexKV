@@ -442,6 +442,7 @@ class FlexKVComm:
         *,
         channel: FlexKVScatterChannel,
         blocking: bool = False,
+        check_tag: int = 0,
     ) -> Any:
         """Hierarchical fan-out: sync_leader → PP stage leaders →
         CP leaders → TP ranks. Returns the leader's payload on every rank.
@@ -458,6 +459,14 @@ class FlexKVComm:
         """
         channel = self._normalize_scatter_channel(channel)
         self._validate_scatter_payload(data, channel, source="local")
+        lookup = getattr(self, "_lookup_channel", None)
+        if channel is FlexKVScatterChannel.LOOKUP and lookup is not None:
+            result = lookup.exchange(data, check_tag=check_tag)
+            if result is not None:
+                self._validate_scatter_payload(result, channel, source="shm")
+                return result
+            self._lookup_channel = None
+            logger.warning("[FlexKV] shm lookup runtime fallback to Gloo")
         if self.pp_size > 1 and self.is_pp_stage_leader:
             data = self._scatter_group(
                 data,

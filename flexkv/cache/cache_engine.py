@@ -1308,6 +1308,13 @@ class GlobalCacheEngine:
                 swa_aware=swa_aware,
             )
 
+        if (count_only and not temp_cache_strategy.ignore_gpu
+                and plan.num_gpu_blocks_to_transfer == 0
+                and plan.transfer_graph.num_ops == 0 and not plan.finished_ops_ids
+                and not plan.op_callback_dict and not plan.node_to_unlock
+                and not plan.deferred_inserts and plan.swa_reservation is None
+                and not any(len(bufs) for bufs in plan.buffer_to_free.values())):
+            return None, 0, None, {}, -1
         transfer_graph, task_end_op_id = add_virtual_op_for_multiple_finished_ops(
             plan.transfer_graph,
             plan.finished_ops_ids,
