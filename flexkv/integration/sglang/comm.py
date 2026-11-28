@@ -366,6 +366,24 @@ class FlexKVComm:
         )
 
         self._world_cpu_group = self._resolve_world_cpu_group()
+        self._lookup_channel = None
+        if dist.is_initialized() and self._world_cpu_group is not None:
+            from flexkv.integration.sglang.local_lookup import ShmLookupChannel
+            from flexkv import c_ext
+            ready = (self.pp_size == 1 and self.needs_sync
+                     and 1 < dist.get_world_size(self._world_cpu_group) <= 16
+                     and dist.get_world_size(self._world_cpu_group) == self.attn_tp_size * self.attn_cp_size
+                     and ShmLookupChannel.enabled(os.getenv("FLEXKV_L2_PROFILE", ""))
+                     and all(hasattr(c_ext, name) for name in (
+                         "shm_ring_bytes", "shm_ring_state", "shm_ring_close",
+                         "shm_ring_publish", "shm_ring_wait")))
+            vote = torch.tensor([int(ready)], dtype=torch.int32)
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self._world_cpu_group)
+            if vote.item():
+                try:
+                    self._lookup_channel = ShmLookupChannel(self._world_cpu_group)
+                except Exception as exc:
+                    logger.warning("[FlexKV] shm lookup initialization fallback: %s", exc)
 
         self.pp_group = (
             self.pp_cpu_group
