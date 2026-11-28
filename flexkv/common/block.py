@@ -1,3 +1,4 @@
+import ctypes
 from copy import copy
 from dataclasses import dataclass, field
 from threading import Lock
@@ -132,6 +133,33 @@ class SequenceMeta:
         assert self.block_hashes.itemsize == get_hash_size()
         self._has_hashes = True
 
+    def block_hashes_i64(self):
+        self.gen_hashes()
+        tensor = getattr(self, "_block_hashes_i64", None)
+        if (tensor is None or tensor.numel() != self.block_hashes.size
+                or tensor.data_ptr() != self.block_hashes.ctypes.data):
+            tensor = torch.from_numpy(self.block_hashes.view(np.int64))
+            self._block_hashes_i64 = tensor
+        return tensor
+
+
+_memcmp = getattr(ctypes.CDLL(None), "memcmp", None)
+if _memcmp is not None:
+    _memcmp.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+    _memcmp.restype = ctypes.c_int
+
+
+def _same_token_prefix(stored, tokens, end):
+    if (type(tokens) is np.ndarray and tokens.ndim == stored.ndim == 1
+            and tokens.dtype == stored.dtype == np.int64
+            and tokens.flags.c_contiguous and stored.flags.c_contiguous
+            and 0 <= end <= min(stored.size, tokens.size)):
+        if stored.ctypes.data == tokens.ctypes.data:
+            return True
+        if end >= 4096 and _memcmp is not None:
+            return _memcmp(stored.ctypes.data, tokens.ctypes.data, end * stored.itemsize) == 0
+    return np.array_equal(stored[:end], tokens[:end])
+
 
 class PreparedPrefix:
     """Shared immutable IDs with one namespace-seeded lazy hash chain."""
@@ -196,7 +224,7 @@ class PreparedPrefix:
         if ids.ndim != 1:
             return False
         end = len(ids) // self.tokens_per_block * self.tokens_per_block
-        return end <= len(self.tokens) and np.array_equal(self.tokens[:end], ids[:end])
+        return end <= len(self.tokens) and _same_token_prefix(self.tokens, ids, end)
 
     def match(self, token_ids, tokens_per_block, namespace):
         if not self.covers(token_ids, tokens_per_block, namespace):
@@ -214,6 +242,8 @@ class PreparedPrefix:
         if isinstance(length, bool) or not isinstance(length, int) or not 0 <= length <= len(self.tokens):
             raise ValueError("CPU probe length outside prepared prefix")
         return _PreparedPrefixProbe(self, length)
+
+
 
 
 @dataclass(frozen=True)

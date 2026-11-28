@@ -308,6 +308,7 @@ enable_metrics = os.environ.get("FLEXKV_ENABLE_METRICS", "0") == "1"
 # Define C++ extensions (base: no dist/Redis)
 cpp_sources = [
     "csrc/bindings.cpp",
+    "csrc/control_wait.cpp",
     "csrc/logging.cpp",
     "csrc/ce_trace.cpp",
     "csrc/transfer.cu",  # Skip CUDA file for now
@@ -328,6 +329,7 @@ hpp_sources = [
     "csrc/logging.h",
     "csrc/ce_trace.h",
     "csrc/cache_utils.h",
+    "csrc/control_wait.h",
     "csrc/tp_transfer_thread_group.h",
     "csrc/device_thread_pool.h",
     "csrc/transfer_backend.h",

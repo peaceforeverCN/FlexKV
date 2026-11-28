@@ -218,7 +218,12 @@ class _AsyncSendReaper:
                 self._cv.wait_for(lambda: bool(self._pending))
                 work, _frame, dst, tag, _enqueued = self._pending[0]
             try:
-                work.wait()
+                from flexkv import c_ext
+                native_wait = getattr(c_ext, "wait_control_sends", None)
+                if native_wait is not None and isinstance(work, dist.Work):
+                    native_wait([work], 1)
+                else:
+                    work.wait()
             except BaseException as exc:  # noqa: BLE001
                 logger.error(
                     "[FlexKV] control send from rank=%d to rank=%d (tag=%d) "

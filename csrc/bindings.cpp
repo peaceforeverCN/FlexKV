@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "cache_utils.h"
+#include "control_wait.h"
 #include "gds/gds_manager.h"
 #include "gds/tp_gds_transfer_thread_group.h"
 #include "pcfs/pcfs.h"
@@ -411,6 +412,7 @@ bool create_gds_file_binding(GDSManager &manager, const std::string &filename,
 #endif
 
 PYBIND11_MODULE(c_ext, m) {
+  flexkv::register_control_wait_bindings(m);
   m.def("ce_trace_enabled", &flexkv::ce_trace_enabled);
   m.def("ce_trace_set_enabled", &flexkv::ce_trace_set_enabled);
   m.def("ce_trace_shutdown", &flexkv::ce_trace_shutdown,
@@ -507,7 +509,7 @@ PYBIND11_MODULE(c_ext, m) {
   m.def(
       "gen_hashes_numpy",
       [](flexkv::Hasher &hasher, py::array token_ids, int tokens_per_block,
-         py::array block_hashes) {
+         py::array block_hashes, bool release_gil) {
         // numpy-buffer variant of gen_hashes; bypasses torch.from_numpy.
         // Same contract as gen_hashes(Tensor): int64 tokens, uint64 hashes,
         // both C-contiguous, one hash per whole block. Checked here because a
@@ -537,15 +539,23 @@ PYBIND11_MODULE(c_ext, m) {
               " tokens");
         const int64_t *tok_ptr = static_cast<const int64_t *>(tok.ptr);
         flexkv::HashType *bh_ptr = static_cast<flexkv::HashType *>(bh.ptr);
-        for (py::ssize_t i = 0; i < bh.size; i++) {
-          hasher.update(tok_ptr + i * tokens_per_block,
-                        tokens_per_block * sizeof(int64_t));
-          bh_ptr[i] = hasher.digest();
+        auto hash = [&]() {
+          for (py::ssize_t i = 0; i < bh.size; i++) {
+            hasher.update(tok_ptr + i * tokens_per_block,
+                          tokens_per_block * sizeof(int64_t));
+            bh_ptr[i] = hasher.digest();
+          }
+        };
+        if (release_gil) {
+          py::gil_scoped_release unlock;
+          hash();
+        } else {
+          hash();
         }
       },
       "Generate block hashes directly from numpy buffers", py::arg("hasher"),
       py::arg("token_ids"), py::arg("tokens_per_block"),
-      py::arg("block_hashes"));
+      py::arg("block_hashes"), py::arg("release_gil") = false);
 
   py::class_<flexkv::SSDIOCTX>(m, "SSDIOCTX")
       .def(

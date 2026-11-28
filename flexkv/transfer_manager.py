@@ -1426,6 +1426,17 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
     def wait(self, timeout: Optional[float] = None) -> List[CompletedOp]:
         finished_ops: List[CompletedOp] = []
+        if timeout == 0 and timeout is not False and self._worker_error is None:
+            from flexkv import c_ext
+            idle = getattr(c_ext, "poll_two_fds_idle", None)
+            if idle is not None and (self.process is None or self.process.exitcode is None):
+                try:
+                    r_fd, e_fd = self.result_parent_conn.fileno(), self.error_parent_conn.fileno()
+                except (AttributeError, OSError, ValueError):
+                    pass
+                else:
+                    if idle(r_fd, e_fd):
+                        return finished_ops
         deadline = None if timeout is None else time.monotonic() + max(0, timeout)
         while True:
             self._check_worker_health()

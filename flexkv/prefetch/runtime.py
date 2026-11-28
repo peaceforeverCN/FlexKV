@@ -11,7 +11,9 @@ import threading
 import time
 
 
-def on_runtime(method):
+def on_runtime(method=None, *, inline=False):
+    if method is None:
+        return lambda fn: on_runtime(fn, inline=inline)
     @wraps(method)
     def call(self, *args, **kwargs):
         runtime = getattr(self, "_runtime", None)
@@ -19,6 +21,7 @@ def on_runtime(method):
             return runtime.call(method, self, *args, **kwargs)
         return method(self, *args, **kwargs)
 
+    call._flexkv_inline = inline
     return call
 
 
@@ -72,6 +75,12 @@ class TaskRuntime:
         self._max_pause_s = max_pause_ms / 1000
         self._pause_deadlines = {}
         self._prefer_background = False
+        self._command_count = 0
+        self._gate = threading.Lock()
+        self._inline_owner = None
+        self._inline_calls = 0
+        self._callers_waiting = 0
+        self._maintenance_due = False
         self._background_closed = False
         self.wake = threading.Event()
         self.changed = threading.Condition()
@@ -84,7 +93,50 @@ class TaskRuntime:
 
     @property
     def is_owner(self):
-        return threading.current_thread() is self.thread
+        return (threading.current_thread() is self.thread
+                or threading.get_ident() == self._inline_owner)
+
+    def can_run_inline(self):
+        return (os.getenv("FLEXKV_INLINE_RUNTIME_CALL", "1") != "0"
+                and not self.stopping and self.error is None
+                and not self._maintenance_due and self.commands.empty())
+
+    def call_inline(self, fn, *args, **kwargs):
+        if self.is_owner:
+            return fn(*args, **kwargs)
+        if self.can_run_inline() and self._gate.acquire(blocking=False):
+            try:
+                if self.can_run_inline():
+                    self._inline_owner = threading.get_ident()
+                    try:
+                        result = fn(*args, **kwargs)
+                        for handle in getattr(self.engine, "transfer_handles", ()):
+                            if handle.error:
+                                raise RuntimeError("transfer submission failed; completion is uncertain") from handle.error
+                        return result
+                    except BaseException as exc:
+                        coordinator = getattr(self.engine, "_prefetch", None)
+                        if (not isinstance(exc, Exception)
+                                or getattr(coordinator, "fatal_error", None) is not None
+                                or any(getattr(h, "error", None) for h in getattr(self.engine, "transfer_handles", ()))):
+                            with self.state_lock:
+                                self.error = self.error or exc
+                                self.stopping = True
+                                self.wake.set()
+                            self._drain_commands(self.commands)
+                            self._drain_commands(self.background_commands)
+                        raise
+                    finally:
+                        self._inline_owner = None
+                        with self.changed:
+                            self.changed.notify_all()
+                        self._inline_calls += 1
+                        if self._inline_calls >= 8:
+                            self._maintenance_due = True
+                        self.wake.set()
+            finally:
+                self._gate.release()
+        return self.call(fn, *args, **kwargs)
 
     def start(self):
         self.thread.start()
@@ -92,7 +144,13 @@ class TaskRuntime:
     def call(self, fn, *args, **kwargs):
         if self.is_owner:
             return fn(*args, **kwargs)
-        return self.submit(fn, *args, **kwargs).result()
+        with self.state_lock:
+            self._callers_waiting += 1
+        try:
+            return self.submit(fn, *args, **kwargs).result()
+        finally:
+            with self.state_lock:
+                self._callers_waiting -= 1
 
     def submit(self, fn, *args, **kwargs):
         """Enqueue without making the caller wait for the state owner."""
@@ -180,7 +238,7 @@ class TaskRuntime:
             queues = (self.commands,)
             if not self._pause_deadlines and not self._background_closed:
                 queues = ((self.background_commands, self.commands)
-                          if self._prefer_background
+                          if self._command_count % 8 == 7
                           else (self.commands, self.background_commands))
             for commands in queues:
                 try:
@@ -188,8 +246,10 @@ class TaskRuntime:
                 except queue.Empty:
                     continue
                 self._prefer_background = commands is self.commands
+                self._command_count += 1
                 return item
             raise queue.Empty
+
 
     def submit_with_setup(self, fn, *args, setup, cleanup, **kwargs):
         """Start pure query setup before the owner, with bounded pending admission.
@@ -221,6 +281,7 @@ class TaskRuntime:
             self.wake.set()
         return future
 
+
     def _run(self):
         try:
             readers = [reader for handle in self.engine.transfer_handles
@@ -233,72 +294,72 @@ class TaskRuntime:
                     self.wake = wake
             while not self.stopping:
                 self.wake.clear()
-                for _ in range(64):
-                    try:
-                        future, fn, args, kwargs = self._next_command()
-                    except queue.Empty:
-                        break
-                    if not future.running() and not future.set_running_or_notify_cancel():
-                        continue
-                    if self.stopping:
-                        future.set_exception(RuntimeError("FlexKV task runtime stopped"))
-                        continue
-                    try:
-                        future.set_result(fn(*args, **kwargs))
-                    except BaseException as exc:
-                        future.set_exception(exc)
-                        if not isinstance(exc, Exception):
-                            raise
-                for handle in self.engine.transfer_handles:
-                    if handle.error:
-                        raise RuntimeError(
-                            "transfer submission failed; completion is uncertain"
-                        ) from handle.error
-                self.engine._update_tasks(timeout=0)
-                self.engine._reap_completed_tasks()
-                prefetch = getattr(self.engine, "_prefetch", None)
-                submitted = prefetch.tick() if prefetch is not None else 0
-                with self.changed:
-                    self.changed.notify_all()
-                # Do not sleep while a second window slot can be filled. Once
-                # the window is full, wait for completion/command, not busy-spin.
-                active = prefetch.sessions.values() if prefetch is not None else ()
-                runnable = any(
-                    s.reason is None
-                    and s.target is not None
-                    and s.cursor < s.target
-                    and len(s.chunks) < s.options.max_inflight_chunks
-                    for s in active
-                )
-                timeout = self.engine._next_runtime_wakeup(self.poll_s)
-                with self.state_lock:
-                    if self.stopping:
-                        break
-                    now = time.monotonic()
-                    self._expire_pauses(now)
-                    background_ready = (not self._pause_deadlines
-                                        and not self._background_closed
-                                        and not self.background_commands.empty())
-                    # A paused background backlog is not runnable work.
-                    if ((runnable and submitted) or not self.commands.empty()
-                            or background_ready):
-                        timeout = 0
-                    elif self._pause_deadlines:
-                        expiry = max(0, min(self._pause_deadlines.values()) - now)
-                        timeout = expiry if timeout is None else min(timeout, expiry)
+                with self._gate:
+                    for _ in range(64):
+                        try:
+                            future, fn, args, kwargs = self._next_command()
+                        except queue.Empty:
+                            break
+                        if not future.running() and not future.set_running_or_notify_cancel():
+                            continue
+                        if self.stopping:
+                            future.set_exception(RuntimeError("FlexKV task runtime stopped"))
+                            continue
+                        try:
+                            future.set_result(fn(*args, **kwargs))
+                        except BaseException as exc:
+                            future.set_exception(exc)
+                            if not isinstance(exc, Exception):
+                                raise
+                    for handle in self.engine.transfer_handles:
+                        if handle.error:
+                            raise RuntimeError(
+                                "transfer submission failed; completion is uncertain"
+                            ) from handle.error
+                    self.engine._update_tasks(timeout=0)
+                    self.engine._reap_completed_tasks()
+                    prefetch = getattr(self.engine, "_prefetch", None)
+                    submitted = prefetch.tick() if prefetch is not None else 0
+                    self._inline_calls = 0
+                    self._maintenance_due = False
+                    with self.changed:
+                        self.changed.notify_all()
+                    active = prefetch.sessions.values() if prefetch is not None else ()
+                    runnable = any(
+                        s.reason is None and s.target is not None
+                        and s.cursor < s.target
+                        and len(s.chunks) < s.options.max_inflight_chunks
+                        for s in active
+                    )
+                    timeout = self.engine._next_runtime_wakeup(self.poll_s)
+                    with self.state_lock:
+                        if self.stopping:
+                            break
+                        now = time.monotonic()
+                        self._expire_pauses(now)
+                        background_ready = (not self._pause_deadlines
+                                            and not self._background_closed
+                                            and not self.background_commands.empty())
+                        if ((runnable and submitted) or not self.commands.empty()
+                                or background_ready):
+                            timeout = 0
+                        elif self._pause_deadlines:
+                            expiry = max(0, min(self._pause_deadlines.values()) - now)
+                            timeout = expiry if timeout is None else min(timeout, expiry)
                 self.wake.wait(timeout)
         except BaseException as exc:
             self.error = exc
         finally:
-            with self.state_lock:
-                self.stopping = True
-                self._pause_deadlines.clear()
-            self._drain_commands(self.commands)
-            self._drain_commands(self.background_commands)
-            with self.changed:
-                self.changed.notify_all()
-            if isinstance(self.wake, WakeupSocket):
-                self.wake.close()
+            with self._gate:
+                with self.state_lock:
+                    self.stopping = True
+                    self._pause_deadlines.clear()
+                self._drain_commands(self.commands)
+                self._drain_commands(self.background_commands)
+                with self.changed:
+                    self.changed.notify_all()
+                if isinstance(self.wake, WakeupSocket):
+                    self.wake.close()
 
     def stop(self):
         with self.state_lock:

@@ -49,7 +49,8 @@ def gen_hashes(token_ids: np.ndarray, tokens_per_block: int, hasher: Optional[Ha
     block_hashes = np.zeros(token_ids.size // tokens_per_block, dtype=np.uint64)
     if hasher is None:
         hasher = Hasher()
-    c_ext.gen_hashes_numpy(hasher.hasher, token_ids, tokens_per_block, block_hashes)
+    kwargs = {"release_gil": True} if hasher is not _HASHER and token_ids.size >= 4096 else {}
+    c_ext.gen_hashes_numpy(hasher.hasher, token_ids, tokens_per_block, block_hashes, **kwargs)
     return block_hashes
 
 if __name__ == "__main__":

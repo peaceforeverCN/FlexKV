@@ -26,6 +26,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import nvtx
 import torch
+from flexkv import c_ext
 from flexkv.c_ext import CRadixNode, CRadixTreeIndex, CMatchResult
 from flexkv.cache.hie_cache_engine import HierarchyLRCacheEngine
 from flexkv.cache.redis_meta import RedisMeta, dist_available
@@ -501,10 +502,18 @@ class CacheEngineAccel:
         if self.swa_pool is not None:
             self.swa_pool.reset()
 
-    def match(self, sequence_meta: SequenceMeta) -> MatchResultAccel:
+    def _match_index(self, sequence_meta: SequenceMeta):
         sequence_meta.gen_hashes()
-        match_result = self.index.match_prefix(torch.from_numpy(sequence_meta.block_hashes).to(torch.int64),
-                                              sequence_meta.num_blocks, True)
+        hashes = sequence_meta.block_hashes_i64()
+        keep_gil = getattr(c_ext, "match_prefix_keep_gil", None)
+        if keep_gil is not None and type(self.index) is CRadixTreeIndex and sequence_meta.num_blocks <= 32768:
+            return keep_gil(self.index, hashes, sequence_meta.num_blocks, True)
+        return self.index.match_prefix(hashes, sequence_meta.num_blocks, True)
+
+    def match(self, sequence_meta: SequenceMeta) -> MatchResultAccel:
+        return self._materialize_match(self._match_index(sequence_meta))
+
+    def _materialize_match(self, match_result) -> MatchResultAccel:
         # physical blocks (torch.Tensor -> numpy, zero-copy on CPU)
         phys = match_result.physical_blocks.cpu().numpy()
         # optional block_node_ids
@@ -537,12 +546,12 @@ class CacheEngineAccel:
         sequence_meta.gen_hashes()
         if match_result is None:
             node = self.index.insert(torch.from_numpy(physical_block_ids).to(torch.int64),
-                                     torch.from_numpy(sequence_meta.block_hashes).to(torch.int64),
+                                     sequence_meta.block_hashes_i64(),
                                      sequence_meta.num_blocks,
                                      num_insert_blocks)
         else:
             node = self.index.insert(torch.from_numpy(physical_block_ids).to(torch.int64),
-                                     torch.from_numpy(sequence_meta.block_hashes).to(torch.int64),
+                                     sequence_meta.block_hashes_i64(),
                                      sequence_meta.num_blocks,
                                      num_insert_blocks,
                                      match_result.last_node,
@@ -1256,12 +1265,16 @@ class GlobalCacheEngine:
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
-            swa_aware: bool = False, prepared_sequence=None) \
+            swa_aware: bool = False, prepared_sequence=None,
+            count_only: bool = False, unbound_gpu_slots: bool = False) \
                  -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace, prepared_sequence)
+        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
+                                    prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
         if req.block_end_idx == 0:
+            if count_only:
+                return None, 0, None, {}, -1
             transfer_graph = TransferOpGraph.create_empty_graph()
-            return_mask = np.zeros_like(token_mask, dtype=np.bool_)
+            return_mask = np.zeros(len(token_ids), dtype=np.bool_)
             callback = partial(self._transfer_callback, node_to_unlock={}, buffer_to_free={})
             return transfer_graph, return_mask, callback, {}, -1
         block_start_idx, block_end_idx = req.block_start_idx, req.block_end_idx
@@ -1301,7 +1314,9 @@ class GlobalCacheEngine:
             dp_client_id,
             )
 
-        return_mask = np.zeros_like(token_mask, dtype=np.bool_)
+        return_mask = None if count_only else np.zeros(len(token_ids), dtype=np.bool_)
+        if count_only and temp_cache_strategy.ignore_gpu and temp_cache_strategy.ignore_gds:
+            raise ValueError("count_only is not a prefetch transfer result")
         if temp_cache_strategy.ignore_gpu and temp_cache_strategy.ignore_gds:
             # Prefetch return_mask covers Full REMOTE2H tokens only (A: planned
             # remote pull). SWA REMOTE2H ops live in a separate slot space and
@@ -1321,8 +1336,12 @@ class GlobalCacheEngine:
                 return_mask[remote_start_block * self.tokens_per_block:
                             (remote_start_block + prefetch_blocks) * self.tokens_per_block] = True
         else:
-            return_mask[block_start_idx* self.tokens_per_block:
-                    (block_start_idx + plan.num_gpu_blocks_to_transfer) * self.tokens_per_block] = True
+            lo = block_start_idx * self.tokens_per_block
+            hi = (block_start_idx + plan.num_gpu_blocks_to_transfer) * self.tokens_per_block
+            if count_only:
+                return_mask = PutTokenRange(lo, hi, len(token_ids))
+            else:
+                return_mask[lo:hi] = True
 
         # if layer_num // layer_granularity != 1:
         #     transfer_graph, finished_ops_ids = convert_read_graph_to_layer_wise_graph(transfer_graph=transfer_graph,
@@ -3537,14 +3556,24 @@ class GlobalCacheEngine:
                         sequence_meta: SequenceMeta,
                         temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
                         is_put: bool = False,
-                        gpu_matched_blocks: int = 0) \
+                        gpu_matched_blocks: int = 0,
+                        swa_bounds: Optional[Tuple[int, int]] = None) \
                             -> Tuple[MatchResultAccel, MatchResultAccel]:
         #from flexkv.common.debug import flexkv_logger, summarize_id_tensor
         cpu_matched_result = MatchResultAccel()
         ssd_matched_result = MatchResultAccel()
         if self.cpu_cache_engine:
             if not self.cache_config.enable_p2p_cpu:
-                cpu_matched_result = self.cpu_cache_engine.match(sequence_meta)
+                if (swa_bounds is not None
+                        and (self.ssd_cache_engine is None or temp_cache_strategy.ignore_ssd)
+                        and type(self.cpu_cache_engine) is CacheEngineAccel):
+                    raw = self.cpu_cache_engine._match_index(sequence_meta)
+                    swa_end = int(getattr(raw, "swa_hit_blocks", 0) or 0)
+                    if not swa_bounds[0] < swa_end <= swa_bounds[1]:
+                        return cpu_matched_result, ssd_matched_result
+                    cpu_matched_result = self.cpu_cache_engine._materialize_match(raw)
+                else:
+                    cpu_matched_result = self.cpu_cache_engine.match(sequence_meta)
             else:
                 #flexkv_logger.info(f"[MATCH DEBUG] CPU P2P enabled, calling match_all() instead of match_local()")
                 if is_put:
