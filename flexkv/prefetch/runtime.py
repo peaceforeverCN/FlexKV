@@ -3,9 +3,12 @@
 from concurrent.futures import Future
 from functools import wraps
 from multiprocessing.connection import wait as wait_for_readers
+import math
+import os
 import queue
 import socket
 import threading
+import time
 
 
 def on_runtime(method):
@@ -62,6 +65,14 @@ class TaskRuntime:
         self.engine = engine
         self.poll_s = poll_s
         self.commands = queue.Queue(maxsize=1024)
+        self.background_commands = queue.Queue(maxsize=1024)
+        max_pause_ms = float(os.environ.get("FLEXKV_FORWARD_PAUSE_MAX_MS", "500"))
+        if not math.isfinite(max_pause_ms) or max_pause_ms < 0:
+            raise ValueError("FLEXKV_FORWARD_PAUSE_MAX_MS must be finite and nonnegative")
+        self._max_pause_s = max_pause_ms / 1000
+        self._pause_deadlines = {}
+        self._prefer_background = False
+        self._background_closed = False
         self.wake = threading.Event()
         self.changed = threading.Condition()
         self.stopping = False
@@ -85,6 +96,13 @@ class TaskRuntime:
 
     def submit(self, fn, *args, **kwargs):
         """Enqueue without making the caller wait for the state owner."""
+        return self._submit(self.commands, fn, args, kwargs)
+
+    def submit_background(self, fn, *args, **kwargs):
+        """Defer new background admission; submitted transfers keep progressing."""
+        return self._submit(self.background_commands, fn, args, kwargs)
+
+    def _submit(self, commands, fn, args, kwargs):
         future = Future()
         # Session cancellation releases the eventual handle, not the Future.
         future.set_running_or_notify_cancel()
@@ -96,9 +114,82 @@ class TaskRuntime:
                 ) from self.error
             if self.stopping:
                 raise RuntimeError("FlexKV task runtime is stopped")
-            self.commands.put_nowait((future, fn, args, kwargs))
+            if commands is self.background_commands and self._background_closed:
+                raise RuntimeError("FlexKV background admission is stopped")
+            commands.put_nowait((future, fn, args, kwargs))
             self.wake.set()
         return future
+
+    def _expire_pauses(self, now):
+        for owner, deadline in tuple(self._pause_deadlines.items()):
+            if deadline <= now:
+                del self._pause_deadlines[owner]
+
+    @property
+    def paused(self):
+        with self.state_lock:
+            self._expire_pauses(time.monotonic())
+            return bool(self._pause_deadlines)
+
+    def pause(self, owner=None, timeout_s=None):
+        """Pause new background commands for a bounded, optional remaining window."""
+        duration = self._max_pause_s if timeout_s is None else float(timeout_s)
+        if not math.isfinite(duration) or duration < 0:
+            raise ValueError("pause timeout_s must be finite and nonnegative")
+        duration = min(duration, self._max_pause_s)
+        key = type(owner), owner
+        with self.state_lock:
+            if self.stopping:
+                return
+            now = time.monotonic()
+            self._expire_pauses(now)
+            if duration == 0:
+                return
+            self._pause_deadlines[key] = now + duration
+            self.wake.set()
+
+    def resume(self, owner=None):
+        key = type(owner), owner
+        with self.state_lock:
+            self._expire_pauses(time.monotonic())
+            self._pause_deadlines.pop(key, None)
+            if not self.stopping:
+                self.wake.set()
+
+    @staticmethod
+    def _drain_commands(commands):
+        while True:
+            try:
+                future, _, _, _ = commands.get_nowait()
+            except queue.Empty:
+                break
+            if not future.done():
+                future.set_exception(RuntimeError("FlexKV task runtime stopped"))
+
+    def close_background(self):
+        """Close PUT admission before draining already submitted engine graphs."""
+        with self.state_lock:
+            self._background_closed = True
+        self._drain_commands(self.background_commands)
+
+    def _next_command(self):
+        with self.state_lock:
+            self._expire_pauses(time.monotonic())
+            if self.stopping:
+                raise queue.Empty
+            queues = (self.commands,)
+            if not self._pause_deadlines and not self._background_closed:
+                queues = ((self.background_commands, self.commands)
+                          if self._prefer_background
+                          else (self.commands, self.background_commands))
+            for commands in queues:
+                try:
+                    item = commands.get_nowait()
+                except queue.Empty:
+                    continue
+                self._prefer_background = commands is self.commands
+                return item
+            raise queue.Empty
 
     def submit_with_setup(self, fn, *args, setup, cleanup, **kwargs):
         """Start pure query setup before the owner, with bounded pending admission.
@@ -144,7 +235,7 @@ class TaskRuntime:
                 self.wake.clear()
                 for _ in range(64):
                     try:
-                        future, fn, args, kwargs = self.commands.get_nowait()
+                        future, fn, args, kwargs = self._next_command()
                     except queue.Empty:
                         break
                     if not future.running() and not future.set_running_or_notify_cancel():
@@ -154,8 +245,10 @@ class TaskRuntime:
                         continue
                     try:
                         future.set_result(fn(*args, **kwargs))
-                    except Exception as exc:
+                    except BaseException as exc:
                         future.set_exception(exc)
+                        if not isinstance(exc, Exception):
+                            raise
                 for handle in self.engine.transfer_handles:
                     if handle.error:
                         raise RuntimeError(
@@ -163,12 +256,13 @@ class TaskRuntime:
                         ) from handle.error
                 self.engine._update_tasks(timeout=0)
                 self.engine._reap_completed_tasks()
-                submitted = self.engine._prefetch.tick()
+                prefetch = getattr(self.engine, "_prefetch", None)
+                submitted = prefetch.tick() if prefetch is not None else 0
                 with self.changed:
                     self.changed.notify_all()
                 # Do not sleep while a second window slot can be filled. Once
                 # the window is full, wait for completion/command, not busy-spin.
-                active = self.engine._prefetch.sessions.values()
+                active = prefetch.sessions.values() if prefetch is not None else ()
                 runnable = any(
                     s.reason is None
                     and s.target is not None
@@ -176,27 +270,31 @@ class TaskRuntime:
                     and len(s.chunks) < s.options.max_inflight_chunks
                     for s in active
                 )
-                if self.stopping:
-                    break
-                # A command batch is bounded above; pending commands must not
-                # sleep after their wake event was consumed at loop entry.
-                if (runnable and submitted) or not self.commands.empty():
-                    timeout = 0
-                else:
-                    timeout = self.engine._next_runtime_wakeup(self.poll_s)
+                timeout = self.engine._next_runtime_wakeup(self.poll_s)
+                with self.state_lock:
+                    if self.stopping:
+                        break
+                    now = time.monotonic()
+                    self._expire_pauses(now)
+                    background_ready = (not self._pause_deadlines
+                                        and not self._background_closed
+                                        and not self.background_commands.empty())
+                    # A paused background backlog is not runnable work.
+                    if ((runnable and submitted) or not self.commands.empty()
+                            or background_ready):
+                        timeout = 0
+                    elif self._pause_deadlines:
+                        expiry = max(0, min(self._pause_deadlines.values()) - now)
+                        timeout = expiry if timeout is None else min(timeout, expiry)
                 self.wake.wait(timeout)
         except BaseException as exc:
             self.error = exc
         finally:
             with self.state_lock:
                 self.stopping = True
-            while True:
-                try:
-                    future, _, _, _ = self.commands.get_nowait()
-                except queue.Empty:
-                    break
-                if not future.done():
-                    future.set_exception(RuntimeError("FlexKV task runtime stopped"))
+                self._pause_deadlines.clear()
+            self._drain_commands(self.commands)
+            self._drain_commands(self.background_commands)
             with self.changed:
                 self.changed.notify_all()
             if isinstance(self.wake, WakeupSocket):

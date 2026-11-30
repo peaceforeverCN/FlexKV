@@ -133,7 +133,8 @@ class CPURemoteTransferWorker(TransferWorkerBase):
                  cpu_blocks: Union[List[torch.Tensor], torch.Tensor, HugePageTensorHandle],
                  cpu_kv_layout: KVCacheLayout,
                  dtype: torch.dtype,
-                 backend: StorageBackend):
+                 backend: StorageBackend,
+                 cpu_numa_regions: tuple[tuple[int, int, int], ...] = ()):
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
         # Same flag that decides whether per-op block ids get pinned: a backend
         # that never hands block ids to CUDA gains nothing from pinning the
@@ -149,6 +150,7 @@ class CPURemoteTransferWorker(TransferWorkerBase):
             int(cpu_blocks.aligned)
             if isinstance(cpu_blocks, HugePageTensorHandle) else None
         )
+        self.cpu_numa_regions = tuple(cpu_numa_regions)
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
         self.cpu_blocks = cpu_blocks
         # Same gate as the op buffer above, for the same reason: this edge is
@@ -232,6 +234,7 @@ class CPURemoteTransferWorker(TransferWorkerBase):
                 block_stride=block_stride,
                 mapped_size=self.cpu_blocks_mapped_size,
                 strides=strides,
+                numa_regions=getattr(self, "cpu_numa_regions", ()),
             ),
         )
 

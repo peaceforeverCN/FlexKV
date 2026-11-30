@@ -14,6 +14,7 @@ import numpy as np
 from flexkv.common.config import ModelConfig, CacheConfig, LayerGroupSpec
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.memory_handle import TensorSharedHandle
+from flexkv.common.numa_topology import get_gpu_numa_identity
 from flexkv.common.storage import KVCacheLayout
 from flexkv.common.request import KVResponseStatus, KVResponse
 from flexkv.server.utils import get_zmq_socket
@@ -91,7 +92,7 @@ class KVDPClient:
 
     def close_control(self):
         failure = None
-        for name in ("_control_owner", "_probe_control_owner"):
+        for name in ("_forward_pause_owner", "_control_owner", "_probe_control_owner"):
             owner = getattr(self, name, None)
             if owner is not None:
                 try:
@@ -607,6 +608,22 @@ class KVTPClient:
                     [TensorSharedHandle(t, device_id) for t in group_tensors]
                 )
 
+        registered_tensors = list(kv_caches)
+        registered_tensors.extend(swa_caches or [])
+        for groups in (handles_per_group, swa_handles_per_group):
+            for tensors in groups or []:
+                registered_tensors.extend(tensors)
+        exporter_devices = {
+            getattr(getattr(tensor, "device", None), "index", None)
+            if getattr(getattr(tensor, "device", None), "type", None) == "cuda"
+            else None
+            for tensor in registered_tensors
+        }
+        exporter_device = next(iter(exporter_devices)) if len(exporter_devices) == 1 else None
+        gpu_pci_bus_id, numa_host_id = (
+            get_gpu_numa_identity(exporter_device)
+            if type(exporter_device) is int and exporter_device >= 0 else (None, None)
+        )
         register_req = RegisterTPClientRequest(
             dp_client_id=self.dp_client_id,
             pp_rank=self.pp_rank,
@@ -622,6 +639,8 @@ class KVTPClient:
             swa_layer_groups=swa_layer_groups,
             swa_gpu_layouts=swa_gpu_layouts,
             swa_handles_per_group=swa_handles_per_group_shared,
+            gpu_pci_bus_id=gpu_pci_bus_id,
+            numa_host_id=numa_host_id,
         )
 
         exported_handles = list(handles)

@@ -261,7 +261,18 @@ class KVTaskManager:
             transfer_handle.start()
 
     def is_ready(self) -> bool:
-        return all(transfer_handle.is_ready() for transfer_handle in self.transfer_handles)
+        if not all(transfer_handle.is_ready() for transfer_handle in self.transfer_handles):
+            return False
+        if not getattr(self, "_cpu_numa_configured", False):
+            configure = getattr(self.cache_engine, "configure_cpu_numa", None)
+            if configure is not None and len(self.transfer_handles) == 1:
+                handle = next(iter(self.transfer_handles))
+                configure(
+                    getattr(handle, "cpu_numa_block_ranges", ()),
+                    getattr(handle, "client_numa_nodes", {}),
+                )
+            self._cpu_numa_configured = True
+        return True
 
     def __del__(self) -> None:
         self.shutdown()
@@ -1234,13 +1245,28 @@ class KVTaskEngine(KVTaskManager):
                 max_reserved_bytes=cache_config.prefetch_max_reserved_bytes,
                 result_ttl_s=cache_config.prefetch_result_ttl_s)
 
+    def enable_background_runtime(self) -> None:
+        """Explicitly opt a server into state ownership before or after start."""
+        if self._runtime is not None:
+            return
+        self._background_runtime_enabled = True
+        if getattr(self, "_transfer_handles_started", False):
+            self._start_runtime()
+
+    def _start_runtime(self) -> None:
+        if self._runtime is not None:
+            return
+        from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
+        runtime = TaskRuntime(self)
+        self.transfer_handles = [QueuedTransferHandle(h) for h in self.transfer_handles]
+        self._runtime = runtime
+        self._runtime.start()
+
     def start(self) -> None:
         super().start()
-        if hasattr(self, "_prefetch") and self._runtime is None:
-            from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
-            self.transfer_handles = [QueuedTransferHandle(h) for h in self.transfer_handles]
-            self._runtime = TaskRuntime(self)
-            self._runtime.start()
+        self._transfer_handles_started = True
+        if hasattr(self, "_prefetch") or getattr(self, "_background_runtime_enabled", False):
+            self._start_runtime()
 
     def _next_runtime_wakeup(self, poll_s):
         # Held GET plans have no submitted I/O. Only RUNNING graphs require
@@ -1248,7 +1274,8 @@ class KVTaskEngine(KVTaskManager):
         if any(self.tasks[tid].status == TaskStatus.RUNNING
                for tid in self.graph_to_task.values()):
             return poll_s
-        delay = self._prefetch.next_wakeup(poll_s)
+        prefetch = getattr(self, "_prefetch", None)
+        delay = prefetch.next_wakeup(poll_s) if prefetch is not None else None
         if self._terminal_tasks:
             completed_at = next(iter(self._terminal_tasks.values()))
             expiry = max(0, completed_at + 1800 - time.monotonic())
@@ -1397,19 +1424,25 @@ class KVTaskEngine(KVTaskManager):
         if runtime is not None:
             if runtime.error:
                 raise RuntimeError("runtime failed: registered buffers retained") from runtime.error
-            runtime.call(self._prefetch.stop_all, "shutdown")
+            runtime.call(runtime.close_background)
+            prefetch = getattr(self, "_prefetch", None)
+            if prefetch is not None:
+                runtime.call(prefetch.stop_all, "shutdown")
             deadline = time.monotonic() + 30
-            while not runtime.call(lambda: self._prefetch.drained and
+            while not runtime.call(lambda: (prefetch is None or prefetch.drained) and
                                    all(t.status != TaskStatus.RUNNING for t in self.tasks.values())):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("shutdown drain timed out; inflight buffers retained")
                 with runtime.changed:
                     runtime.changed.wait(0.01)
             runtime.call(lambda: [self._cancel_task(tid) for tid in list(self.tasks)])
-            runtime.call(lambda: [self._prefetch.release(h) for h in list(self._prefetch.sessions)])
+            if prefetch is not None:
+                runtime.call(lambda: [prefetch.release(h) for h in list(prefetch.sessions)])
             runtime.stop()
             self._runtime = None
-            self._prefetch_backend.shutdown()
+            backend = getattr(self, "_prefetch_backend", None)
+            if backend is not None:
+                backend.shutdown()
         super().shutdown()
 
     @on_runtime

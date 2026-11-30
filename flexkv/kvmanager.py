@@ -190,6 +190,30 @@ class KVManager:
         else:
             return self.kv_task_engine.is_ready()
 
+    def configure_forward_pause(self) -> None:
+        self._forward_pause_owner = None
+        if os.getenv("SGLANG_FLEXKV_PAUSE_ON_FORWARD", "1") == "0":
+            return
+        if self.server_client_mode:
+            try:
+                supported = self.dp_client.control("forward_pause_capabilities")
+            except Exception as exc:
+                flexkv_logger.warning("[FlexKV] server forward hints unavailable: %s", exc)
+                return
+            if supported is True:
+                from flexkv.server.forward_pause import ForwardPauseClient
+                owner = ForwardPauseClient(self.dp_client.server_recv_port, self.dp_client_id)
+                self.dp_client._forward_pause_owner = owner
+                self._forward_pause_owner = owner
+        else:
+            runtime = getattr(self.kv_task_engine, "_runtime", None)
+            if runtime is not None and hasattr(runtime, "pause"):
+                self._forward_pause_owner = runtime
+
+    @property
+    def forward_pause_owner(self):
+        return getattr(self, "_forward_pause_owner", None)
+
     def shutdown(self) -> None:
         flexkv_logger.info("[FLEXKV] KVManager.shutdown begin.")
         eviction_log_aggregator.flush()

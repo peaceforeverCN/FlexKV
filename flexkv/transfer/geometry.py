@@ -74,6 +74,9 @@ class HostSide:
     block_stride: int
     mapped_size: Optional[int] = None
     strides: Optional[ChunkStrides] = None
+    # Allocator-installed logical byte ranges, never mapping padding.
+    # Empty (including legacy callers) does not authorize replanning.
+    numa_regions: Tuple[Tuple[int, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         _check_block_stride(self.block_stride, self.strides, "CPU")

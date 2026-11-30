@@ -34,6 +34,8 @@ def _follower_connector(payload):
     )
     connector._inflight_stores = {}
     connector._inflight_store_contexts = {}
+    connector._pending_layerwise_launch = []
+    connector._pending_retrieves = []
     connector._new_op_context = MagicMock(return_value=SimpleNamespace(task_id=-1))
     connector._log_cache_op = MagicMock()
     return connector

@@ -1,5 +1,7 @@
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import fields
+import math
 from typing import Optional, Dict, List, Union
 
 import tempfile
@@ -218,6 +220,11 @@ class KVServer:
 
     def start_server(self) -> None:
         self.kv_task_engine.start()
+        if os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "1") != "0":
+            self.kv_task_engine.enable_background_runtime()
+        self._pending_control_replies = []
+        self._background_store_tasks = set()
+        self._forward_pause_sequences = {}
         self._is_ready = True
 
     @staticmethod
@@ -346,6 +353,7 @@ class KVServer:
         self.request_handlers[ControlRequest] = self._handle_control
         while self._running:
             try:
+                self._drain_control_replies()
                 self._drain_pending_waits()
                 draining = getattr(self, "_legacy_prefetch_draining", set())
                 if draining:
@@ -356,7 +364,7 @@ class KVServer:
                         if task_id not in live:
                             draining.remove(task_id)
                             self._prefetch_legacy_clients.pop(task_id, None)
-                if (self._pending_waits or draining) and not self.recv_from_client.poll(2):
+                if (self._pending_waits or draining or self._pending_control_replies) and not self.recv_from_client.poll(2):
                     continue
                 flexkv_logger.debug("start waiting for req")
                 req = self.recv_from_client.recv_pyobj()
@@ -568,7 +576,7 @@ class KVServer:
                         except PrefetchSessionCapacityExhausted:
                             setup_rejections[index] = PrefetchAdmissionResult("capacity_rejected")
                 query_contexts.append(context)
-            if runtime:
+            if runtime and hasattr(self.kv_task_engine, "_prefetch"):
                 live = runtime.call(
                     lambda: set(self.kv_task_engine._prefetch.sessions)
                     | set(self.kv_task_engine._prefetch.expired)
@@ -584,6 +592,9 @@ class KVServer:
                 try:
                     if index in setup_rejections:
                         value = setup_rejections[index]
+                    elif action == "close" and any(isinstance(item.result, Future) for item in result):
+                        value = Future()
+                        value._flexkv_control_call = (action, payload)
                     else:
                         value = self._dispatch_control(
                             req, action, payload,
@@ -602,19 +613,77 @@ class KVServer:
                         cleanup_task_ids=cleanup_task_ids,
                     ))
                 closing = closing or action == "close"
-            if req.action != "batch":
-                result, error = result[0].result, result[0].error
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
             for context in query_contexts:
                 if context is not None:
                     self.kv_task_engine.cancel_unadopted_prefetch_query(context)
+        if error is None and any(isinstance(item.result, Future) for item in result):
+            pending = getattr(self, "_pending_control_replies", None)
+            if pending is None:
+                pending = self._pending_control_replies = []
+            pending.append((req, key, result, closing))
+            return
+        self._send_control_result(req, key, result, error, closing)
+
+    def _send_control_result(self, req, key, result, error=None, closing=False):
+        reply = self._control_replies.get(key)
+        if reply is None:
+            return
+        if error is None and req.action != "batch":
+            result, error = result[0].result, result[0].error
         try:
             reply.send_pyobj(ControlResponse(result, error, req.request_id))
         finally:
             if closing:
                 self._control_replies.pop(key).close(linger=1000)
+
+    def _drain_control_replies(self):
+        pending = getattr(self, "_pending_control_replies", [])
+        for entry in list(pending):
+            req, key, results, closing = entry
+            if any(isinstance(item.result, Future)
+                   and item.result._flexkv_control_call[0] != "close"
+                   and not item.result.done() for item in results):
+                continue
+            for item in results:
+                future = item.result
+                if not isinstance(future, Future):
+                    continue
+                action, payload = future._flexkv_control_call
+                try:
+                    item.result = (
+                        self._dispatch_control(req, action, payload)
+                        if action == "close" else future.result()
+                    )
+                    if action == "put_match_batch":
+                        task_ids = [int(match[0]) for match in item.result]
+                        self._control_store_tasks.update((tid, key) for tid in task_ids)
+                        self._background_store_tasks.update(task_ids)
+                        if key not in self._control_replies:
+                            self.kv_task_engine.cancel_tasks(task_ids)
+                            for tid in task_ids:
+                                self._control_store_tasks.pop(tid, None)
+                                self._background_store_tasks.discard(tid)
+                    elif action == "launch":
+                        for tid in payload["task_ids"]:
+                            self._control_store_tasks.pop(tid, None)
+                            self._background_store_tasks.discard(tid)
+                except Exception as exc:
+                    item.result = None
+                    item.error = f"{type(exc).__name__}: {exc}"
+                    item.cleanup_task_ids = getattr(exc, "task_ids", None)
+                    if action == "put_match_batch" and item.cleanup_task_ids:
+                        self._control_store_tasks.update((tid, key) for tid in item.cleanup_task_ids)
+            pending.remove(entry)
+            self._send_control_result(req, key, results, closing=closing)
+
+    @staticmethod
+    def _background_control(runtime, action, payload, fn, **kwargs):
+        future = runtime.submit_background(fn, **kwargs)
+        future._flexkv_control_call = (action, payload)
+        return future
 
     @staticmethod
     def _expired_prefetch_snapshot(handle):
@@ -705,6 +774,31 @@ class KVServer:
         if "query_context" in payload:
             raise ValueError("query_context is internal")
         engine = self.kv_task_engine
+        runtime = getattr(engine, "_runtime", None)
+        if action == "forward_pause_capabilities":
+            return bool(runtime is not None and hasattr(runtime, "submit_background"))
+        if action == "forward_pause":
+            if runtime is None:
+                return False
+            paused = payload.get("paused")
+            deadline = payload.get("deadline", 0.0)
+            sequence = payload.get("sequence")
+            if (type(paused) is not bool or type(sequence) is not int or sequence <= 0
+                    or type(deadline) not in (int, float) or not math.isfinite(deadline)):
+                raise ValueError("invalid forward pause hint")
+            key = (req.dp_client_id, req.reply_port)
+            sequences = getattr(self, "_forward_pause_sequences", None)
+            if sequences is None:
+                sequences = self._forward_pause_sequences = {}
+            if sequence <= sequences.get(key, 0):
+                return False
+            sequences[key] = sequence
+            remaining = deadline - time.monotonic()
+            if paused and remaining > 0:
+                runtime.pause(owner=key, timeout_s=remaining)
+            else:
+                runtime.resume(owner=key)
+            return True
         if action == "cpu_prefix_probe_capabilities":
             cache = engine.cache_engine
             return dict(protocol_version=1, tokens_per_block=cache.tokens_per_block,
@@ -742,6 +836,11 @@ class KVServer:
                 for tid in task_ids
             ):
                 raise ValueError("held task belongs to another control client")
+            if (runtime is not None and task_ids
+                    and all(tid in getattr(self, "_background_store_tasks", ()) for tid in task_ids)):
+                return self._background_control(
+                    runtime, action, payload, engine.launch_tasks, as_batch=False, **payload,
+                )
             # Keep reservation IDs stable, including after a partial launch.
             result = engine.launch_tasks(as_batch=False, **payload)
             # Launch may fail after native submission: retain the reservation
@@ -759,8 +858,14 @@ class KVServer:
             engine.cancel_tasks(task_ids)
             for tid in task_ids:
                 self._control_store_tasks.pop(tid, None)
+                getattr(self, "_background_store_tasks", set()).discard(tid)
             return None
         if action == "put_match_batch":
+            if runtime is not None and hasattr(runtime, "submit_background"):
+                return self._background_control(
+                    runtime, action, payload, engine.put_match_batch,
+                    requests=payload["requests"], dp_client_id=req.dp_client_id,
+                )
             matches = engine.put_match_batch(
                 payload["requests"], dp_client_id=req.dp_client_id,
             )
@@ -863,6 +968,9 @@ class KVServer:
         if action == "close":
             from flexkv.common.request import KVResponseStatus
 
+            if runtime is not None and hasattr(runtime, "resume"):
+                runtime.resume(owner=(req.dp_client_id, req.reply_port))
+            getattr(self, "_forward_pause_sequences", {}).pop((req.dp_client_id, req.reply_port), None)
             reservations = [
                 tid for tid, owner in self._control_store_tasks.items()
                 if owner == (req.dp_client_id, req.reply_port)
@@ -989,8 +1097,13 @@ class KVServer:
         """Detach one client while leaving the shared server running."""
         flexkv_logger.info(f"Received unregister request from DP client "
                            f"(dp_client_id={req.dp_client_id})")
-        if getattr(self.kv_task_engine, "_runtime", None) is not None:
-            for handle, client_id in list(self._prefetch_clients.items()):
+        runtime = getattr(self.kv_task_engine, "_runtime", None)
+        if runtime is not None:
+            for key in list(getattr(self, "_forward_pause_sequences", {})):
+                if key[0] == req.dp_client_id:
+                    runtime.resume(owner=key)
+                    self._forward_pause_sequences.pop(key, None)
+            for handle, client_id in list(getattr(self, "_prefetch_clients", {}).items()):
                 if client_id == req.dp_client_id:
                     self.kv_task_engine.release_prefetch(handle)
                     self._prefetch_clients.pop(handle, None)

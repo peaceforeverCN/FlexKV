@@ -69,6 +69,8 @@ class RegisterTPClientRequest:
     swa_layer_groups: Optional[List[LayerGroupSpec]] = None
     swa_gpu_layouts: Optional[List[KVCacheLayout]] = None
     swa_handles_per_group: Optional[List[List[TensorSharedHandle]]] = None
+    gpu_pci_bus_id: Optional[str] = None
+    numa_host_id: Optional[str] = None
 
     @property
     def registration_key(self) -> RegistrationKey:

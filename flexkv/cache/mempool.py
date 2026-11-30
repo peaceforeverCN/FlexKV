@@ -1,43 +1,151 @@
-from collections import deque
-from typing import List
+from dataclasses import dataclass
+from operator import index
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
+
+
+@dataclass
+class _FreeRegion:
+    start: int
+    end: int
+    node: int
+    free_ids: np.ndarray
+    offset: int
+    num_free: int
 
 
 class Mempool:
     def __init__(
         self,
         num_total_blocks: int,
+        numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]] = None,
     ):
         assert num_total_blocks > 0
         self.num_total_blocks = num_total_blocks
+        self.numa_block_ranges = self.normalize_numa_block_ranges(
+            num_total_blocks, numa_block_ranges)
+        self._regions = [
+            _FreeRegion(lo, hi, node, np.empty(0, dtype=np.int64), 0, 0)
+            for lo, hi, node in self.numa_block_ranges
+        ]
+        self._region_ends = np.array([region.end for region in self._regions], dtype=np.int64)
+        self._free_mask = np.empty(num_total_blocks, dtype=np.bool_)
+        self.has_allocated = False
+        self.reset()
 
-        self._free_mask = np.ones(self.num_total_blocks, dtype=np.bool_)
-        self._num_free = num_total_blocks
-        self._free_ids = self._free_mask.nonzero()[0]
-        self._free_ids_offset = 0
+    @staticmethod
+    def normalize_numa_block_ranges(
+        num_total_blocks: int,
+        numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]],
+    ) -> Tuple[Tuple[int, int, int], ...]:
+        if numa_block_ranges is None:
+            return ()
+        try:
+            ranges = []
+            for lo, hi, node in numa_block_ranges:
+                if any(isinstance(value, (bool, np.bool_)) for value in (lo, hi, node)):
+                    raise ValueError("Boolean NUMA block range values are not integers")
+                ranges.append((index(lo), index(hi), index(node)))
+            ranges.sort()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("NUMA block ranges must contain integer start, end and node") from exc
+        start = 0
+        for lo, hi, node in ranges:
+            if lo != start or not lo < hi <= num_total_blocks or node < 0:
+                raise ValueError("NUMA block ranges must partition the mempool with nonnegative nodes")
+            start = hi
+        if ranges and start != num_total_blocks:
+            raise ValueError("NUMA block ranges must partition the mempool")
+        return tuple(ranges)
 
     def reset(self) -> None:
         self._free_mask.fill(True)
         self._num_free = self.num_total_blocks
-        self._free_ids = self._free_mask.nonzero()[0]
-        self._free_ids_offset = 0
+        self._rr_cursor = 0
+        if self._regions:
+            for region in self._regions:
+                region.free_ids = np.arange(region.start, region.end, dtype=np.int64)
+                region.offset = 0
+                region.num_free = region.end - region.start
+        else:
+            self._update_free_ids()
 
-    def allocate_blocks(self, num: int) -> np.ndarray:
+    def allocate_blocks(self, num: int, preferred_node: Optional[int] = None) -> np.ndarray:
         if num < 0:
             raise ValueError(f"num must be greater than 0, but got {num}")
         if num > self._num_free:
             raise ValueError(f"Not enough free blocks, required: {num}, available: {self._num_free}")
 
-        if num > len(self._free_ids) - self._free_ids_offset:
-            self._update_free_ids()
-
-        free_ids = self._free_ids[self._free_ids_offset:self._free_ids_offset+num]
-        self._free_ids_offset += num
+        if self._regions:
+            free_ids = self._allocate_numa_blocks(num, preferred_node)
+        else:
+            if num > len(self._free_ids) - self._free_ids_offset:
+                self._update_free_ids()
+            free_ids = self._free_ids[self._free_ids_offset:self._free_ids_offset + num]
+            self._free_ids_offset += num
 
         self._free_mask[free_ids] = False
         self._num_free -= num
+        if num:
+            self.has_allocated = True
         return free_ids
+
+    def _allocate_numa_blocks(self, num: int, preferred_node: Optional[int]) -> np.ndarray:
+        if num == 0:
+            return np.empty(0, dtype=np.int64)
+
+        cursor = self._rr_cursor
+        regions = self._regions[cursor:] + self._regions[:cursor]
+        preferred = [region for region in regions if region.node == preferred_node]
+        if preferred:
+            regions = preferred + [region for region in regions if region.node != preferred_node]
+            counts = []
+            remaining = num
+            for region in regions:
+                count = min(remaining, region.num_free)
+                counts.append(count)
+                remaining -= count
+            advance_cursor = sum(counts[:len(preferred)]) < num
+        else:
+            counts = self._balanced_counts(num, regions)
+            advance_cursor = True
+
+        allocations = [(region, count) for region, count in zip(regions, counts) if count]
+        parts = []
+        for region, count in allocations:
+            if count > len(region.free_ids) - region.offset:
+                region.free_ids = self._free_mask[region.start:region.end].nonzero()[0] + region.start
+                region.offset = 0
+            parts.append(region.free_ids[region.offset:region.offset + count])
+        free_ids = parts[0] if len(parts) == 1 else np.concatenate(parts)
+        for region, count in allocations:
+            region.offset += count
+            region.num_free -= count
+        if advance_cursor:
+            self._rr_cursor = (cursor + 1) % len(regions)
+        return free_ids
+
+    @staticmethod
+    def _balanced_counts(num: int, regions: Sequence[_FreeRegion]) -> list[int]:
+        """Find an equal share after removing regions that cannot supply it."""
+        if num == 0:
+            return [0] * len(regions)
+        remaining, active = num, len(regions)
+        for capacity in sorted(region.num_free for region in regions):
+            if capacity * active >= remaining:
+                break
+            remaining -= capacity
+            active -= 1
+        share, extra = divmod(remaining, active)
+        counts = []
+        for region in regions:
+            count = min(region.num_free, share)
+            if extra and region.num_free > share:
+                count += 1
+                extra -= 1
+            counts.append(count)
+        return counts
 
     def recycle_blocks(self, block_ids: np.ndarray) -> None:
         if block_ids.ndim != 1 or block_ids.dtype != np.int64:
@@ -54,6 +162,10 @@ class Mempool:
             raise ValueError(f"block_ids {block_ids[already_free]} are already free")
         self._free_mask[block_ids] = True
         self._num_free += len(block_ids)
+        if self._regions:
+            offsets = np.searchsorted(block_ids, self._region_ends)
+            for region, count in zip(self._regions, np.diff(offsets, prepend=0)):
+                region.num_free += int(count)
 
     def _update_free_ids(self) -> None:
         self._free_ids = self._free_mask.nonzero()[0]

@@ -171,6 +171,65 @@ def test_runtime_polls_running_store_tail_but_not_held_plan(engine):
     engine._runtime.call(check)
 
 
+@pytest.mark.parametrize("enable_at", [None, "before_start", "after_start"])
+def test_nonprefetch_engine_runtime_is_explicit_and_shutdown_safe(monkeypatch, enable_at):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "10000")
+    e = KVTaskEngine.__new__(KVTaskEngine)
+    e._runtime = None
+    e.transfer_handles = []
+    e.tasks, e.graph_to_task, e._terminal_tasks = {}, {}, OrderedDict()
+    e._update_tasks = lambda timeout=0: None
+    pending = None
+    try:
+        if enable_at == "before_start":
+            e.enable_background_runtime()
+        assert e._next_runtime_wakeup(0.002) is None
+        e.start()
+        if enable_at == "after_start":
+            assert e._runtime is None
+            e.enable_background_runtime()
+        if enable_at is not None:
+            assert e._runtime is not None
+            runtime = e._runtime
+            e.enable_background_runtime()
+            assert e._runtime is runtime
+            runtime.pause((7, "reply"))
+            pending = runtime.submit_background(lambda: 42)
+            assert runtime.submit(lambda: 7).result(timeout=2) == 7
+            e.shutdown()
+            assert e._runtime is None and not runtime.thread.is_alive()
+            with pytest.raises(RuntimeError, match="stopped"):
+                pending.result(timeout=2)
+        else:
+            assert e._runtime is None
+    finally:
+        if e._runtime is not None:
+            e._runtime.stop()
+            e._runtime = None
+        e.shutdown()
+
+
+def test_background_runtime_enable_keeps_existing_chunked_owner(engine):
+    runtime = engine._runtime
+    handles = engine.transfer_handles
+    engine.enable_background_runtime()
+    assert engine._runtime is runtime and engine.transfer_handles is handles
+
+
+def test_nonprefetch_wakeup_tracks_running_graphs_and_retained_results():
+    e = KVTaskEngine.__new__(KVTaskEngine)
+    e._runtime = None
+    e.transfer_handles = []
+    e.tasks = {7: NS(status=TaskStatus.RUNNING)}
+    e.graph_to_task = {107: 7}
+    e._terminal_tasks = OrderedDict()
+    assert e._next_runtime_wakeup(0.002) == 0.002
+    e.tasks[7].status = TaskStatus.UNREADY
+    assert e._next_runtime_wakeup(0.002) is None
+    e._terminal_tasks[8] = time.monotonic() - 1799.98
+    assert 0 <= e._next_runtime_wakeup(0.002) <= 0.02
+
+
 def test_retained_result_expires_without_foreground_polling(engine):
     def start():
         engine._prefetch = PrefetchCoordinator(
@@ -310,7 +369,6 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         assert early_context.prepared_prefix is not prepared
         assert early_context.prepared_prefix.covers(probe_ids, 2, ["probe"])
         assert not early_context.prepared_prefix.tokens.flags.writeable
-        assert not early_context.prepared_prefix.sequence().block_hashes.flags.writeable
         client.control("release", handle=early.handle)
         early_context.prepared_prefix.record_remote_observation(False, (4, 0, 4, ()))
         retry = client.control(
@@ -525,6 +583,7 @@ def queued_connector(manager):
 def native_manager(engine):
     manager = KVManager.__new__(KVManager)
     manager.server_client_mode = False
+    manager.dp_client_id = 0
     manager.kv_task_engine = engine
     return manager
 

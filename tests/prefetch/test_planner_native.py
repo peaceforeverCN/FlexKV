@@ -154,6 +154,40 @@ def test_real_data_chunk_hash_offsets_and_invisible_staging(env):
     assert env.cpu.mempool.num_used_blocks == 10
 
 
+@pytest.mark.parametrize("readonly", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_planner_reuses_readonly_tokens_and_snapshots_writable_input(
+    env, readonly, prepared
+):
+    from flexkv.common.block import PreparedPrefix
+    import warnings
+
+    tokens = env.tokens.copy()
+    expected = tokens.copy()
+    tokens.setflags(write=not readonly)
+    prefix = PreparedPrefix(tokens, 4) if prepared else None
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*not writable.*")
+        context = env.planner.begin(
+            tokens, None, 0, PrefetchOptions(), prepared_prefix=prefix
+        )
+        sequence, blocks = context.future.result(timeout=2)
+    assert blocks == 10
+    assert not context.tokens.flags.writeable
+    assert context.tokens.flags.c_contiguous
+    assert (context.tokens is tokens) == readonly
+    if prefix is None or readonly:
+        assert sequence.token_ids is context.tokens
+    if readonly and prefix is not None:
+        assert prefix.tokens is tokens
+        assert sequence is prefix.sequence()
+    if not readonly:
+        assert not np.shares_memory(tokens, context.tokens)
+        tokens[:] = -1
+    np.testing.assert_array_equal(context.tokens, expected)
+    np.testing.assert_array_equal(sequence.token_ids, expected)
+
+
 def test_shorter_retry_reuses_remote_observation_and_hash_chain(env):
     from flexkv.common.block import PreparedPrefix
     from unittest.mock import Mock

@@ -32,7 +32,7 @@ from flexkv.common.numa import reset_inherited_numa_binding
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.pool import PoolId
 from flexkv.common.transfer import DeviceType
-from flexkv.common.storage import KVCacheLayout
+from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.storage.storage_engine import StorageEngine
 from flexkv.transfer.transfer_engine import TransferEngine
 from flexkv.server.utils import get_zmq_socket
@@ -56,6 +56,7 @@ class TransferManager:
         self.all_gpu_blocks: Dict[RegistrationKey, List[TensorSharedHandle]] = {}
         self.gpu_worker_key_mapping: Dict[RegistrationKey, WorkerKey] = {}
         self.gpu_device_id_mapping: Dict[RegistrationKey, int] = {}
+        self.gpu_numa_identity_mapping: Dict[RegistrationKey, Tuple[Any, Any]] = {}
 
         # Multi-group storage for heterogeneous KV shapes, including DSA/NSA
         # indexer-as-group. None for uniform single-shape registrations.
@@ -140,6 +141,10 @@ class TransferManager:
                 self.all_gpu_blocks[registration_key] = req.handles
                 self.all_gpu_layouts[registration_key] = req.gpu_layout
                 self.gpu_device_id_mapping[registration_key] = req.device_id
+                self.gpu_numa_identity_mapping[registration_key] = (
+                    getattr(req, "gpu_pci_bus_id", None),
+                    getattr(req, "numa_host_id", None),
+                )
                 self.gpu_worker_key_mapping[registration_key] = WorkerKey(
                     dp_client_id=req.dp_client_id,
                     pp_rank=req.pp_rank,
@@ -412,6 +417,59 @@ class TransferManager:
             # TODO: fix the socket close issue
             # self.recv_from_client.close()
             # self.context.term()
+
+    @staticmethod
+    def _cpu_numa_block_ranges(cpu_handle):
+        if cpu_handle is None or cpu_handle.kv_layout.type != KVCacheLayoutType.BLOCKFIRST:
+            return ()
+        regions = getattr(cpu_handle, "numa_regions", ())
+        if not regions:
+            return ()
+        num_blocks = int(cpu_handle.kv_layout.num_block)
+        if num_blocks <= 0:
+            raise ValueError("NUMA CPU pool must contain blocks")
+        block_bytes = (
+            cpu_handle.kv_layout.get_elements_per_block()
+            * torch.empty((), dtype=cpu_handle.dtype).element_size()
+        )
+        if block_bytes <= 0:
+            raise ValueError("invalid CPU KV block size")
+        ranges = []
+        cursor = 0
+        for offset, length, node in regions:
+            if (type(offset) is not int or type(length) is not int or type(node) is not int
+                    or offset != cursor or length <= 0 or node < 0
+                    or offset % block_bytes or length % block_bytes):
+                raise ValueError("NUMA byte regions must partition whole CPU KV blocks")
+            cursor = offset + length
+            ranges.append((offset // block_bytes, cursor // block_bytes, node))
+        if cursor != num_blocks * block_bytes:
+            raise ValueError("NUMA byte regions must cover the logical CPU KV pool")
+        return tuple(ranges)
+
+    def cpu_numa_metadata(self):
+        from flexkv.common.numa_topology import verify_local_gpu_numa_node
+
+        cpu = (self.storage_engine.get_storage_handle(DeviceType.CPU)
+               if self.cache_config.enable_cpu else None)
+        ranges = self._cpu_numa_block_ranges(cpu)
+        clients = {}
+        expected = self.model_config.effective_tp_size * self.model_config.pp_size
+        identities = getattr(self, "gpu_numa_identity_mapping", {})
+        allowed_nodes = {region[2] for region in ranges}
+        for client_id in {key[0] for key in self.all_gpu_blocks}:
+            keys = {key for key in self.all_gpu_blocks if key[0] == client_id}
+            nodes = {
+                verify_local_gpu_numa_node(*identities.get(key, (None, None)))
+                for key in keys
+            }
+            complete = {key[1] for key in keys} == set(range(expected))
+            node = next(iter(nodes)) if len(nodes) == 1 else None
+            clients[client_id] = (
+                node if complete and self.model_config.nnodes == 1
+                and node in allowed_nodes else None
+            )
+        return {"cpu_numa_block_ranges": ranges, "client_numa_nodes": clients}
 
     def initialize_transfer_engine(self) -> None:
         flexkv_logger.info("Initializing TransferEngine...")
@@ -1024,6 +1082,7 @@ class TransferManagerIntraProcessHandle(TransferManagerHandleBase):
         # No selector loop here (that is the subprocess mode), so the bound GPU
         # control REP socket needs its own listener.
         self.transfer_manager.start_gpu_control_listener()
+        self._cpu_numa_metadata = self.transfer_manager.cpu_numa_metadata()
         self._is_ready = True
 
     def is_ready(self) -> bool:
@@ -1057,6 +1116,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         self.command_parent_conn, self.command_child_conn = self.mp_ctx.Pipe()
         self.result_parent_conn, self.result_child_conn = self.mp_ctx.Pipe()
         self.error_parent_conn, self.error_child_conn = self.mp_ctx.Pipe(duplex=False)
+        self.numa_parent_conn, self.numa_child_conn = self.mp_ctx.Pipe(duplex=False)
+        self._cpu_numa_metadata = None
         self._worker_error: Optional[str] = None
 
         self.process: Optional[Process] = None
@@ -1082,11 +1143,13 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                   self.gpu_register_port,
                   self.ready_event,
                   self.start_event,
-                  self.error_child_conn),
+                  self.error_child_conn,
+                  self.numa_child_conn),
             daemon=False
         )
         self.process.start()
         self.error_child_conn.close()
+        self.numa_child_conn.close()
         flexkv_logger.debug(f"TransferManager subprocess spawned, pid={self.process.pid}")
 
     def _process_worker(self,
@@ -1097,7 +1160,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                         gpu_register_port: str,
                         ready_event,
                         start_event,
-                        error_conn) -> None:
+                        error_conn,
+                        numa_conn=None) -> None:
         # This process allocates the shared CPU KV pool for all GPUs and spawns
         # the transfer workers; drop the launcher's (GPU0) NUMA binding first.
         reset_inherited_numa_binding("TransferManager")
@@ -1138,6 +1202,9 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             transfer_manager.initialize_transfer_engine()
             transfer_manager.start()
             flexkv_logger.debug("TransferEngine started successfully, setting ready_event")
+            if numa_conn is not None:
+                numa_conn.send(transfer_manager.cpu_numa_metadata())
+                numa_conn.close()
             ready_event.set()
 
             # Setup selector for event-driven processing (complete zero polling!)
@@ -1268,6 +1335,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             with contextlib.suppress(Exception):
                 result_conn.close()
             error_conn.close()
+            if numa_conn is not None:
+                numa_conn.close()
             flexkv_logger.info("TransferManager process cleanup complete")
             if init_failed:
                 sys.exit(1)
@@ -1322,6 +1391,15 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
     def is_ready(self) -> bool:
         self._check_worker_health()
+        if self._cpu_numa_metadata is None:
+            if not self.numa_parent_conn.poll():
+                return False
+            try:
+                self._cpu_numa_metadata = self.numa_parent_conn.recv()
+            except EOFError as exc:
+                raise RuntimeError("TransferManager NUMA metadata missing at ready") from exc
+            finally:
+                self.numa_parent_conn.close()
         return self.ready_event.is_set()
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
@@ -1401,7 +1479,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             self.process.close()
         for conn in (self.command_parent_conn, self.command_child_conn,
                      self.result_parent_conn, self.result_child_conn,
-                     self.error_parent_conn, self.error_child_conn):
+                     self.error_parent_conn, self.error_child_conn,
+                     self.numa_parent_conn, self.numa_child_conn):
             conn.close()
         self.process = None
 
@@ -1640,6 +1719,16 @@ class TransferManagerHandle:
 
     def is_ready(self) -> bool:
         return self._handle.is_ready()
+
+    @property
+    def cpu_numa_block_ranges(self):
+        metadata = getattr(self._handle, "_cpu_numa_metadata", None) or {}
+        return metadata.get("cpu_numa_block_ranges", ())
+
+    @property
+    def client_numa_nodes(self):
+        metadata = getattr(self._handle, "_cpu_numa_metadata", None) or {}
+        return metadata.get("client_numa_nodes", {})
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
         self._handle.submit(transfer_graph, task_end_op_id)

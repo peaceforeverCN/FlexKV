@@ -19,7 +19,9 @@ class Hasher:
         self.hasher.reset()
 
     def update(self, array: np.ndarray) -> None:
-        self.hasher.update_numpy(np.ascontiguousarray(array))
+        """Hash a CPU buffer read-only; retain its owner through the native call."""
+        array = np.ascontiguousarray(array)
+        self.hasher.update_numpy(array)
 
     def digest(self) -> HashType:
         return HashType(self.hasher.digest())
@@ -40,6 +42,7 @@ def hash_array_with_prefix(array: np.ndarray, prefix: int) -> HashType:
     return HashType(_HASHER.digest())
 
 def gen_hashes(token_ids: np.ndarray, tokens_per_block: int, hasher: Optional[Hasher] = None) -> np.ndarray:
+    """Read CPU tokens synchronously without copying contiguous read-only inputs."""
     token_ids = np.ascontiguousarray(token_ids)
     if token_ids.dtype != np.int64:
         raise TypeError(f"gen_hashes: token_ids must be int64, got {token_ids.dtype}")

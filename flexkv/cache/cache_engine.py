@@ -18,8 +18,9 @@ import os
 import threading
 import time
 from functools import partial, wraps
+from operator import index
 from queue import Queue
-from typing import List, Tuple, Optional, Dict, Callable
+from typing import List, Tuple, Optional, Dict, Callable, Sequence
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -34,6 +35,7 @@ from flexkv.cache.radixtree import RadixTreeIndex, RadixNode, MatchResult
 from flexkv.cache.swa_cache_engine import SWAOpConstructor, SWAPutChainOpIds
 from flexkv.common.block import SequenceMeta, format_block_hash
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV, SWAPoolConfig, is_multi_group
+from flexkv.common.storage import KVCacheLayoutType
 from flexkv.common.transfer import (
     CompletedOp,
     CompletionAwareCallback,
@@ -372,7 +374,8 @@ class CacheEngineAccel:
                  event_collector: Optional[KVEventCollector] = None,
                  metrics_collector = None,
                  protected_threshold = 2,
-                 swa_config: Optional["SWAPoolConfig"] = None):
+                 swa_config: Optional["SWAPoolConfig"] = None,
+                 numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]] = None):
         if not isinstance(device_type, DeviceType):
             raise ValueError(f"Unknown device type: {device_type}")
         if num_total_blocks <= 0:
@@ -392,7 +395,7 @@ class CacheEngineAccel:
         self.index = CRadixTreeIndex(tokens_per_block, num_total_blocks, hit_reward_seconds, eviction_policy,
                                      protected_threshold)
 
-        self.mempool = Mempool(num_total_blocks=num_total_blocks)
+        self.mempool = Mempool(num_total_blocks, numa_block_ranges=numa_block_ranges)
 
         self.tokens_per_block = tokens_per_block
         self.num_total_blocks = num_total_blocks
@@ -575,7 +578,8 @@ class CacheEngineAccel:
     def take(self,
              num_required_blocks: int,
              protected_node: Optional[CRadixNode] = None,
-             strict: bool = True) -> np.ndarray:
+             strict: bool = True,
+             preferred_node: Optional[int] = None) -> np.ndarray:
         # Calculate current utilization
         utilization = ((self.mempool.num_total_blocks - self.mempool.num_free_blocks)
                        / self.mempool.num_total_blocks) if self.mempool.num_total_blocks > 0 else 0
@@ -668,7 +672,7 @@ class CacheEngineAccel:
                                f"required: {num_required_blocks}, "
                                f"available: {self.mempool.num_free_blocks}")
         num_allocated_blocks = min(num_required_blocks, self.mempool.num_free_blocks)
-        allocated_blocks = self.mempool.allocate_blocks(num_allocated_blocks)
+        allocated_blocks = self.mempool.allocate_blocks(num_allocated_blocks, preferred_node=preferred_node)
 
         # Record allocation metrics
         if self._metrics_collector is not None and num_allocated_blocks > 0:
@@ -692,7 +696,8 @@ class CacheEngine:
                  event_collector: Optional[KVEventCollector] = None,
                  metrics_collector = None,
                  protected_threshold = 2,
-                 swa_config: Optional["SWAPoolConfig"] = None):
+                 swa_config: Optional["SWAPoolConfig"] = None,
+                 numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]] = None):
         if not isinstance(device_type, DeviceType):
             raise ValueError(f"Unknown device type: {device_type}")
         if num_total_blocks <= 0:
@@ -714,7 +719,7 @@ class CacheEngine:
                                     eviction_policy=eviction_policy,
                                     protected_threshold=protected_threshold)
 
-        self.mempool = Mempool(num_total_blocks=num_total_blocks)
+        self.mempool = Mempool(num_total_blocks, numa_block_ranges=numa_block_ranges)
 
         self.tokens_per_block = tokens_per_block
         self.num_total_blocks = num_total_blocks
@@ -848,7 +853,8 @@ class CacheEngine:
     def take(self,
              num_required_blocks: int,
              protected_node: Optional[RadixNode] = None,
-             strict: bool = True) -> np.ndarray:
+             strict: bool = True,
+             preferred_node: Optional[int] = None) -> np.ndarray:
         # Calculate current utilization
         utilization = ((self.mempool.num_total_blocks - self.mempool.num_free_blocks)
                        / self.mempool.num_total_blocks) if self.mempool.num_total_blocks > 0 else 0
@@ -925,7 +931,7 @@ class CacheEngine:
                                f"required: {num_required_blocks}, "
                                f"available: {self.mempool.num_free_blocks}")
         num_allocated_blocks = min(num_required_blocks, self.mempool.num_free_blocks)
-        allocated_blocks = self.mempool.allocate_blocks(num_allocated_blocks)
+        allocated_blocks = self.mempool.allocate_blocks(num_allocated_blocks, preferred_node=preferred_node)
 
         # Record allocation metrics
         if self._metrics_collector is not None and num_allocated_blocks > 0:
@@ -981,6 +987,8 @@ class GlobalCacheEngine:
         self.tokens_per_block = cache_config.tokens_per_block
 
         self.cpu_cache_engine = None
+        self._cpu_numa_block_ranges: Tuple[Tuple[int, int, int], ...] = ()
+        self._client_numa_nodes: Dict[int, Optional[int]] = {}
         self.ssd_cache_engine = None
         self.remote_cache_engine = None
         self.use_mooncake_store_backend = cache_config.use_mooncake_store_backend
@@ -1160,6 +1168,53 @@ class GlobalCacheEngine:
             protected_threshold=self.protected_threshold,
             swa_config=cache_config.swa,
         )
+
+    @_synchronized_cache_tree
+    def configure_cpu_numa(
+            self,
+            numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]],
+            client_numa_nodes: Optional[Dict[int, Optional[int]]] = None) -> None:
+        """Install confirmed CPU pool placement and registered client topology."""
+        pool = getattr(self.cpu_cache_engine, "mempool", None)
+        num_blocks = (pool.num_total_blocks if isinstance(pool, Mempool)
+                      else self.cache_config.num_cpu_blocks)
+        ranges = Mempool.normalize_numa_block_ranges(num_blocks, numa_block_ranges)
+        clients = {}
+        if client_numa_nodes is not None:
+            if not isinstance(client_numa_nodes, dict):
+                raise ValueError("client_numa_nodes must be a dict of integer clients and nodes")
+            try:
+                for client, node in client_numa_nodes.items():
+                    if isinstance(client, (bool, np.bool_)) or isinstance(node, (bool, np.bool_)):
+                        raise ValueError("Boolean NUMA client or node values are not integers")
+                    client = index(client)
+                    node = None if node is None else index(node)
+                    if client < 0 or (node is not None and node < 0):
+                        raise ValueError("NUMA clients and nodes must be nonnegative")
+                    clients[client] = node
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("client_numa_nodes must contain nonnegative integer clients and nodes") from exc
+
+        supported = (type(self.cpu_cache_engine) in (CacheEngine, CacheEngineAccel)
+                     and type(pool) is Mempool
+                     and GLOBAL_CONFIG_FROM_ENV.cpu_layout_type == KVCacheLayoutType.BLOCKFIRST)
+        if not supported:
+            ranges = ()
+        if ranges == self._cpu_numa_block_ranges and clients == self._client_numa_nodes:
+            return
+        if pool is not None and (getattr(pool, "num_used_blocks", 0)
+                                 or getattr(pool, "has_allocated", False)):
+            raise RuntimeError("Cannot change NUMA configuration after allocating CPU blocks")
+        if supported and ranges != pool.numa_block_ranges:
+            self.cpu_cache_engine.mempool = Mempool(num_blocks, numa_block_ranges=ranges)
+        self._cpu_numa_block_ranges = ranges
+        self._client_numa_nodes = clients
+
+    def _take_cpu_blocks(self, dp_client_id: int, **kwargs) -> np.ndarray:
+        if getattr(self, "_cpu_numa_block_ranges", ()):
+            return self.cpu_cache_engine.take(
+                preferred_node=self._client_numa_nodes.get(dp_client_id), **kwargs)
+        return self.cpu_cache_engine.take(**kwargs)
 
     def start(self) -> None:
         if self.cpu_cache_engine and self.cache_config.enable_p2p_cpu:
@@ -1608,7 +1663,8 @@ class GlobalCacheEngine:
         if fragment23_num_blocks > 0:
             num_extra_required_blocks = fragment23_num_blocks
             try:
-                fragment23_cpu_blocks = self.cpu_cache_engine.take(
+                fragment23_cpu_blocks = self._take_cpu_blocks(
+                    dp_client_id,
                     num_required_blocks=num_extra_required_blocks,
                     protected_node=cpu_matched_result.last_node,
                     strict=True
@@ -1990,7 +2046,8 @@ class GlobalCacheEngine:
             allocated_cpu_block_num += fragment1_num_blocks
         if allocated_cpu_block_num > 0:
             nvtx.push_range(f"take {allocated_cpu_block_num} cpu blocks", color="green")
-            allocated_cpu_blocks = self.cpu_cache_engine.take(
+            allocated_cpu_blocks = self._take_cpu_blocks(
+                dp_client_id,
                 num_required_blocks=allocated_cpu_block_num,
                 protected_node=cpu_matched_result.last_node,
                 strict=False
@@ -2337,7 +2394,8 @@ class GlobalCacheEngine:
 
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
 
-        fragment12_cpu_blocks = self.cpu_cache_engine.take(
+        fragment12_cpu_blocks = self._take_cpu_blocks(
+            dp_client_id,
             num_required_blocks=fragment12_num_blocks,
             protected_node=cpu_matched_result.last_node,
             strict=False
@@ -2697,7 +2755,8 @@ class GlobalCacheEngine:
 
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
 
-        fragment12_cpu_blocks = self.cpu_cache_engine.take(
+        fragment12_cpu_blocks = self._take_cpu_blocks(
+            dp_client_id,
             num_required_blocks=fragment12_num_blocks,
             protected_node = cpu_matched_result.last_node,
             strict=False

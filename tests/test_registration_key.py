@@ -37,6 +37,7 @@ def _empty_transfer_manager() -> TransferManager:
     manager.all_gpu_blocks = {}
     manager.gpu_worker_key_mapping = {}
     manager.gpu_device_id_mapping = {}
+    manager.gpu_numa_identity_mapping = {}
     manager.all_gpu_layouts_per_group = {}
     manager.all_gpu_blocks_per_group = {}
     manager.all_swa_gpu_blocks = {}

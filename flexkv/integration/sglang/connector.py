@@ -58,6 +58,7 @@ from flexkv.integration.sglang.comm import (
     send_fds,
 )
 
+from flexkv.common.block import as_immutable_int64_tokens
 from flexkv.common.config import (
     GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
@@ -600,6 +601,9 @@ class FlexKVConnector:
         # 9. Wait for the KVManager (and its remote subprocess) to be ready.
         if self._sync_ctx.is_sync_leader:
             self._wait_kv_manager_ready()
+            configure_pause = getattr(self.kv_manager, "configure_forward_pause", None)
+            if configure_pause is not None:
+                configure_pause()
 
         if self._chunked_prefetch:
             status = {"error": None, "admission_observation": False}
@@ -1069,11 +1073,10 @@ class FlexKVConnector:
         start = int(start)
         if start < 0 or start % self.page_size or start >= len(token_ids):
             return
-        tokens = np.array(token_ids, dtype=np.int64, copy=True, order="C")
+        tokens = as_immutable_int64_tokens(token_ids)
         ns = tuple(namespace) if namespace is not None else None
         if self._live_store_covers(ns, tokens, start):
             return
-        tokens.setflags(write=False)
         mask = np.zeros(tokens.size, dtype=np.bool_)
         mask[start:] = True
         mask.setflags(write=False)
@@ -1847,6 +1850,12 @@ class FlexKVConnector:
         return bool(self._sync_ctx.is_sync_leader)
 
     @property
+    def forward_pause_owner(self):
+        if not self.is_store_sync_leader:
+            return None
+        return getattr(self.kv_manager, "forward_pause_owner", None)
+
+    @property
     def supports_async_store_slot_mapping(self) -> bool:
         """Whether the ordinary adapter's leader-only pinned copy is safe.
 
@@ -1901,6 +1910,9 @@ class FlexKVConnector:
 
     def store_kv_batch(self, stores: Sequence[dict]) -> List[int]:
         """Synchronously reserve and launch using the shared admission protocol."""
+        owner = self.forward_pause_owner
+        if owner is not None:
+            owner.resume()
         if not stores:
             return []
         batch = self._prepare_store_batch(stores)
@@ -2869,8 +2881,7 @@ class FlexKVConnector:
             try:
                 # One packed snapshot owns the caller's mutable array. Both
                 # admissions reuse this same read-only NumPy buffer.
-                tokens = np.array(token_ids, dtype=np.int64, copy=True, order="C")
-                tokens.setflags(write=False)
+                tokens = as_immutable_int64_tokens(token_ids)
                 entry["token_ids"] = tokens
                 entry["namespace"] = _prefetch_namespace(namespace)
                 prefix = prepared_prefix if prepared_prefix is not None else self._prepared_prefix_for(rid)
@@ -3432,6 +3443,9 @@ class FlexKVConnector:
     # ------------------------------------------------------------------
 
     def _drain_pending_store_batch(self) -> None:
+        owner = self.forward_pause_owner
+        if owner is not None:
+            owner.resume()
         batch = getattr(self, "_pending_store_batch", None)
         if batch is None:
             return

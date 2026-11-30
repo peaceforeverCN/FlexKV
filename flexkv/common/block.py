@@ -11,6 +11,26 @@ import torch
 from flexkv.common.hash_utils import HashType, Hasher, gen_hashes, get_hash_size
 
 
+def as_immutable_int64_tokens(token_ids) -> np.ndarray:
+    """Reuse a read-only contiguous token key, or take a private snapshot.
+
+    Reused arrays and their backing storage must remain unmodified by callers.
+    """
+    if (
+        isinstance(token_ids, np.ndarray)
+        and token_ids.ndim == 1
+        and token_ids.dtype == np.int64
+        and token_ids.flags.c_contiguous
+        and not token_ids.flags.writeable
+    ):
+        return token_ids
+    tokens = np.array(token_ids, dtype=np.int64, copy=True, order="C")
+    if tokens.ndim != 1:
+        raise ValueError("token_ids must be one-dimensional")
+    tokens.setflags(write=False)
+    return tokens
+
+
 def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarray]:
     if not namespace or len(namespace) == 0:
         return None
@@ -114,15 +134,12 @@ class SequenceMeta:
 
 
 class PreparedPrefix:
-    """Owned immutable IDs with one namespace-seeded lazy hash chain."""
+    """Shared immutable IDs with one namespace-seeded lazy hash chain."""
 
     def __init__(self, token_ids, tokens_per_block, namespace=None):
         if isinstance(tokens_per_block, bool) or not isinstance(tokens_per_block, int) or tokens_per_block <= 0:
             raise ValueError("tokens_per_block must be a positive integer")
-        self.tokens = np.array(token_ids, dtype=np.int64, copy=True, order="C")
-        if self.tokens.ndim != 1:
-            raise ValueError("prefix token_ids must be one-dimensional")
-        self.tokens.setflags(write=False)
+        self.tokens = as_immutable_int64_tokens(token_ids)
         self.tokens_per_block = tokens_per_block
         self.namespace = tuple(namespace or ())
         if any(not isinstance(part, str) for part in self.namespace):
@@ -154,7 +171,6 @@ class PreparedPrefix:
         self._sequence = copy(sequence)
         self._sequence.token_ids = self.tokens
         self._sequence.block_hashes = sequence.block_hashes.copy()
-        self._sequence.block_hashes.setflags(write=False)
         self._sequence._has_hashes = True
 
     def remote_observation(self, swa_aware):
@@ -171,7 +187,6 @@ class PreparedPrefix:
         with self._hash_lock:
             if self._sequence is None:
                 self._sequence = SequenceMeta(self.tokens, self.tokens_per_block, self.namespace)
-                self._sequence.block_hashes.setflags(write=False)
             return self._sequence
 
     def covers(self, token_ids, tokens_per_block, namespace):

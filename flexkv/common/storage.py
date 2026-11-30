@@ -309,6 +309,9 @@ class StorageHandle:
     gpu_device_id: Optional[int] = None
     remote_config_custom: Optional[Dict[str, Any]] = None
     worker_data: Optional[Any] = None
+    # Logical byte ranges whose node policy was installed by the allocator.
+    # Empty means no verified placement; consumers must not infer a new plan.
+    numa_regions: tuple[tuple[int, int, int], ...] = ()
 
     def get_tensor_list(self) -> List[torch.Tensor]:
         assert isinstance(self.data, list) and \

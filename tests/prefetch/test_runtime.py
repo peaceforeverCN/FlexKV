@@ -35,6 +35,244 @@ class Engine:
         return self.ticks
 
 
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "invalid"])
+def test_forward_pause_limit_rejects_invalid_environment(monkeypatch, value):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", value)
+    with pytest.raises(ValueError):
+        Engine()
+
+
+def test_zero_forward_pause_limit_disables_pause(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "0")
+    engine = Engine()
+    runtime = engine._runtime
+    runtime.pause((7, "reply"))
+    runtime.pause((8, "reply"), timeout_s=1)
+    assert not runtime.paused and runtime._pause_deadlines == {}
+    runtime.start()
+    try:
+        assert runtime.submit_background(lambda: 42).result(timeout=2) == 42
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize("timeout", [-1, float("nan"), float("inf")])
+def test_forward_pause_timeout_rejects_invalid_values(timeout):
+    runtime = Engine()._runtime
+    with pytest.raises(ValueError, match="timeout_s"):
+        runtime.pause(timeout_s=timeout)
+    assert not runtime.paused
+
+
+def test_forward_pause_timeout_clamps_and_expired_request_does_not_reopen(monkeypatch):
+    monkeypatch.delenv("FLEXKV_FORWARD_PAUSE_MAX_MS", raising=False)
+    runtime = Engine()._runtime
+    now = [10.0]
+    monkeypatch.setattr("flexkv.prefetch.runtime.time", NS(monotonic=lambda: now[0]))
+    owner = (7, "reply")
+    runtime.pause(owner, timeout_s=10)
+    assert runtime._pause_deadlines[(tuple, owner)] == 10.5
+    runtime.resume(owner)
+    runtime.pause(owner, timeout_s=0.1)
+    assert runtime._pause_deadlines[(tuple, owner)] == 10.1
+    now[0] = 10.2
+    runtime.pause(owner, timeout_s=0)
+    assert not runtime.paused and runtime._pause_deadlines == {}
+    runtime.pause(owner)
+    assert runtime._pause_deadlines[(tuple, owner)] == 10.7
+
+
+def test_forward_pause_owners_refresh_and_expire_independently(monkeypatch):
+    monkeypatch.delenv("FLEXKV_FORWARD_PAUSE_MAX_MS", raising=False)
+    runtime = Engine()._runtime
+    assert runtime._max_pause_s == 0.5
+    now = [10.0]
+    monkeypatch.setattr("flexkv.prefetch.runtime.time", NS(monotonic=lambda: now[0]))
+    first, second = (7, "reply-a"), (7, "reply-b")
+    runtime.pause(first)
+    now[0] = 10.1
+    runtime.pause(second)
+    runtime.resume()
+    runtime.resume(str(first))
+    assert runtime.paused and len(runtime._pause_deadlines) == 2
+    runtime.resume(first)
+    assert runtime.paused and len(runtime._pause_deadlines) == 1
+    runtime.pause(first)
+    now[0] = 10.3
+    runtime.pause(first)
+    now[0] = 10.65
+    assert runtime.paused and len(runtime._pause_deadlines) == 1
+    runtime.resume(second)
+    assert runtime.paused
+    now[0] = 10.81
+    assert not runtime.paused and runtime._pause_deadlines == {}
+    runtime.pause(1)
+    runtime.pause(True)
+    runtime.resume(1)
+    assert runtime.paused
+    runtime.resume(True)
+    assert not runtime.paused
+
+
+@pytest.mark.parametrize("prefetch_enabled", [False, True])
+def test_paused_background_keeps_foreground_completion_and_prefetch_progress(prefetch_enabled, monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "10000")
+    engine = Engine()
+    runtime = engine._runtime
+    session = NS(reason=None, target=2, cursor=0, chunks=[], options=NS(max_inflight_chunks=2))
+
+    def tick():
+        if session.cursor >= session.target:
+            return 0
+        session.cursor += 1
+        return 1
+
+    if prefetch_enabled:
+        engine._prefetch = NS(tick=tick, sessions={"prefetch": session})
+    else:
+        del engine._prefetch
+    runtime.pause((1, "reply"))
+    called = []
+    background = runtime.submit_background(lambda: called.append("background"))
+    runtime.start()
+    try:
+        assert runtime.submit(lambda: "foreground").result(timeout=2) == "foreground"
+        assert runtime.paused and not background.done() and not background.cancel()
+        initial = engine.ticks
+        with runtime.changed:
+            assert runtime.changed.wait_for(lambda: engine.ticks > initial + 1, timeout=2)
+            if prefetch_enabled:
+                assert runtime.changed.wait_for(lambda: session.cursor == 2, timeout=2)
+        assert called == [] and engine.owners == {runtime.thread.ident}
+        runtime.resume((1, "reply"))
+        assert background.result(timeout=2) is None
+        assert called == ["background"]
+    finally:
+        runtime.stop()
+
+
+def test_paused_background_sleeps_until_expiry_then_auto_resumes(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "100")
+    engine = Engine()
+    engine.polling = False
+    runtime = engine._runtime
+    waits = []
+    original_wait = runtime.wake.wait
+
+    def wait(timeout):
+        waits.append(timeout)
+        return original_wait(timeout)
+
+    runtime.wake.wait = wait
+    runtime.pause()
+    background = runtime.submit_background(lambda: 42)
+    runtime.start()
+    try:
+        assert background.result(timeout=2) == 42
+        assert not runtime.paused
+        assert waits and all(timeout is None or timeout > 0 for timeout in waits)
+        assert engine.ticks < 10
+    finally:
+        runtime.stop()
+
+
+def test_foreground_and_background_batches_are_fair():
+    engine = Engine()
+    engine.polling = False
+    runtime = engine._runtime
+    called = []
+    foreground = [runtime.submit(called.append, ("foreground", i)) for i in range(200)]
+    background = [runtime.submit_background(called.append, ("background", i)) for i in range(200)]
+    runtime.start()
+    try:
+        for future in foreground + background:
+            future.result(timeout=2)
+        assert called == [item for i in range(200) for item in (("foreground", i), ("background", i))]
+        with runtime.changed:
+            assert runtime.changed.wait_for(lambda: engine.ticks >= 7, timeout=2)
+    finally:
+        runtime.stop()
+
+
+def test_background_capacity_does_not_consume_foreground_capacity(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "10000")
+    import queue
+
+    engine = Engine()
+    runtime = engine._runtime
+    runtime.background_commands = queue.Queue(maxsize=1)
+    runtime.pause()
+    pending = runtime.submit_background(lambda: 9)
+    with pytest.raises(queue.Full):
+        runtime.submit_background(lambda: 10)
+    runtime.start()
+    try:
+        assert runtime.submit(lambda: 7).result(timeout=2) == 7
+        assert not pending.done()
+        runtime.resume()
+        assert pending.result(timeout=2) == 9
+    finally:
+        runtime.stop()
+
+
+def test_stop_drains_both_pending_queues_without_cancelling_running_command(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "10000")
+    engine = Engine()
+    runtime = engine._runtime
+    unblock, blocker = _block_owner(engine)
+    runtime.pause()
+    called = []
+    foreground = runtime.submit(called.append, "foreground")
+    background = runtime.submit_background(called.append, "background")
+    original_set = runtime.wake.set
+    stopped = threading.Event()
+
+    def wake():
+        if runtime.stopping:
+            stopped.set()
+        original_set()
+
+    runtime.wake.set = wake
+    stopper = threading.Thread(target=runtime.stop)
+    try:
+        stopper.start()
+        assert stopped.wait(2)
+        assert not blocker.cancel() and not foreground.cancel() and not background.cancel()
+        unblock.set()
+        assert blocker.result(timeout=2) is None
+        for future in (foreground, background):
+            with pytest.raises(RuntimeError, match="stopped"):
+                future.result(timeout=2)
+        stopper.join(timeout=2)
+        assert not stopper.is_alive() and called == []
+        assert runtime.commands.empty() and runtime.background_commands.empty()
+        with pytest.raises(RuntimeError, match="stopped"):
+            runtime.submit_background(lambda: None)
+    finally:
+        unblock.set()
+        runtime.stop()
+        stopper.join(timeout=2)
+
+
+def test_close_background_rejects_pending_admission_but_preserves_foreground(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "10000")
+    engine = Engine()
+    runtime = engine._runtime
+    runtime.pause()
+    pending = runtime.submit_background(lambda: 9)
+    runtime.start()
+    try:
+        runtime.call(runtime.close_background)
+        with pytest.raises(RuntimeError, match="stopped"):
+            pending.result(timeout=2)
+        runtime.resume()
+        with pytest.raises(RuntimeError, match="admission is stopped"):
+            runtime.submit_background(lambda: None)
+        assert runtime.submit(lambda: 7).result(timeout=2) == 7
+    finally:
+        runtime.stop()
+
+
 def test_single_owner_and_unpolled_completion_pump():
     engine = Engine()
     engine._runtime.start()
@@ -232,6 +470,23 @@ def _block_owner(engine):
     blocker = engine._runtime.submit(block)
     assert entered.wait(2)
     return unblock, blocker
+
+
+def test_pause_resume_do_not_wait_for_blocked_owner_or_cancel_inflight():
+    engine = Engine()
+    runtime = engine._runtime
+    unblock, blocker = _block_owner(engine)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(runtime.pause, (7, "reply")).result(timeout=1)
+            assert runtime.paused and not blocker.done() and not blocker.cancel()
+            pool.submit(runtime.resume, (7, "reply")).result(timeout=1)
+            assert not runtime.paused and not blocker.done()
+        unblock.set()
+        assert blocker.result(timeout=2) is None
+    finally:
+        unblock.set()
+        runtime.stop()
 
 
 def test_bootstrap_setup_starts_independent_query_with_owner_blocked():

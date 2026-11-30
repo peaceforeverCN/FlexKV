@@ -519,6 +519,7 @@ class TransferEngine:
                 cpu_blocks=self._cpu_handle.get_worker_tensor(),
                 cpu_kv_layout=self._cpu_handle.kv_layout,
                 dtype=self._cpu_handle.dtype,
+                cpu_numa_regions=self._cpu_handle.numa_regions,
                 backend=PcfsRemoteBackend(
                     remote_files=self._remote_handle.get_file_list(),
                     remote_kv_layout=self._remote_handle.kv_layout,
@@ -533,6 +534,7 @@ class TransferEngine:
                 cpu_blocks=self._cpu_handle.get_worker_tensor(),
                 cpu_kv_layout=self._cpu_handle.kv_layout,
                 dtype=self._cpu_handle.dtype,
+                cpu_numa_regions=self._cpu_handle.numa_regions,
                 backend=PcfsRemoteBackend(
                     remote_files=self._remote_handle.get_file_list(),
                     remote_kv_layout=self._remote_handle.kv_layout,
@@ -550,6 +552,7 @@ class TransferEngine:
                 cpu_blocks=self._cpu_handle.get_worker_tensor(),
                 cpu_kv_layout=self._cpu_handle.kv_layout,
                 dtype=self._cpu_handle.dtype,
+                cpu_numa_regions=self._cpu_handle.numa_regions,
                 backend=MooncakeStoreBackend(
                     cache_config=self.cache_config,
                     pool_kind=PoolKind.KV,
@@ -701,6 +704,7 @@ class TransferEngine:
                         cpu_blocks=self._swa_cpu_handle.get_worker_tensor(),
                         cpu_kv_layout=self._swa_cpu_handle.kv_layout,
                         dtype=self._swa_cpu_handle.dtype,
+                        cpu_numa_regions=self._swa_cpu_handle.numa_regions,
                         backend=MooncakeStoreBackend(
                             cache_config=self.cache_config,
                             pool_kind=PoolKind.SWA,
@@ -719,6 +723,7 @@ class TransferEngine:
                     cpu_blocks=self._swa_cpu_handle.get_worker_tensor(),
                     cpu_kv_layout=self._swa_cpu_handle.kv_layout,
                     dtype=self._swa_cpu_handle.dtype,
+                    cpu_numa_regions=self._swa_cpu_handle.numa_regions,
                     backend=PcfsRemoteBackend(
                         remote_files=self._swa_remote_handle.get_file_list(),
                         remote_kv_layout=self._swa_remote_handle.kv_layout,
@@ -733,6 +738,7 @@ class TransferEngine:
                     cpu_blocks=self._swa_cpu_handle.get_worker_tensor(),
                     cpu_kv_layout=self._swa_cpu_handle.kv_layout,
                     dtype=self._swa_cpu_handle.dtype,
+                    cpu_numa_regions=self._swa_cpu_handle.numa_regions,
                     backend=PcfsRemoteBackend(
                         remote_files=self._swa_remote_handle.get_file_list(),
                         remote_kv_layout=self._swa_remote_handle.kv_layout,

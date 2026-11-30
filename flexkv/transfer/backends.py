@@ -55,13 +55,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 
-from flexkv.common import numa
 from flexkv.common.debug import flexkv_logger
-from flexkv.common.numa import (
-    plan_cpu_pool_numa_regions,
-    query_page_nodes,
-    touch_pages,
-)
+from flexkv.common.numa import query_page_nodes, touch_pages
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import TransferType
 from flexkv.transfer.geometry import EdgeGeometry, HostSide
@@ -991,22 +986,26 @@ class MooncakeStoreBackend(StorageBackend):
         size_alignment = int(os.getenv(
             "FLEXKV_HUGEPAGE_MAPPING_ALIGNMENT_BYTES", str(hugepage_size)))
 
-        # One MR per NUMA region of the pool (same plan the allocator used,
-        # see flexkv.common.numa). Mooncake labels each MR with the node of its
-        # first page, so every region is served by NICs local to its node.
-        numa_regions = plan_cpu_pool_numa_regions(
-            logical_size,
-            self.block_size_bytes,
-            numa.PAGE_SIZE if mapped_size is None
-            else math.lcm(hugepage_size, size_alignment),
-        )
-        if not numa_regions:
-            numa_regions = [(0, logical_size, -1)]
+        # Only allocator-installed placement is authoritative. Legacy callers
+        # and failed bindings both use the non-NUMA registration path.
+        numa_regions = tuple(getattr(cpu, "numa_regions", ()))
+        expected_offset = 0
+        for off, length, node in numa_regions:
+            if (off != expected_offset or length <= 0 or node < 0
+                    or off % self.block_size_bytes != 0
+                    or length % self.block_size_bytes != 0):
+                raise ValueError("Invalid allocator NUMA regions for the CPU KV pool")
+            expected_offset = off + length
+        if numa_regions and expected_offset != logical_size:
+            raise ValueError("Allocator NUMA regions must cover the logical CPU KV pool")
+        planned = numa_regions or ((0, logical_size, -1),)
         total_mapped = logical_size if mapped_size is None else int(mapped_size)
+        if total_mapped < logical_size:
+            raise ValueError("CPU mapping is smaller than the logical CPU KV pool")
 
         regions: List[Tuple[int, int]] = []
-        for i, (off, length, _node) in enumerate(numa_regions):
-            is_last = i == len(numa_regions) - 1
+        for i, (off, length, _node) in enumerate(planned):
+            is_last = i == len(planned) - 1
             region_mapped = total_mapped - off if is_last else length
             if mapped_size is None:
                 regions.append((base_ptr + off, region_mapped))

@@ -18,7 +18,7 @@ from flexkv.cache.cache_engine import (
     DeferredPublishResult,
     MooncakeLoadResult,
 )
-from flexkv.common.block import SequenceMeta
+from flexkv.common.block import SequenceMeta, as_immutable_int64_tokens
 from flexkv.common.transfer import DeviceType, TransferOp, TransferOpGraph, TransferType
 from flexkv.prefetch.types import (
     PrefetchCapacityExhausted,
@@ -126,7 +126,7 @@ class MooncakeChunkPlanner:
         ):
             raise ValueError("prepared prefix does not match prefetch query")
         context = PrefetchContext(
-            tokens.copy(),
+            as_immutable_int64_tokens(tokens),
             list(namespace) if namespace else None,
             client_id,
             swa_aware=options.swa_aware,
@@ -135,7 +135,6 @@ class MooncakeChunkPlanner:
             bootstrap_query=options.bootstrap_query,
             options=options,
         )
-        context.tokens.setflags(write=False)
         executor = (
             self._bootstrap_executor if context.bootstrap_query else self.executor
         )
@@ -539,7 +538,12 @@ class MooncakeChunkPlanner:
         with self.cache._cache_tree_lock:
             cpu = self.cache.cpu_cache_engine
             try:
-                physical = cpu.take(blocks, protected_node=context.node, strict=True)
+                physical = self.cache._take_cpu_blocks(
+                    context.client_id,
+                    num_required_blocks=blocks,
+                    protected_node=context.node,
+                    strict=True,
+                )
             except RuntimeError:
                 return None
             swa_slot = -1

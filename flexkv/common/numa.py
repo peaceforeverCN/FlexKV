@@ -456,8 +456,8 @@ def plan_cpu_pool_numa_regions(
     block straddles two regions (Mooncake cannot transfer a block across MRs)
     and every region starts on a page (mbind / HugePage MR alignment).
 
-    Deterministic in its inputs: the allocator (TransferManager) and the
-    Mooncake backend (worker process) both call it and must agree.
+    Deterministic in its inputs. Only the allocator plans placement; workers
+    consume the logical regions whose binding succeeded.
     Returns ``[]`` when spreading is off or the pool is too small to split.
     """
     if nodes is None:
@@ -500,6 +500,21 @@ def bind_cpu_pool(base_ptr: int,
             "NUMA nodes (docker may need --cap-add SYS_NICE)")
         return False
     return True
+
+
+def bind_cpu_pool_regions(base_ptr: int,
+                          regions: Sequence[Tuple[int, int, int]],
+                          mapped_bytes: int,
+                          role: str) -> Tuple[Tuple[int, int, int], ...]:
+    """Return logical regions only after every planned mbind succeeds.
+
+    Mapping padding is bound with the last region, but not published as part
+    of the logical pool. ``bind_cpu_pool`` retains its historical bool API.
+    """
+    installed = tuple(regions)
+    if not installed or not bind_cpu_pool(base_ptr, installed, mapped_bytes, role):
+        return ()
+    return installed
 
 
 def populate_shmem_fd(fd: int,
