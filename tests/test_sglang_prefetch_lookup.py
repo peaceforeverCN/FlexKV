@@ -707,6 +707,55 @@ def test_early_local_offer_does_not_scatter_and_formal_request_reuses_ticket():
     connector.cancel_prefetch("r")
 
 
+@pytest.mark.parametrize("namespace", [None, [], (), ["salt"], [""]])
+def test_early_prefetch_promotion_preserves_namespace_and_ticket(namespace):
+    frames = []
+    manager = _Manager(delay_admission=True)
+    leader = _connector(manager, scatter=Mock(side_effect=lambda payload, **kw: frames.append(payload) or payload))
+    follower_manager = _Manager()
+    follower = _connector(follower_manager, leader=False, scatter=Mock(side_effect=lambda *a, **kw: frames[-1]))
+    ids = np.arange(4, dtype=np.int64)
+    prefix = leader.prepare_tokenizer_prefix(ids, namespace)
+    ticket = leader.start_prefetch_local("r", ids, namespace, prepared_prefix=prefix, bootstrap_query=True)
+    payload = {"entries": {"r": dict(ticket=ticket, token_ids=ids, namespace=namespace, candidate_start_token=0)}}
+    leader.sync_early_prefetch(payload)
+    first = follower.sync_early_prefetch({})
+    owned_ids = first["entries"]["r"]["token_ids"]
+    payload["entries"]["r"]["namespace"] = prefix.namespace
+    leader.sync_early_prefetch(payload)
+    second = follower.sync_early_prefetch({})
+    assert "token_ids" not in frames[-1]["entries"]["r"]
+    assert second["entries"]["r"]["token_ids"] is owned_ids
+    leader.bind_tokenizer_prefix("r", prefix)
+    assert leader.prefetch_async("r", ids, namespace=prefix.namespace) == ticket
+    assert follower.prefetch_async("r", ids, namespace=prefix.namespace) == ticket
+    leader.sync_early_prefetch(payload)
+    follower.sync_early_prefetch({})
+    assert len(manager.admissions) == 1
+    assert manager.prefetch_control_async.call_args.kwargs["prepared_prefix"] is prefix
+    follower_manager.prefetch_control_async.assert_not_called()
+    assert follower._prefetch_sessions["r"]["namespace"] == leader._prefetch_sessions["r"]["namespace"]
+
+
+@pytest.mark.parametrize("changed", ["namespace", "candidate", "tokens"])
+def test_early_sync_still_rejects_real_identity_changes(changed):
+    payload = {"entries": {"r": dict(ticket=7, token_ids=[1, 2, 3, 4], namespace=None, candidate_start_token=0)}}
+    manager = _Manager()
+    follower = _connector(manager, leader=False, scatter=Mock(return_value=payload))
+    follower.sync_early_prefetch({})
+    record = payload["entries"]["r"]
+    record["namespace"] = ()
+    if changed == "namespace":
+        record["namespace"] = ["different-salt"]
+    elif changed == "candidate":
+        record["candidate_start_token"] = 2
+    else:
+        record["token_ids"] = [9, 2, 3, 4]
+    with pytest.raises(ValueError, match="early ticket identity changed"):
+        follower.sync_early_prefetch({})
+    manager.prefetch_control_async.assert_not_called()
+
+
 def test_early_shared_sync_creates_follower_identity_without_rpc():
     payload = {"entries": {"r": dict(ticket=7, token_ids=[1, 2, 3, 4],
                                     namespace=["salt"], candidate_start_token=0)},

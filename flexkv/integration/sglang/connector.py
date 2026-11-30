@@ -129,6 +129,11 @@ def _arrival_lookup_opt_in(prefetch_enabled: bool) -> bool:
     return not prefetch_enabled and os.getenv("FLEXKV_ARRIVAL_LOOKUP", "0") == "1"
 
 
+def _prefetch_namespace(namespace):
+    """Use one unscoped identity for None and empty namespace sequences."""
+    return (tuple(namespace) or None) if namespace is not None else None
+
+
 @dataclass
 class _CacheOpContext:
     operation: str
@@ -2767,7 +2772,7 @@ class FlexKVConnector:
                           else np.array(ids, dtype=np.int64, copy=True))
                 tokens.setflags(write=False)
             candidate = item.get("candidate_start_token", 0)
-            namespace = tuple(item["namespace"]) if item.get("namespace") is not None else None
+            namespace = _prefetch_namespace(item.get("namespace"))
             if (not isinstance(rid, str) or not rid or isinstance(ticket, bool)
                     or not isinstance(ticket, int) or ticket < 0 or tokens.ndim != 1
                     or isinstance(candidate, bool) or not isinstance(candidate, int)
@@ -2775,6 +2780,7 @@ class FlexKVConnector:
                     or any(not isinstance(part, str) for part in namespace or ())):
                 raise ValueError("invalid early prefetch identity")
             item["token_ids"] = tokens
+            item["namespace"] = namespace
             restored[rid] = item
             if not self.is_prefetch_leader:
                 if existing is not None:
@@ -2783,7 +2789,7 @@ class FlexKVConnector:
                             raise ValueError("early ticket conflicts with a formal request")
                         self._prefetch_sessions.pop(rid)
                         existing = None
-                    elif (existing.get("namespace") != namespace
+                    elif (_prefetch_namespace(existing.get("namespace")) != namespace
                           or existing["candidate_start_token"] != candidate
                           or not np.array_equal(existing["token_ids"], tokens)):
                         raise ValueError("early ticket identity changed")
@@ -2825,7 +2831,7 @@ class FlexKVConnector:
                 incoming = np.asarray(token_ids)
                 owned = existing["token_ids"]
                 same = (incoming.ndim == 1
-                        and existing.get("namespace") == (tuple(namespace) if namespace is not None else None)
+                        and _prefetch_namespace(existing.get("namespace")) == _prefetch_namespace(namespace)
                         and len(incoming) >= len(owned)
                         and np.array_equal(owned, incoming[:len(owned)]))
                 if local:
@@ -2866,14 +2872,14 @@ class FlexKVConnector:
                 tokens = np.array(token_ids, dtype=np.int64, copy=True, order="C")
                 tokens.setflags(write=False)
                 entry["token_ids"] = tokens
-                entry["namespace"] = tuple(namespace) if namespace is not None else None
+                entry["namespace"] = _prefetch_namespace(namespace)
                 prefix = prepared_prefix if prepared_prefix is not None else self._prepared_prefix_for(rid)
                 if prefix is not None and not prefix.covers(tokens, self.page_size, namespace):
                     prefix = None
                 entry["prepared_prefix"] = prefix
                 kwargs = dict(
                     token_ids=tokens,
-                    namespace=list(entry["namespace"]) if namespace is not None else None,
+                    namespace=list(entry["namespace"]) if entry["namespace"] is not None else None,
                 )
                 if self._chunked_prefetch:
                     kwargs["options"] = replace(

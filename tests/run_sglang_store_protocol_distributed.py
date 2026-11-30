@@ -248,7 +248,9 @@ def _check_prefix_and_early_frames(comm):
                                          candidate_start_token=0, tokens=4, nbytes=32)
         payload["ready"]["r"] = 4
         payload["states"]["r"] = connector.local_prefetch_snapshot("r")
-    for _ in range(2):
+    for namespace in (None, (), []):
+        if comm.is_sync_leader:
+            payload["entries"]["r"]["namespace"] = namespace
         result = connector.sync_early_prefetch(payload)
         assert result["entries"]["r"]["ticket"] == 0
         assert len(result["entries"]["r"]["token_ids"]) == 4
@@ -260,7 +262,7 @@ def _check_prefix_and_early_frames(comm):
         assert "token_ids" in pickle.loads(frames[0])["entries"]["r"]
         assert "token_ids" not in pickle.loads(frames[1])["entries"]["r"]
         assert len(frames[1]) < len(frames[0])
-    assert connector.prefetch_async("r", full_ids) == 0
+    assert connector.prefetch_async("r", full_ids, namespace=()) == 0
     connector._pending_lookups["r"] = 77
     late = {"entries": {}, "ready": {}, "states": {}}
     if comm.is_sync_leader:
