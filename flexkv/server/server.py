@@ -433,6 +433,21 @@ class KVServer:
             dp_client_id=req.dp_client_id,
             client_recv_port=req.client_recv_port,
         )
+        expected_swa = getattr(req, "swa_enabled", None)
+        if expected_swa is not None:
+            config = self.kv_task_engine.cache_config
+            server_swa = bool(config.swa is not None and config.swa.enabled)
+            errors = getattr(self, "_client_registration_errors", None)
+            if errors is None:
+                errors = self._client_registration_errors = {}
+            if expected_swa != server_swa:
+                errors[req.dp_client_id] = (
+                    "FlexKV SWA capability mismatch between client and server: "
+                    f"client={expected_swa}, server={server_swa}. "
+                    "Encoder bounded replay requires a FULL-only server (swa=None)."
+                )
+            else:
+                errors.pop(req.dp_client_id, None)
 
     def _handle_is_ready_request(self, req: IsReadyRequest) -> None:
         """Handle ready state check request.
@@ -444,6 +459,11 @@ class KVServer:
         hang. Report it as a response instead.
         """
         try:
+            registration_error = getattr(self, "_client_registration_errors", {}).get(
+                req.dp_client_id
+            )
+            if registration_error:
+                raise RuntimeError(registration_error)
             is_ready = self.kv_task_engine.is_ready()
             error_msg = None
         except Exception as e:  # noqa: BLE001

@@ -800,7 +800,14 @@ class FlexKVConfig:
             f"has_combined_kv={has_combined_kv}, "
             f"model_config.kv_dim={self.model_config.kv_dim}, "
             f"model_config.num_kv_heads={self.model_config.num_kv_heads}")
-        if is_dsv4:
+        encoder_replay = bool(
+            getattr(server_args, "enable_encoder_swa_bounded_replay", False)
+        )
+        full_only = encoder_replay or self.user_config.swa_multi_group == 0
+        if full_only:
+            self.cache_config.swa = None
+            self.cache_config.enable_swa_transfer = False
+        if is_dsv4 and not full_only:
             # kv_dim=1 derived from qk_nope_head_dim (combined kv_buffer).
             # This block only handles SWA pool config and does not override kv_dim.
             swa_page_size = self.cache_config.tokens_per_block

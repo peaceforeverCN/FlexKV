@@ -47,6 +47,7 @@ class KVDPClient:
         server_recv_port: str,
         model_config: ModelConfig,
         dp_client_id: int,
+        swa_enabled: Optional[bool] = None,
     ):
         # Init inter-process communication
         context = zmq.Context(2)
@@ -60,6 +61,7 @@ class KVDPClient:
         self.dp_client_id = dp_client_id
         self.server_recv_port = server_recv_port
         self.model_config = model_config
+        self.swa_enabled = swa_enabled
 
         self._task_id_range = (self.dp_client_id * 10000000, (self.dp_client_id + 1) * 10000000)
         self._task_id_counter = self._task_id_range[0]
@@ -126,6 +128,7 @@ class KVDPClient:
             dp_client_id=self.dp_client_id,
             model_config=model_config,
             client_recv_port=client_recv_port,
+            swa_enabled=getattr(self, "swa_enabled", None),
         )
         self.send_to_server.send_pyobj(register_req)
         flexkv_logger.info(f"DP client {self.dp_client_id} registered to server request sent!")

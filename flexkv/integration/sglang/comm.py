@@ -35,7 +35,7 @@ import struct
 import threading
 import time
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -521,6 +521,19 @@ class FlexKVComm:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         return int(tensor.item())
 
+    def all_reduce_minmax_values(self, values: Sequence[int]) -> Tuple[List[int], List[int]]:
+        """Reduce MIN and MAX in one collective, including PP stage leaders."""
+        tensor = torch.tensor([list(values), [-v for v in values]], dtype=torch.int64)
+        if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
+            dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
+        if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
+            dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
+        if self.pp_size > 1 and self.is_pp_stage_leader:
+            self._pp_all_reduce_min_p2p(tensor)
+        if self.pp_size > 1:
+            self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
+        return tensor[0].tolist(), (-tensor[1]).tolist()
+
     def barrier(self) -> None:
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.barrier(group=self.attn_tp_cpu_group)
@@ -639,12 +652,10 @@ class FlexKVComm:
         other_leaders = self._pp_stage_leader_ranks[1:]
         tag = self._TAG_PP_AR_MIN
         if self.world_rank == leader_rank:
-            result = int(tensor.item())
             for src in other_leaders:
-                other = torch.tensor(0, dtype=torch.int64)
+                other = torch.empty_like(tensor)
                 self._recv_tensor(other, src=src, tag=tag, group=self._world_cpu_group)
-                result = min(result, int(other.item()))
-            tensor.fill_(result)
+                torch.minimum(tensor, other, out=tensor)
             for dst in other_leaders:
                 self._send_tensor(tensor, dst=dst, tag=tag, group=self._world_cpu_group)
         else:

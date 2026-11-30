@@ -1050,11 +1050,9 @@ class UserConfig:
     node_ttl_seconds: Optional[int] = None
     # Override TRT's "auto": fp8/fp16/bf16/fp32 aliases, or packed nvfp4 (uint8).
     kv_cache_dtype: Optional[str] = None
-    # DeepSeek-V4 SWA sidecar policy. None/True enables attention and indexer
-    # compress-state I/O together with SWA; False keeps the legacy SWA-only
-    # path. None is intentionally distinct from False so old configs default
-    # to the correctness-preserving state restore path.
-    swa_multi_group: Optional[bool] = None
+    # 0: FULL-only; 1: SWA only; 2/None: SWA and compress-state sidecars.
+    # Legacy booleans retain their original meanings (False=1, True=2).
+    swa_multi_group: Optional[int] = None
     swa: Optional[Dict[str, int]] = None
 
     enable_chunked_prefetch: bool = False
@@ -1083,11 +1081,13 @@ class UserConfig:
                 "{'strict', 'block_boundary'}, got "
                 f"{self.mooncake_mr_split_policy!r}"
             )
-        if self.swa_multi_group is not None and not isinstance(
-            self.swa_multi_group, bool
+        if isinstance(self.swa_multi_group, bool):
+            self.swa_multi_group = 2 if self.swa_multi_group else 1
+        if self.swa_multi_group is not None and (
+            type(self.swa_multi_group) is not int or self.swa_multi_group not in (0, 1, 2)
         ):
             raise ValueError(
-                "swa_multi_group must be a boolean when configured, "
+                "swa_multi_group must be 0, 1 or 2 when configured, "
                 f"got {self.swa_multi_group!r}"
             )
 
@@ -1157,7 +1157,7 @@ def load_user_config_from_env() -> UserConfig:
         swa_multi_group=(
             None
             if swa_multi_group_env is None
-            else bool(int(swa_multi_group_env))
+            else int(swa_multi_group_env)
         ),
     )
 
@@ -1268,6 +1268,9 @@ def recompute_cache_block_counts(
 def update_default_config_from_user_config(rank_info: RankInfo,
                                            cache_config: CacheConfig,
                                            user_config: UserConfig) -> None:
+    if user_config.swa_multi_group == 0:
+        cache_config.swa = None
+        cache_config.enable_swa_transfer = False
     cache_config.enable_chunked_prefetch = user_config.enable_chunked_prefetch
     cache_config.prefetch_options = user_config.prefetch_options
     cache_config.prefetch_max_sessions = user_config.prefetch_max_sessions

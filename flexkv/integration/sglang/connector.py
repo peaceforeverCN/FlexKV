@@ -485,7 +485,8 @@ class FlexKVConnector:
         # model has no paged SWA pool to register. The host SWA pool must go
         # with it: the cache engine plans SWA ops from that config alone, and
         # they would reach a transfer engine with no SWA GPU handle behind it.
-        if self._swa_kv_pool is None and self.cache_config.swa is not None:
+        if self._swa_kv_pool is None or self.cache_config.swa is None:
+            self._swa_kv_pool = None
             self.cache_config.swa = None
             self.cache_config.enable_swa_transfer = False
             logger.info(
@@ -1035,6 +1036,25 @@ class FlexKVConnector:
                     if self._sync_ctx.is_sync_leader:
                         self._retire_prefetch_admission(entry["admission"], entry.get("lookup"))
         return fkv_task_id, hit_length
+
+    def agree_device_prefix_match(
+        self, local_length: int, swa_branch: Optional[int], full_length: int, *, rid: str
+    ) -> Tuple[int, Optional[int], int]:
+        """Agree on the usable L1 prefix before the leader builds a GET mask."""
+        if not self._sync_ctx.needs_sync:
+            return local_length, swa_branch, full_length
+        lows, highs = self._sync_ctx.all_reduce_minmax_values(
+            (local_length, swa_branch or 0, full_length)
+        )
+        if lows[0] != highs[0]:
+            logger.warning(
+                "FlexKV GPU prefix disagreement: rid=%s local=%d min=%d max=%d; "
+                "retrying from a common L2 boundary",
+                rid, local_length, lows[0], highs[0],
+            )
+            return 0, None, 0
+        branch = lows[1] if lows[1] == highs[1] > local_length else None
+        return local_length, branch, lows[2]
 
     def sync_load_ready(self, local_ready: bool) -> bool:
         """Agree on GPU allocation before any rank enters a restore launch."""
@@ -4064,7 +4084,10 @@ class FlexKVConnector:
                 "[FlexKV-DSv4] no paged SWA pool; skipping SWA and "
                 "compress-state sidecars"
             )
-        elif swa_multi_group is not False:
+        elif not (
+            swa_multi_group is False
+            or (type(swa_multi_group) is int and swa_multi_group == 1)
+        ):
             attn_state_pools = getattr(kvcache, "compress_state_pools", None) or []
             indexer_state_pools = (
                 getattr(kvcache, "indexer_compress_state_pools", None) or []
@@ -4558,6 +4581,12 @@ class FlexKVConnector:
         swa_layer_groups = None
         swa_gpu_layouts = None
         swa_handles_per_group = None
+        if (
+            self._swa_kv_pool is None
+            or self.cache_config.swa is None
+            or not self.cache_config.enable_swa_transfer
+        ):
+            return (None, None, None, None, None)
         swa_pool = self._swa_kv_pool
         swa_buffers = list(getattr(swa_pool, "kv_buffer", []))
         if swa_buffers:

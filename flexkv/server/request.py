@@ -44,6 +44,7 @@ class RegisterDPClientRequest:
     dp_client_id: int
     model_config: ModelConfig
     client_recv_port: str
+    swa_enabled: Optional[bool] = None
 
 
 @dataclass

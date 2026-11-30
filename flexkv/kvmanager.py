@@ -146,6 +146,7 @@ class KVManager:
                 self.server_recv_port,
                 model_config=model_config,
                 dp_client_id=dp_client_id,
+                swa_enabled=bool(cache_config.swa is not None and cache_config.swa.enabled),
             )
         else:
             # In non-server_client_mode, create RedisMeta here and pass to KVTaskEngine
