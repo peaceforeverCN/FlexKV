@@ -120,7 +120,7 @@ def run_forward(
     """One batch's worth of forward: post the worker's fds, then wait layers."""
     event = counter.events[slot]
     if post_signals:
-        pending = max(1, len(counter._slot_task_ids.get(slot, [])) or 1)
+        pending = event.pending_transfers()
         for layer in range(NUM_LAYERS):
             for _ in range(pending):
                 os.write(event.load_event_fds[layer], (1).to_bytes(8, sys.byteorder))
@@ -265,9 +265,9 @@ def test_every_layer_is_ordered_on_the_gpu():
 def test_fd_signals_are_still_consumed_once_per_transfer():
     """Pipelining must not break the semaphore accounting.
 
-    Several restores can share a batch, and each posts its own token per
-    layer. Leaving tokens unread would make the *next* transfer on that slot
-    return immediately from a stale signal.
+    Several restores share one merged transfer, which posts one token per
+    layer. Admission counts must collapse at seal, and no token may remain to
+    make the next transfer on this slot return from a stale signal.
     """
     counter = make_counter(pipelined=True)
 
@@ -275,8 +275,9 @@ def test_fd_signals_are_still_consumed_once_per_transfer():
     for task_id in (1, 2, 3):
         counter.register_task(task_id, slot)
         counter.set_consumer(task_id)
-    assert counter.seal_producer() == slot
     assert counter.events[slot].pending_transfers() == 3
+    assert counter.seal_producer() == slot
+    assert counter.events[slot].pending_transfers() == 1
 
     run_forward(counter, slot)
 
@@ -328,8 +329,13 @@ def test_follower_adopts_the_leaders_slot_for_a_shared_batch():
     counter.register_task_with_explicit_counter_id(2, leader_slot)
     counter.set_consumer(2)
 
-    assert counter.seal_producer() == leader_slot
     assert counter.events[leader_slot].pending_transfers() == 2
+    assert counter.seal_producer() == leader_slot
+    assert counter.events[leader_slot].pending_transfers() == 1
+    run_forward(counter, leader_slot)
+    for fd in counter.events[leader_slot].load_event_fds:
+        with pytest.raises(BlockingIOError):
+            os.read(fd, 8)
 
 
 def test_empty_batch_gives_its_slot_straight_back():

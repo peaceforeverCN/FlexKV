@@ -76,12 +76,14 @@ def _worker(fx: MultiGroupFixture, *, with_swa_pool: bool) -> GPUCPUTransferWork
     """
     w = object.__new__(GPUCPUTransferWorker)
     w.worker_id = 0
+    w.num_layers = fx.layer_groups[0].num_layers
     w._num_original_layers = fx.num_original_layers
     w.region_batch = fx.group
     w.transfer_num_cta_h2d = 4
     w.use_ce_transfer_h2d = True
     w._rank_share_mode = rank_share_mode("sharded")
     w._completion = CompletionContract.PER_LAYER
+    w._layerwise_pipeline = False
     w._layerwise_completion_timeout_s = 120.0
     w._request_cache = {}
 

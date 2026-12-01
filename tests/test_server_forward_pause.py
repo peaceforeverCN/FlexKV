@@ -47,7 +47,9 @@ class Engine:
         for request in requests:
             self.counter += 1
             self.stores.append(dp_client_id)
-            result.append((self.counter, np.ones(len(request["token_ids"]), dtype=bool), True))
+            result.append(
+                (self.counter, np.ones(len(request["token_ids"]), dtype=bool), True)
+            )
         return result
 
     def get_match(self, **kwargs):
@@ -62,6 +64,9 @@ class Engine:
 
     def wait(self, task_ids, **kwargs):
         return {tid: NS(status=KVResponseStatus.CANCELLED) for tid in task_ids}
+
+    def try_wait(self, task_ids):
+        return self.wait(task_ids)
 
     def shutdown(self):
         if self._runtime is not None:
@@ -96,7 +101,9 @@ def ipc_server(tmp_path, monkeypatch):
 
 def hint(client, paused, sequence, duration=0.8):
     return client.submit(
-        "forward_pause", paused=paused, sequence=sequence,
+        "forward_pause",
+        paused=paused,
+        sequence=sequence,
         deadline=time.monotonic() + duration if paused else 0.0,
     ).result(timeout=2)
 
@@ -108,17 +115,23 @@ def test_server_pause_does_not_block_get_or_resume_and_defers_put_launch(ipc_ser
     try:
         assert foreground.submit("forward_pause_capabilities").result(timeout=2) is True
         assert hint(forward, True, 1)
-        pending = foreground.submit("put_match_batch", requests=[{"token_ids": np.arange(4)}])
+        pending = foreground.submit(
+            "put_match_batch", requests=[{"token_ids": np.arange(4)}]
+        )
         time.sleep(0.02)
         assert not pending.done()
         assert server.kv_task_engine.stores == []
-        task_id, mask = forward.submit("get_match", token_ids=np.arange(4)).result(timeout=2)
+        task_id, mask = forward.submit("get_match", token_ids=np.arange(4)).result(
+            timeout=2
+        )
         assert task_id == -1 and not mask.any()
         assert hint(forward, False, 2)
         matches = pending.result(timeout=2)
         assert len(matches) == 1 and server.kv_task_engine.stores == [0]
         assert hint(forward, True, 3)
-        launched = foreground.submit("launch", task_ids=[matches[0][0]], slot_mappings=[np.arange(4)])
+        launched = foreground.submit(
+            "launch", task_ids=[matches[0][0]], slot_mappings=[np.arange(4)]
+        )
         time.sleep(0.02)
         assert not launched.done() and server.kv_task_engine.launched == []
         assert hint(forward, False, 4)
@@ -142,13 +155,17 @@ def test_shared_server_pause_owners_are_independent_and_stale_hints_ignored(ipc_
         assert hint(first, True, 3, duration=-1)
         assert not server.kv_task_engine._runtime.paused
         with pytest.raises(RuntimeError, match="invalid forward pause"):
-            first.submit("forward_pause", paused=True, deadline=float("nan"), sequence=4).result(timeout=2)
+            first.submit(
+                "forward_pause", paused=True, deadline=float("nan"), sequence=4
+            ).result(timeout=2)
     finally:
         first.close()
         second.close()
 
 
-def test_forward_client_coalesces_without_waiting_and_preserves_latest_state(monkeypatch):
+def test_forward_client_coalesces_without_waiting_and_preserves_latest_state(
+    monkeypatch,
+):
     calls, futures = [], []
     control = Mock()
 
@@ -159,7 +176,9 @@ def test_forward_client_coalesces_without_waiting_and_preserves_latest_state(mon
         return future
 
     control.submit.side_effect = submit
-    monkeypatch.setattr("flexkv.server.forward_pause.ControlClient", lambda *args: control)
+    monkeypatch.setattr(
+        "flexkv.server.forward_pause.ControlClient", lambda *args: control
+    )
     client = ForwardPauseClient("ipc:///tmp/test", 0)
     client.pause()
     for _ in range(100):
@@ -178,7 +197,9 @@ def test_forward_client_coalesces_without_waiting_and_preserves_latest_state(mon
 def test_forward_client_failure_disables_hints_without_failing_scheduler(monkeypatch):
     control = Mock()
     control.submit.side_effect = RuntimeError("offline")
-    monkeypatch.setattr("flexkv.server.forward_pause.ControlClient", lambda *args: control)
+    monkeypatch.setattr(
+        "flexkv.server.forward_pause.ControlClient", lambda *args: control
+    )
     client = ForwardPauseClient("ipc:///tmp/test", 0)
     client.pause()
     client.resume()
@@ -186,7 +207,11 @@ def test_forward_client_failure_disables_hints_without_failing_scheduler(monkeyp
     control.submit.assert_called_once()
 
 
-def test_close_batched_with_put_waits_for_reservation_ownership(monkeypatch):
+@pytest.mark.parametrize("background", ["0", "1"])
+def test_close_batched_with_put_waits_for_reservation_ownership(
+    monkeypatch, background
+):
+    monkeypatch.setenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", background)
     server = KVServer.__new__(KVServer)
     server.context = Mock()
     server.kv_task_engine = Engine()
@@ -196,12 +221,19 @@ def test_close_batched_with_put_waits_for_reservation_ownership(monkeypatch):
     reply = Mock()
     monkeypatch.setattr("flexkv.server.server.get_zmq_socket", lambda *args: reply)
     request = ControlRequest(
-        0, "ipc:///tmp/flexkv-control-" + "a" * 32, "batch",
-        {"calls": [("put_match_batch", {"requests": [{"token_ids": np.arange(4)}]}), ("close", {})]},
+        0,
+        "ipc:///tmp/flexkv-control-" + "a" * 32,
+        "batch",
+        {
+            "calls": [
+                ("put_match_batch", {"requests": [{"token_ids": np.arange(4)}]}),
+                ("close", {}),
+            ]
+        },
     )
     try:
         server._handle_control(request)
-        assert server._pending_control_replies
+        assert bool(server._pending_control_replies) == (background == "1")
         deadline = time.monotonic() + 2
         while server._pending_control_replies and time.monotonic() < deadline:
             server._drain_control_replies()
@@ -220,6 +252,8 @@ def test_forward_pause_rejects_unregistered_client(ipc_server):
     _, port = ipc_server
     client = ControlClient(port, 99)
     with pytest.raises(RuntimeError, match="unregistered control client"):
-        client.submit("forward_pause", paused=True, deadline=time.monotonic() + 1, sequence=1).result(timeout=2)
+        client.submit(
+            "forward_pause", paused=True, deadline=time.monotonic() + 1, sequence=1
+        ).result(timeout=2)
     with pytest.raises(RuntimeError, match="unregistered control client"):
         client.close()

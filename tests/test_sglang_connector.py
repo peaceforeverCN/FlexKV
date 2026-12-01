@@ -214,11 +214,15 @@ def _retrieve_connector(defer_wait):
     connector.defer_retrieve_wait = defer_wait
     connector._pending_lookups = {"r": 7}
     connector._pending_retrieves = []
+    connector._retrieve_launch_error = None
     connector._sync_ctx = SimpleNamespace(
         is_sync_leader=True, needs_sync=False,
         should_send_slot_mapping_to_remote=False,
+        scatter=MagicMock(side_effect=lambda value, **_: value),
+        all_reduce_min=MagicMock(side_effect=lambda value: value),
     )
     connector.kv_manager = MagicMock()
+    connector.kv_manager.launch.side_effect = lambda **kwargs: kwargs["task_ids"]
     connector.kv_manager.wait.return_value = {
         7: SimpleNamespace(status=connector_module.KVResponseStatus.SUCCESS)
     }
@@ -237,7 +241,7 @@ def test_synchronous_retrieve_does_not_leave_deferred_entries(defer_wait):
     assert connector.retrieve_kv("r", torch.arange(4)) == 4
     assert connector._pending_retrieves == []
     assert connector.flush_pending_retrieves() == 0
-    connector.kv_manager.wait.assert_called_once_with([7], timeout=30.0)
+    connector.kv_manager.wait.assert_called_once_with([7], timeout=30.0, completely=True)
     assert connector._pending_lookups == {}
 
 
@@ -250,13 +254,13 @@ def test_retrieve_launch_waits_once_at_the_selected_handoff(defer_wait):
         connector.kv_manager.wait.assert_not_called()
         assert [e.task_id for e in connector._pending_retrieves] == [7]
     else:
-        connector.kv_manager.wait.assert_called_once_with([7], timeout=30.0)
+        connector.kv_manager.wait.assert_called_once_with([7], timeout=30.0, completely=True)
         assert connector._pending_retrieves == []
 
     assert connector.flush_pending_retrieves() == 0
     assert connector._pending_retrieves == []
     assert connector.flush_pending_retrieves() == 0
-    connector.kv_manager.wait.assert_called_once_with([7], timeout=30.0)
+    connector.kv_manager.wait.assert_called_once_with([7], timeout=30.0, completely=True)
 
 
 def test_retrieve_launch_without_a_lookup_does_not_add_a_deferred_entry():
@@ -284,3 +288,733 @@ def test_synchronous_retrieve_preserves_other_deferred_restores():
     assert [call.args[0] for call in connector.kv_manager.wait.call_args_list] == [
         [7], [8]
     ]
+
+
+def _batched_restore_connector(*, pipelined=True, synchronized=False, leader=True):
+    from flexkv.integration.sglang.comm import FlexKVLayerDoneCounter
+
+    connector = _restore_mapping_connector(object(), lambda slots: slots + 100)
+    connector.enable_layerwise = True
+    connector._batch_mapping_snapshots = True
+    connector._prepared_layerwise_loads = {}
+    connector._pending_layerwise_launch = []
+    connector._pending_lookups = {"a": 7, "b": 8, "c": 9}
+    connector._pending_lookup_contexts = {}
+    connector._launched_load_tids = []
+    connector._launched_load_contexts = {}
+    connector._layerwise_batch_launch_error = None
+    connector._layerwise_generation = 0
+    connector._sync_ctx = SimpleNamespace(
+        is_sync_leader=leader, needs_sync=synchronized,
+        should_send_slot_mapping_to_remote=False, world_rank=0,
+        scatter=MagicMock(side_effect=lambda value, **_: value),
+        all_reduce_min=MagicMock(side_effect=lambda value: value),
+    )
+    connector.kv_manager = MagicMock()
+    connector.kv_manager.server_client_mode = False
+    connector.kv_manager.launch.return_value = [77]
+    connector._log_cache_op = MagicMock()
+    connector.cache_config = SimpleNamespace(tokens_per_block=2, swa=None)
+    connector.layer_done_counter = FlexKVLayerDoneCounter(2, num_counters=3)
+    if pipelined:
+        for event in connector.layer_done_counter.events:
+            event._ipc_events = [None, None]
+    return connector
+
+
+def _cpu_receipt(slots):
+    import weakref
+
+    source = slots.clone()
+    full, swa = slots.clone(), slots.clone() + 100
+    source._l2_cpu_slot_receipt = (weakref.ref(source), source._version, full, swa)
+    return source, full, swa
+
+
+def test_owned_cpu_receipts_skip_readbacks_and_keep_c_producer_seal(monkeypatch):
+    connector = _batched_restore_connector(synchronized=True)
+    first, full, swa = _cpu_receipt(torch.arange(4, 8))
+    second, _, _ = _cpu_receipt(torch.arange(8, 12))
+    cat = MagicMock(side_effect=AssertionError("receipt must not dispatch torch.cat"))
+    monkeypatch.setattr(torch, "cat", cat)
+
+    assert connector.start_load_kv_layerwise("a", first, defer_launch=True) == (4, -1)
+    assert connector.start_load_kv_layerwise("b", second, defer_launch=True) == (4, -1)
+    assert connector.layer_done_counter._open_producer == -1
+    connector.kv_manager.launch.assert_not_called()
+    connector._sync_ctx.scatter.assert_not_called()
+    with pytest.raises(RuntimeError, match="flushed before sealing"):
+        connector.seal_layerwise_batch()
+
+    connector.flush_layerwise_loads(["a", "b"])
+
+    assert connector._l2_cpu_slot_restores == 2
+    assert connector._l2_cpu_slot_nocopy == 2
+    assert connector.layer_done_counter.consumer_index == -1
+    assert connector.layer_done_counter._open_producer == 0
+    assert connector.layer_done_counter.events[0].pending_transfers() == 1
+    assert connector._launched_load_tids == [77]
+    assert connector._prepared_layerwise_loads == {}
+    launch = connector.kv_manager.launch.call_args.kwargs
+    assert launch["task_ids"] == [7, 8]
+    assert launch["slot_mappings"][0] is full
+    assert launch["swa_slot_mappings"][0].data_ptr() == swa.data_ptr()
+    assert launch["as_batch"] and launch["layerwise_transfer"]
+    assert connector._sync_ctx.scatter.call_count == 2
+    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is True
+    slot = connector.seal_layerwise_batch()
+    assert slot == 0
+    connector.activate_layerwise_consumer(slot)
+    assert connector.layer_done_counter.consumer_index == slot
+    cat.assert_not_called()
+
+
+def test_batched_restore_arms_next_slot_while_previous_consumer_is_active():
+    connector = _batched_restore_connector()
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    connector.flush_layerwise_loads(["a"])
+    slot_a = connector.seal_layerwise_batch()
+    connector.activate_layerwise_consumer(slot_a)
+
+    connector.start_load_kv_layerwise("b", torch.arange(8, 12), defer_launch=True)
+    connector.flush_layerwise_loads(["b"])
+    slot_b = connector.seal_layerwise_batch()
+
+    assert slot_b != slot_a
+    assert connector.layer_done_counter.consumer_index == slot_a
+    assert connector.layer_done_counter.events[slot_a].pending_transfers() == 1
+    assert connector.layer_done_counter.events[slot_b].pending_transfers() == 1
+    assert connector.kv_manager.launch.call_count == 2
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_deferred_merge_has_one_signal_per_layer_in_both_counter_modes(pipelined):
+    connector = _batched_restore_connector(pipelined=pipelined)
+    for rid, start in (("a", 4), ("b", 8)):
+        connector.start_load_kv_layerwise(rid, torch.arange(start, start + 4), defer_launch=True)
+    connector.flush_layerwise_loads(["a", "b"])
+    assert connector.layer_done_counter.events[0].pending_transfers() == 1
+    if not pipelined:
+        assert connector.layer_done_counter.consumer_index == 0
+
+
+@pytest.mark.parametrize("mutation", ["source", "receipt"])
+def test_mutated_receipt_falls_back_to_owned_batch_snapshot(mutation):
+    connector = _batched_restore_connector()
+    source, full, _ = _cpu_receipt(torch.arange(4, 8))
+    connector.start_load_kv_layerwise("a", source, defer_launch=True)
+    if mutation == "source":
+        source.add_(10)
+    else:
+        full.add_(50)
+    connector.flush_layerwise_loads(["a"])
+    launch = connector.kv_manager.launch.call_args.kwargs
+    assert torch.equal(launch["slot_mappings"][0], source)
+    assert launch["slot_mappings"][0].data_ptr() != source.data_ptr()
+    assert torch.equal(launch["swa_slot_mappings"][0], source + 100)
+    assert getattr(connector, "_l2_cpu_slot_nocopy", 0) == 0
+
+
+@pytest.mark.parametrize("invalid", ["owner", "version"])
+def test_foreign_receipt_owner_and_missing_version_never_use_cpu_fastpath(invalid):
+    import weakref
+
+    connector = _batched_restore_connector()
+    source, _, _ = _cpu_receipt(torch.arange(4, 8))
+    foreign = source.clone()
+    source._l2_cpu_slot_receipt = (
+        weakref.ref(foreign if invalid == "owner" else source),
+        source._version if invalid == "owner" else None,
+        foreign + 50, foreign + 150,
+    )
+    connector.start_load_kv_layerwise("a", source, defer_launch=True)
+    connector.flush_layerwise_loads(["a"])
+    assert torch.equal(connector.kv_manager.launch.call_args.kwargs["slot_mappings"][0], source)
+    assert getattr(connector, "_l2_cpu_slot_restores", 0) == 0
+
+
+@pytest.mark.parametrize("field", ["destinations", "entries", "generation"])
+def test_cross_rank_restore_mismatch_rolls_back_without_launch(field):
+    connector = _batched_restore_connector(synchronized=True)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+
+    def mismatch(manifest, **_):
+        manifest = dict(manifest)
+        manifest[field] = b"different" if field == "destinations" else [] if field == "entries" else 100
+        return manifest
+
+    connector._sync_ctx.scatter.side_effect = mismatch
+    with pytest.raises(RuntimeError, match="differ across ranks"):
+        connector.flush_layerwise_loads(["a"])
+    connector.kv_manager.launch.assert_not_called()
+    assert connector._prepared_layerwise_loads["a"].producer_id == -1
+    assert connector.layer_done_counter._open_producer == -1
+    assert connector.layer_done_counter.events[0]._finished
+    connector.release_pending("a")
+    connector.kv_manager.cancel.assert_called_once_with([7])
+    assert connector._prepared_layerwise_loads == {}
+
+
+def test_remote_preflight_failure_rolls_back_new_slot_not_active_consumer():
+    connector = _batched_restore_connector(synchronized=True)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    connector.flush_layerwise_loads(["a"])
+    slot = connector.seal_layerwise_batch()
+    connector.activate_layerwise_consumer(slot)
+    connector.start_load_kv_layerwise("b", torch.arange(8, 12), defer_launch=True)
+    connector._sync_ctx.all_reduce_min.side_effect = [0, 1]
+    with pytest.raises(RuntimeError, match="Another rank rejected"):
+        connector.flush_layerwise_loads(["b"])
+    assert connector.layer_done_counter.consumer_index == slot
+    assert connector.layer_done_counter.events[slot].pending_transfers() == 1
+    assert connector.layer_done_counter._open_producer == -1
+    assert connector.layer_done_counter.events[1]._finished
+    assert connector.kv_manager.launch.call_count == 1
+
+
+@pytest.mark.parametrize("admitted", [["a", "a"], [], ["b"]])
+def test_invalid_admission_retains_unlaunched_receipts(admitted):
+    connector = _batched_restore_connector(synchronized=True)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    with pytest.raises(RuntimeError):
+        connector.flush_layerwise_loads(admitted)
+    connector.kv_manager.launch.assert_not_called()
+    assert "a" in connector._prepared_layerwise_loads
+    assert connector.layer_done_counter._open_producer == -1
+
+
+@pytest.mark.parametrize("failure", ["rpc", "invalid_ack", "scatter"])
+def test_unknown_launch_retains_receipts_and_blocks_cancellation_reset_seal(failure):
+    connector = _batched_restore_connector(synchronized=True)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    if failure == "rpc":
+        connector.kv_manager.launch.side_effect = RuntimeError("lost launch reply")
+    elif failure == "invalid_ack":
+        connector.kv_manager.launch.return_value = []
+    else:
+        calls = [0]
+
+        def failed_ack(value, **_):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise RuntimeError("lost rank ACK")
+            return value
+
+        connector._sync_ctx.scatter.side_effect = failed_ack
+    with pytest.raises(RuntimeError):
+        connector.flush_layerwise_loads(["a"])
+    assert connector._layerwise_batch_launch_error
+    assert connector._prepared_layerwise_loads["a"].producer_id == 0
+    assert connector.layer_done_counter.events[0].pending_transfers() == 1
+    for operation in (lambda: connector.release_pending("a"),
+                      lambda: connector.cancel_prefetch("a"), connector.reset,
+                      connector.seal_layerwise_batch,
+                      lambda: connector.flush_layerwise_loads(["a"])):
+        with pytest.raises(RuntimeError, match="unknown launch status"):
+            operation()
+    connector.kv_manager.cancel.assert_not_called()
+    assert "a" in connector._prepared_layerwise_loads
+
+
+def test_empty_batch_still_participates_in_rank_agreement():
+    connector = _batched_restore_connector(synchronized=True)
+    connector.flush_layerwise_loads([])
+    connector._sync_ctx.scatter.assert_called_once()
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(1)
+    connector.kv_manager.launch.assert_not_called()
+    assert connector.seal_layerwise_batch() == -1
+
+
+def test_follower_adopts_explicit_producer_and_confirmed_launch():
+    connector = _batched_restore_connector(synchronized=True, leader=False)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+
+    def leader_manifest(value, **_):
+        if "entries" in value:
+            return dict(value, producer_id=1)
+        return {"error": None, "task_ids": [77]}
+
+    connector._sync_ctx.scatter.side_effect = leader_manifest
+    connector.flush_layerwise_loads(["a"])
+    assert connector.layer_done_counter._open_producer == 1
+    assert connector.layer_done_counter.consumer_index == -1
+    assert connector.seal_layerwise_batch() == 1
+    connector.kv_manager.launch.assert_not_called()
+    assert connector._prepared_layerwise_loads == {}
+
+
+def test_deferred_mapping_capability_is_disabled_without_pp1_agreement():
+    connector = _batched_restore_connector()
+    connector._batch_mapping_snapshots = False
+    assert connector.validates_batched_restore_destinations is False
+    with pytest.raises(RuntimeError, match="require layerwise PP1"):
+        connector.start_load_kv_layerwise("a", torch.arange(4), defer_launch=True)
+    assert connector._pending_lookups["a"] == 7
+    connector._sync_ctx.scatter.assert_not_called()
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_default_layerwise_api_keeps_existing_launch_handoff(pipelined):
+    connector = _batched_restore_connector(pipelined=pipelined)
+    assert connector.start_load_kv_layerwise("a", torch.arange(4, 8)) == (4, 0)
+    assert connector._prepared_layerwise_loads == {}
+    if pipelined:
+        connector.kv_manager.launch.assert_not_called()
+        assert connector.seal_layerwise_batch() == 0
+    connector.kv_manager.launch.assert_called_once()
+    assert connector.kv_manager.launch.call_args.kwargs["task_ids"] == [7]
+
+
+@pytest.mark.parametrize("target", ["full", "swa"])
+def test_destination_digest_matches_c_physical_block_conversion(target):
+    connector = _batched_restore_connector()
+    connector.cache_config = SimpleNamespace(tokens_per_block=2, swa=SimpleNamespace(tokens_per_block=1))
+    first = SimpleNamespace(slot_mapping=torch.tensor([4, 5, 8, 9]),
+                            swa_slot_mapping=torch.tensor([100, 101, 104, 105]))
+    same_blocks = SimpleNamespace(slot_mapping=first.slot_mapping.clone(),
+                                  swa_slot_mapping=first.swa_slot_mapping.clone())
+    slots = same_blocks.slot_mapping if target == "full" else same_blocks.swa_slot_mapping
+    slots[1] += 1000
+    assert connector._layerwise_destination_digest([first]) == connector._layerwise_destination_digest([same_blocks])
+    slots[2] += 2
+    assert connector._layerwise_destination_digest([first]) != connector._layerwise_destination_digest([same_blocks])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_gpu_batch_snapshots_wait_once_and_detach_destinations(monkeypatch):
+    connector = _batched_restore_connector()
+    sources = [torch.arange(4, 8, device="cuda"), torch.arange(8, 12, device="cuda")]
+    for rid, source in zip(("a", "b"), sources, strict=True):
+        connector.start_load_kv_layerwise(rid, source, defer_launch=True)
+    stream = torch.cuda.current_stream()
+    synchronize = MagicMock(side_effect=stream.synchronize)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: SimpleNamespace(synchronize=synchronize))
+    connector.flush_layerwise_loads(["a", "b"])
+    synchronize.assert_called_once()
+    launch = connector.kv_manager.launch.call_args.kwargs
+    assert launch["confirm_launch"] is True
+    for source, full, swa in zip(sources, launch["slot_mappings"], launch["swa_slot_mappings"], strict=True):
+        assert full.is_pinned() and swa.is_pinned()
+        assert torch.equal(full, source.cpu())
+        assert torch.equal(swa, source.cpu() + 100)
+
+
+@pytest.mark.parametrize("ack", [[], [True], [-1], [77, 78]])
+def test_follower_rejects_invalid_launch_ack_without_releasing_receipt(ack):
+    connector = _batched_restore_connector(synchronized=True, leader=False)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    connector._sync_ctx.scatter.side_effect = (
+        lambda value, **_: dict(value, producer_id=0) if "entries" in value
+        else {"error": None, "task_ids": ack}
+    )
+    with pytest.raises(RuntimeError, match="did not ACK one batch task"):
+        connector.flush_layerwise_loads(["a"])
+    assert connector._layerwise_batch_launch_error
+    assert "a" in connector._prepared_layerwise_loads
+
+
+@pytest.mark.parametrize("phase", ["manifest", "preflight", "rollback"])
+def test_preflight_transport_failure_retains_destinations_and_blocks_release(phase):
+    connector = _batched_restore_connector(synchronized=True)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    if phase == "manifest":
+        connector._sync_ctx.scatter.side_effect = RuntimeError("lost manifest")
+    elif phase == "preflight":
+        connector._sync_ctx.all_reduce_min.side_effect = RuntimeError("lost preflight")
+    else:
+        connector._sync_ctx.all_reduce_min.side_effect = [0, RuntimeError("lost rollback")]
+    with pytest.raises(RuntimeError, match="lost"):
+        connector.flush_layerwise_loads(["a"])
+    assert connector._layerwise_batch_launch_error
+    assert "a" in connector._prepared_layerwise_loads
+    connector.kv_manager.launch.assert_not_called()
+    for operation in (lambda: connector.release_pending("a"),
+                      lambda: connector.cancel_prefetch("a"), connector.reset):
+        with pytest.raises(RuntimeError, match="unknown launch status"):
+            operation()
+    connector.kv_manager.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+@pytest.mark.parametrize("failure", ["rpc", "ack"])
+def test_legacy_layerwise_failure_retains_pending_mapping_and_blocks_reset(pipelined, failure):
+    connector = _batched_restore_connector(pipelined=pipelined)
+    if failure == "rpc":
+        connector.kv_manager.launch.side_effect = RuntimeError("lost launch reply")
+    else:
+        connector.kv_manager.launch.return_value = []
+    if pipelined:
+        assert connector.start_load_kv_layerwise("a", torch.arange(4, 8)) == (4, 0)
+        with pytest.raises(RuntimeError):
+            connector.seal_layerwise_batch()
+    else:
+        with pytest.raises(RuntimeError):
+            connector.start_load_kv_layerwise("a", torch.arange(4, 8))
+    assert connector._layerwise_batch_launch_error
+    assert len(connector._pending_layerwise_launch) == 1
+    assert connector._pending_layerwise_launch[0].rid == "a"
+    assert connector.kv_manager.launch.call_args.kwargs["confirm_launch"] is True
+    for operation in (lambda: connector.release_pending("a"),
+                      lambda: connector.cancel_prefetch("a"), connector.reset,
+                      connector.seal_layerwise_batch):
+        with pytest.raises(RuntimeError, match="unknown launch status"):
+            operation()
+    connector.kv_manager.cancel.assert_not_called()
+    assert connector.kv_manager.launch.call_count == 1
+
+
+def test_cancel_unlaunched_receipt_drops_temporary_mapping_references():
+    import gc
+    import weakref
+
+    connector = _batched_restore_connector()
+    source, full, swa = _cpu_receipt(torch.arange(4, 8))
+    source_ref, full_ref, swa_ref = weakref.ref(source), weakref.ref(full), weakref.ref(swa)
+    connector.start_load_kv_layerwise("a", source, defer_launch=True)
+    del source, full, swa
+    gc.collect()
+    assert all(ref() is not None for ref in (source_ref, full_ref, swa_ref))
+    connector.release_pending("a")
+    connector.release_pending("a")
+    gc.collect()
+    assert all(ref() is None for ref in (source_ref, full_ref, swa_ref))
+    connector.kv_manager.cancel.assert_called_once_with([7])
+    assert connector._prepared_layerwise_loads == {}
+
+
+def test_failed_prelaunch_cancellation_keeps_receipt_until_success():
+    connector = _batched_restore_connector()
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    connector.kv_manager.cancel.side_effect = RuntimeError("cancel failed")
+    with pytest.raises(RuntimeError, match="cancel failed"):
+        connector.release_pending("a")
+    assert "a" in connector._prepared_layerwise_loads
+    connector.kv_manager.cancel.side_effect = None
+    connector.release_pending("a")
+    assert connector._prepared_layerwise_loads == {}
+
+
+@pytest.mark.parametrize("status", ["cancelled", "not_found"])
+def test_server_prepared_cancel_waits_for_terminal_confirmation(status):
+    from flexkv.common.request import KVResponseStatus
+
+    status = KVResponseStatus(status)
+    connector = _batched_restore_connector()
+    connector.kv_manager.server_client_mode = True
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+
+    def confirmed(task_ids, *, timeout, completely):
+        connector.kv_manager.cancel.assert_called_once_with([7])
+        assert task_ids == [7] and timeout == 0.0 and completely
+        assert "a" in connector._prepared_layerwise_loads
+        return {7: SimpleNamespace(status=status)}
+
+    connector.kv_manager.wait.side_effect = confirmed
+    connector.release_pending("a")
+    connector.kv_manager.wait.assert_called_once_with([7], timeout=0.0, completely=True)
+    assert connector._prepared_layerwise_loads == {}
+    connector.kv_manager.cancel_async.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["missing", "timeout", "success", "transport"])
+def test_unconfirmed_server_prepared_cancel_retains_destination_references(failure):
+    import gc
+    import weakref
+
+    connector = _batched_restore_connector()
+    connector.kv_manager.server_client_mode = True
+    source, full, swa = _cpu_receipt(torch.arange(4, 8))
+    refs = [weakref.ref(value) for value in (source, full, swa)]
+    connector.start_load_kv_layerwise("a", source, defer_launch=True)
+    del source, full, swa
+    if failure == "transport":
+        connector.kv_manager.wait.side_effect = RuntimeError("lost cancel confirmation")
+    else:
+        connector.kv_manager.wait.return_value = (
+            {} if failure == "missing" else {7: SimpleNamespace(status=failure)}
+        )
+    with pytest.raises(RuntimeError):
+        connector.release_pending("a")
+    gc.collect()
+    assert "a" in connector._prepared_layerwise_loads
+    assert all(ref() is not None for ref in refs)
+    connector.kv_manager.wait.side_effect = None
+    connector.kv_manager.wait.return_value = {7: SimpleNamespace(status="not_found")}
+    connector.release_pending("a")
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.parametrize("first_deferred", [False, True])
+def test_registered_and_prepared_loads_cannot_mix_or_consume_second_lookup(first_deferred):
+    connector = _batched_restore_connector()
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=first_deferred)
+    with pytest.raises(RuntimeError, match="Cannot mix registered and deferred mappings"):
+        connector.start_load_kv_layerwise("b", torch.arange(8, 12), defer_launch=not first_deferred)
+    assert connector._pending_lookups["b"] == 8
+    assert len(connector._prepared_layerwise_loads) == int(first_deferred)
+    assert len(connector._pending_layerwise_launch) == int(not first_deferred)
+    connector.kv_manager.launch.assert_not_called()
+
+
+@pytest.mark.parametrize("failure_after_add", [False, True])
+def test_partial_preflight_registration_rolls_back_all_added_transfers(failure_after_add):
+    connector = _batched_restore_connector(synchronized=True)
+    for rid, start in (("a", 4), ("b", 8)):
+        connector.start_load_kv_layerwise(rid, torch.arange(start, start + 4), defer_launch=True)
+    counter = connector.layer_done_counter
+    original = counter.set_consumer
+
+    def fail_second(task_id):
+        if task_id == 8 and not failure_after_add:
+            raise RuntimeError("registration failed")
+        original(task_id)
+        if task_id == 8:
+            raise RuntimeError("registration failed")
+
+    counter.set_consumer = fail_second
+    with pytest.raises(RuntimeError, match="registration failed"):
+        connector.flush_layerwise_loads(["a", "b"])
+    assert counter._task_to_producer == {}
+    assert counter._slot_task_ids == {}
+    assert counter._open_producer == -1
+    assert counter.events[0].pending_transfers() == 0
+    assert counter.events[0].is_released()
+    assert set(connector._prepared_layerwise_loads) == {"a", "b"}
+    assert connector._layerwise_batch_launch_error is None
+    connector.kv_manager.launch.assert_not_called()
+    connector.release_pending("a")
+    connector.release_pending("b")
+    assert connector.kv_manager.cancel.call_count == 2
+
+
+@pytest.mark.parametrize("defer_wait", [False, True])
+@pytest.mark.parametrize("failure", ["rpc", "empty", "fake_batch", "bool"])
+def test_nonlayerwise_launch_failure_retains_destinations_and_blocks_release(defer_wait, failure):
+    import gc
+    import weakref
+
+    connector = _retrieve_connector(defer_wait)
+    source, full, swa = [torch.arange(4) + offset for offset in (0, 10, 20)]
+    refs = [weakref.ref(value) for value in (source, full, swa)]
+    connector._restore_slot_mappings.side_effect = None
+    connector._restore_slot_mappings.return_value = (full, swa)
+
+    def launch(**kwargs):
+        entry = connector._pending_retrieves[0]
+        assert entry.mapping_source is source and entry.slot_mapping is full
+        assert entry.swa_slot_mapping is swa and "r" not in connector._pending_lookups
+        assert kwargs["as_batch"] is False and kwargs["confirm_launch"] is True
+        if failure == "rpc":
+            raise RuntimeError("launch reply lost after submit")
+        return [] if failure == "empty" else [77] if failure == "fake_batch" else [True]
+
+    connector.kv_manager.launch.side_effect = launch
+    with pytest.raises(RuntimeError):
+        connector.retrieve_kv_launch("r", source)
+    connector.kv_manager.launch.reset_mock(side_effect=True)
+    connector._restore_slot_mappings.reset_mock(return_value=True)
+    del source, full, swa
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    assert not connector._pending_retrieves[0].launch_confirmed
+    for operation in (lambda: connector.release_pending("r"),
+                      lambda: connector.cancel_prefetch("r"), connector.reset,
+                      connector.flush_pending_retrieves,
+                      lambda: connector.retrieve_kv("r", torch.arange(4))):
+        with pytest.raises(RuntimeError, match="unknown launch status"):
+            operation()
+    connector.kv_manager.launch.assert_not_called()
+    connector.kv_manager.cancel.assert_not_called()
+    connector.kv_manager.wait.assert_not_called()
+
+
+@pytest.mark.parametrize("defer_wait", [False, True])
+@pytest.mark.parametrize("failure", ["missing", "timeout", "not_found", "transport"])
+def test_nonlayerwise_wait_failure_keeps_ledger_until_confirmed_retry(defer_wait, failure):
+    connector = _retrieve_connector(defer_wait)
+    if failure == "transport":
+        connector.kv_manager.wait.side_effect = RuntimeError("wait reply lost")
+    else:
+        connector.kv_manager.wait.return_value = (
+            {} if failure == "missing" else {7: SimpleNamespace(status=failure)}
+        )
+    if defer_wait:
+        assert connector.retrieve_kv_launch("r", torch.arange(4))
+        settle = connector.flush_pending_retrieves
+    else:
+        settle = lambda: connector.retrieve_kv("r", torch.arange(4))
+    with pytest.raises(RuntimeError):
+        settle()
+    assert len(connector._pending_retrieves) == 1
+    assert connector._pending_retrieves[0].launch_confirmed
+    for operation in (lambda: connector.release_pending("r"),
+                      lambda: connector.cancel_prefetch("r")):
+        with pytest.raises(RuntimeError, match="not been completely drained"):
+            operation()
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            connector.reset()
+        assert len(connector._pending_retrieves) == 1
+    connector.kv_manager.wait.side_effect = None
+    connector.kv_manager.wait.return_value = {7: SimpleNamespace(status="success")}
+    assert connector.flush_pending_retrieves() == 0
+    assert connector._pending_retrieves == []
+    assert connector.kv_manager.launch.call_count == 1
+    connector.kv_manager.cancel.assert_not_called()
+    assert all(call.kwargs["completely"] for call in connector.kv_manager.wait.call_args_list)
+
+
+def test_nonlayerwise_partial_drain_retry_does_not_wait_reaped_completed_task():
+    connector = _retrieve_connector(True)
+    connector._pending_lookups["other"] = 8
+    for rid in ("r", "other"):
+        connector.retrieve_kv_launch(rid, torch.arange(4))
+    connector.kv_manager.wait.return_value = {
+        7: SimpleNamespace(status="success"), 8: SimpleNamespace(status="timeout"),
+    }
+    with pytest.raises(RuntimeError, match="not completely drained"):
+        connector.flush_pending_retrieves()
+    assert len(connector._pending_retrieves) == 2
+    assert connector._pending_retrieves[0].drain_status == "success"
+    connector.kv_manager.wait.return_value = {8: SimpleNamespace(status="success")}
+    assert connector.flush_pending_retrieves() == 0
+    assert [call.args[0] for call in connector.kv_manager.wait.call_args_list] == [[7, 8], [8]]
+
+
+@pytest.mark.parametrize("phase", ["launch_scatter", "launch_reduce", "drain_scatter", "drain_reduce"])
+def test_nonlayerwise_rank_ack_failure_preserves_ledger(phase):
+    connector = _retrieve_connector(True)
+    connector._sync_ctx.needs_sync = True
+    if phase == "launch_scatter":
+        connector._sync_ctx.scatter.side_effect = RuntimeError("lost rank ACK")
+    elif phase == "launch_reduce":
+        connector._sync_ctx.all_reduce_min.side_effect = [1, RuntimeError("lost rank ACK")]
+    if phase.startswith("launch"):
+        with pytest.raises(RuntimeError, match="lost rank ACK"):
+            connector.retrieve_kv_launch("r", torch.arange(4))
+        assert connector._retrieve_launch_error
+    else:
+        connector.retrieve_kv_launch("r", torch.arange(4))
+        if phase == "drain_scatter":
+            connector._sync_ctx.scatter.side_effect = RuntimeError("lost rank ACK")
+        else:
+            connector._sync_ctx.all_reduce_min.side_effect = RuntimeError("lost rank ACK")
+        with pytest.raises(RuntimeError, match="lost rank ACK"):
+            connector.flush_pending_retrieves()
+        assert connector._pending_retrieves[0].drain_status == "success"
+        connector._sync_ctx.scatter.side_effect = lambda value, **_: value
+        connector._sync_ctx.all_reduce_min.side_effect = lambda value: value
+        assert connector.flush_pending_retrieves() == 0
+        connector.kv_manager.wait.assert_called_once()
+    assert connector.kv_manager.launch.call_count == 1
+
+
+@pytest.mark.parametrize("status", ["success", "failed", "cancelled", "timeout"])
+def test_nonlayerwise_follower_drain_verdict_matches_leader(status):
+    connector = _retrieve_connector(True)
+    connector._sync_ctx.is_sync_leader = False
+    connector._sync_ctx.needs_sync = True
+
+    def leader(value, **_):
+        if "statuses" in value:
+            return dict(value, statuses=[status])
+        return dict(value, task_ids=[7])
+
+    connector._sync_ctx.scatter.side_effect = leader
+    assert connector.retrieve_kv_launch("r", torch.arange(4))
+    if status == "timeout":
+        with pytest.raises(RuntimeError, match="not completely drained"):
+            connector.flush_pending_retrieves()
+        assert len(connector._pending_retrieves) == 1
+    else:
+        assert connector.flush_pending_retrieves() == int(status != "success")
+        assert connector._pending_retrieves == []
+    connector.kv_manager.launch.assert_not_called()
+    connector.kv_manager.wait.assert_not_called()
+
+
+def test_nonlayerwise_reset_drains_before_mutating_any_other_state():
+    connector = _retrieve_connector(True)
+    connector.retrieve_kv_launch("r", torch.arange(4))
+    connector._prepared_lock = MagicMock(side_effect=RuntimeError("rest of reset reached"))
+    connector.kv_manager.wait.return_value = {7: SimpleNamespace(status="timeout")}
+    with pytest.raises(RuntimeError, match="not completely drained"):
+        connector.reset()
+    connector._prepared_lock.assert_not_called()
+    assert len(connector._pending_retrieves) == 1
+    connector.kv_manager.wait.return_value = {7: SimpleNamespace(status="success")}
+    with pytest.raises(RuntimeError, match="rest of reset reached"):
+        connector.reset()
+    assert connector._pending_retrieves == []
+    connector._prepared_lock.assert_called_once()
+
+
+@pytest.mark.parametrize("launch_error", [None, "server rejected launch"])
+def test_nonlayerwise_actual_manager_client_api_ack_keeps_original_task_id(launch_error):
+    import threading
+
+    from flexkv.kvmanager import KVManager
+    from flexkv.server.client import KVDPClient
+
+    connector = _retrieve_connector(True)
+    client = SimpleNamespace(
+        _rpc_lock=threading.Lock(), dp_client_id=0,
+        send_to_server=MagicMock(), recv_from_server=MagicMock(),
+        _get_task_id=MagicMock(side_effect=AssertionError("must not create a batch task id")),
+    )
+    client.recv_from_server.recv_pyobj.return_value = SimpleNamespace(error_msg=launch_error)
+    client.launch_tasks = lambda **kwargs: KVDPClient.launch_tasks(client, **kwargs)
+    manager = SimpleNamespace(server_client_mode=True, dp_client=client)
+    connector.kv_manager.launch.side_effect = lambda **kwargs: KVManager.launch(manager, **kwargs)
+    if launch_error:
+        with pytest.raises(RuntimeError, match="server rejected launch"):
+            connector.retrieve_kv_launch("r", torch.arange(4))
+        assert connector._retrieve_launch_error
+        assert not connector._pending_retrieves[0].launch_confirmed
+    else:
+        assert connector.retrieve_kv_launch("r", torch.arange(4))
+        assert connector._pending_retrieves[0].task_id == 7
+        assert connector._pending_retrieves[0].launch_confirmed
+        assert connector.flush_pending_retrieves() == 0
+    request = client.send_to_server.send_pyobj.call_args.args[0]
+    assert request.task_ids == [7] and request.batch_id == -1
+    assert request.as_batch is False and request.confirm_launch is True
+    client.recv_from_server.recv_pyobj.assert_called_once()
+    client._get_task_id.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["local_mapping", "peer_mapping", "preflight_transport"])
+def test_nonlayerwise_mapping_preflight_failure_retains_source_without_launch(failure):
+    connector = _retrieve_connector(True)
+    connector._sync_ctx.needs_sync = True
+    source = torch.arange(4)
+    if failure == "local_mapping":
+        connector._restore_slot_mappings.side_effect = RuntimeError("mapping copy failed")
+    elif failure == "peer_mapping":
+        connector._sync_ctx.all_reduce_min.return_value = 0
+        connector._sync_ctx.all_reduce_min.side_effect = None
+    else:
+        connector._sync_ctx.all_reduce_min.side_effect = RuntimeError("lost mapping agreement")
+    with pytest.raises(RuntimeError):
+        connector.retrieve_kv_launch("r", source)
+    assert connector._pending_retrieves[0].mapping_source is source
+    assert connector._retrieve_launch_error
+    assert connector._pending_lookups == {}
+    connector.kv_manager.launch.assert_not_called()
+    connector._sync_ctx.scatter.assert_not_called()
+
+
+def test_nonlayerwise_leader_wait_exception_still_enters_rank_agreement():
+    connector = _retrieve_connector(True)
+    connector._sync_ctx.needs_sync = True
+    connector.retrieve_kv_launch("r", torch.arange(4))
+    connector._sync_ctx.scatter.reset_mock()
+    connector._sync_ctx.all_reduce_min.reset_mock()
+    connector.kv_manager.wait.side_effect = RuntimeError("leader wait failed")
+    with pytest.raises(RuntimeError, match="leader wait failed"):
+        connector.flush_pending_retrieves()
+    connector._sync_ctx.scatter.assert_called_once()
+    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is True
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(0)
+    assert len(connector._pending_retrieves) == 1

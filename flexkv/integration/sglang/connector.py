@@ -31,6 +31,7 @@ tokens, namespace and the complete GPU-prefix mask still match.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import logging
 import math
@@ -167,6 +168,11 @@ class _PendingRetrieve:
     slots: int
     swa_slots: int
     transfer_mode: str
+    mapping_source: Optional[torch.Tensor] = None
+    slot_mapping: Optional[torch.Tensor] = None
+    swa_slot_mapping: Optional[torch.Tensor] = None
+    launch_confirmed: bool = False
+    drain_status: Optional[str] = None
 
 
 @dataclass
@@ -639,10 +645,21 @@ class FlexKVConnector:
         # _flush_layerwise_launch_batch for why the deferral is what makes
         # layerwise transfer actually layerwise.
         self._pending_layerwise_launch: List[_PendingLayerwiseLaunch] = []
-        # Leader-only: non-layerwise restores whose launch went out but whose
-        # completion is not awaited yet. Only used when the caller opted into
-        # the deferred handoff; otherwise retrieve_kv stays synchronous.
+        self._prepared_layerwise_loads: Dict[str, _PendingLayerwiseLaunch] = {}
+        self._layerwise_batch_launch_error: Optional[str] = None
+        self._batch_mapping_snapshots = (
+            self.enable_layerwise
+            and self._sync_ctx.pp_size == 1
+            and os.getenv("FLEXKV_BATCH_MAPPING_SNAPSHOT", "1") == "1"
+        )
+        if self._sync_ctx.needs_sync:
+            self._batch_mapping_snapshots = bool(
+                self._sync_ctx.all_reduce_min(int(self._batch_mapping_snapshots))
+            )
+        # Every rank retains restore destinations until launch and full drain
+        # are confirmed, including the synchronous non-layerwise handoff.
         self._pending_retrieves: List[_PendingRetrieve] = []
+        self._retrieve_launch_error: Optional[str] = None
         # Stores
         self._inflight_stores: Dict[str, int] = {}  # rid -> fkv_task_id
         self._inflight_store_contexts: Dict[str, _CacheOpContext] = {}
@@ -1251,6 +1268,23 @@ class FlexKVConnector:
     def release_pending(self, rid: str) -> None:
         """Cancel the task held by an earlier ``lookup_kv(rid=...)`` that
         won't be followed by a ``retrieve_kv`` (e.g. allocation failed)."""
+        self._assert_retrieve_release_safe(rid)
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Cannot cancel a layerwise batch with unknown launch status")
+        prepared = getattr(self, "_prepared_layerwise_loads", {}).get(rid)
+        if prepared is not None:
+            if self._sync_ctx.is_sync_leader and prepared.task_id >= 0:
+                self.kv_manager.cancel([prepared.task_id])
+                if self.kv_manager.server_client_mode:
+                    responses = self.kv_manager.wait(
+                        [prepared.task_id], timeout=0.0, completely=True
+                    ) or {}
+                    response = responses.get(prepared.task_id)
+                    if response is None or _status_value(response) not in {"cancelled", "not_found"}:
+                        raise RuntimeError("Prepared layerwise cancellation is unconfirmed")
+            del self._prepared_layerwise_loads[rid]
+            self._log_cache_op(prepared.context, "complete", "cancelled",
+                               reason="prepared_layerwise_cancel")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
         context = getattr(self, "_pending_lookup_contexts", {}).pop(rid, None)
         if fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
@@ -1295,70 +1329,85 @@ class FlexKVConnector:
         entry = self._post_retrieve(rid, slot_mapping)
         if entry is None:
             return False
-        self._pending_retrieves.append(entry)
         return True
+
+    def _assert_retrieve_release_safe(self, rid: Optional[str] = None) -> None:
+        if getattr(self, "_retrieve_launch_error", None):
+            raise RuntimeError("Non-layerwise restore has unknown launch status")
+        if rid is not None and any(
+            entry.rid == rid for entry in getattr(self, "_pending_retrieves", ())
+        ):
+            raise RuntimeError("Non-layerwise restore has not been completely drained")
 
     def _post_retrieve(
         self, rid: str, slot_mapping: torch.Tensor
     ) -> Optional[_PendingRetrieve]:
-        """Issue ``launch`` for one restore and describe the outstanding copy."""
-        fkv_task_id = self._pending_lookups.pop(rid, -1)
+        """Retain destinations before issuing a confirmed, unmerged launch."""
+        self._assert_retrieve_release_safe(rid)
+        fkv_task_id = self._pending_lookups.get(rid, -1)
         if fkv_task_id < 0:
             return None
-        context = self._pop_context(
-            "_pending_lookup_contexts", rid, "load", fkv_task_id
-        )
-        load_start_ns = time.perf_counter_ns()
-
-        slot_mapping_cpu, swa_slot_mapping = self._restore_slot_mappings(slot_mapping)
-        swa_slots = 0 if swa_slot_mapping is None else int(swa_slot_mapping.numel())
-
-        # Cross-node PP receivers must send their slot mapping back to
-        # the TransferManagerOnRemote so the remote side knows where to
-        # land the H2D copies on its own GPUs.
-        if self._sync_ctx.should_send_slot_mapping_to_remote:
-            self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu, swa_slot_mapping)
-
-        n = slot_mapping_cpu.numel()
         entry = _PendingRetrieve(
-            rid=rid,
-            task_id=fkv_task_id,
-            context=context,
-            start_ns=load_start_ns,
-            slots=n,
-            swa_slots=swa_slots,
-            transfer_mode="no-layerwise",
+            rid=rid, task_id=fkv_task_id,
+            context=self._pop_context("_pending_lookup_contexts", rid, "load", fkv_task_id),
+            start_ns=time.perf_counter_ns(), slots=int(slot_mapping.numel()),
+            swa_slots=0, transfer_mode="no-layerwise", mapping_source=slot_mapping,
         )
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
-            try:
-                self.kv_manager.launch(
-                    task_ids=[fkv_task_id],
-                    slot_mappings=[slot_mapping_cpu],
-                    swa_slot_mappings=[swa_slot_mapping],
-                    as_batch=True,
-                    layerwise_transfer=False,
+        self._pending_retrieves.append(entry)
+        self._pending_lookups.pop(rid)
+        self._retrieve_launch_error = "Non-layerwise restore launch is unresolved"
+        sync = self._sync_ctx
+        error = None
+        try:
+            entry.slot_mapping, entry.swa_slot_mapping = self._restore_slot_mappings(slot_mapping)
+            entry.slots = int(entry.slot_mapping.numel())
+            entry.swa_slots = (0 if entry.swa_slot_mapping is None
+                               else int(entry.swa_slot_mapping.numel()))
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)
+        ready = int(error is None)
+        if sync.needs_sync:
+            ready = sync.all_reduce_min(ready)
+        if not ready:
+            raise RuntimeError(error or "Another rank rejected non-layerwise restore mappings")
+        result = {"rid": rid, "task_id": fkv_task_id, "slots": entry.slots,
+                  "swa_slots": entry.swa_slots, "task_ids": [], "error": None}
+        try:
+            if sync.should_send_slot_mapping_to_remote:
+                self._send_slot_mapping_to_remote(
+                    fkv_task_id, entry.slot_mapping, entry.swa_slot_mapping
                 )
-            except Exception as exc:  # noqa: BLE001
-                self._log_cache_op(
-                    context,
-                    "complete",
-                    "failed",
-                    start_ns=load_start_ns,
-                    direction="H2D",
-                    transfer_mode="no-layerwise",
-                    stage="launch",
-                    error=str(exc),
+            if sync.is_sync_leader:
+                if self.kv_manager is None:
+                    raise RuntimeError("Non-layerwise restore has no launch owner")
+                result["task_ids"] = self.kv_manager.launch(
+                    task_ids=[fkv_task_id], slot_mappings=[entry.slot_mapping],
+                    swa_slot_mappings=[entry.swa_slot_mapping], as_batch=False,
+                    layerwise_transfer=False, confirm_launch=True,
                 )
-                raise
-            self._log_cache_op(
-                context,
-                "launch",
-                "running",
-                direction="H2D",
-                transfer_mode="no-layerwise",
-                slots=n,
-                swa_slots=swa_slots,
-            )
+        except Exception as exc:  # noqa: BLE001
+            error = result["error"] = str(exc)
+        if sync.needs_sync:
+            result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=True)
+        ack = result.get("task_ids")
+        valid = (error is None and not result.get("error")
+                 and result.get("rid") == rid and result.get("task_id") == fkv_task_id
+                 and result.get("slots") == entry.slots
+                 and result.get("swa_slots") == entry.swa_slots
+                 and isinstance(ack, list) and len(ack) == 1
+                 and type(ack[0]) is int and ack[0] == fkv_task_id)
+        acknowledged = int(valid)
+        if sync.needs_sync:
+            acknowledged = sync.all_reduce_min(acknowledged)
+        if not acknowledged:
+            self._retrieve_launch_error = error or result.get("error") or "Invalid non-layerwise launch ACK"
+            raise RuntimeError(self._retrieve_launch_error)
+        entry.launch_confirmed = True
+        self._retrieve_launch_error = None
+        self._log_cache_op(
+            entry.context, "launch", "running", direction="H2D",
+            transfer_mode=entry.transfer_mode, slots=entry.slots, swa_slots=entry.swa_slots,
+        )
         return entry
 
     def flush_pending_retrieves(self) -> int:
@@ -1377,8 +1426,7 @@ class FlexKVConnector:
         """
         if not self._pending_retrieves:
             return 0
-        entries = self._pending_retrieves
-        self._pending_retrieves = []
+        entries = list(self._pending_retrieves)
         results = self._settle_retrieves(entries)
         return sum(1 for loaded, entry in zip(results, entries) if loaded < entry.slots)
 
@@ -1389,69 +1437,83 @@ class FlexKVConnector:
         through the same collective the sync path used, so every rank agrees on
         what was loaded before the forward reads those slots.
         """
-        task_ids = [entry.task_id for entry in entries]
-        loaded: List[int] = [entry.slots for entry in entries]
-        leader_failed = 0
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+        self._assert_retrieve_release_safe()
+        sync = self._sync_ctx
+        members = [(entry.rid, entry.task_id) for entry in entries]
+        result = {"members": members, "statuses": [], "error": None}
+        if sync.is_sync_leader:
             try:
-                resp = self.kv_manager.wait(task_ids, timeout=30.0) or {}
-            except Exception as exc:  # noqa: BLE001
+                if self.kv_manager is None:
+                    raise RuntimeError("Non-layerwise restore has no drain owner")
+                pending = [entry.task_id for entry in entries if entry.drain_status is None]
+                responses = (self.kv_manager.wait(pending, timeout=30.0, completely=True) or {}
+                             if pending else {})
                 for entry in entries:
-                    self._log_cache_op(
-                        entry.context,
-                        "complete",
-                        "failed",
-                        start_ns=entry.start_ns,
-                        direction="H2D",
-                        transfer_mode=entry.transfer_mode,
-                        slots=entry.slots,
-                        swa_slots=entry.swa_slots,
-                        stage="wait",
-                        error=str(exc),
-                    )
-                raise
-            for index, entry in enumerate(entries):
-                status = _status_value(resp.get(entry.task_id))
-                success = status == KVResponseStatus.SUCCESS.value
-                self._log_cache_op(
-                    entry.context,
-                    "complete",
-                    status,
-                    start_ns=entry.start_ns,
-                    direction="H2D",
-                    transfer_mode=entry.transfer_mode,
-                    slots=entry.slots,
-                    swa_slots=entry.swa_slots,
-                    waited=(time.perf_counter_ns() - entry.start_ns) / 1e6,
-                )
-                if not success:
-                    loaded[index] = 0
-                    leader_failed = 1
-        if self._sync_ctx.needs_sync:
-            # Every rank must enter this collective the same number of times.
-            # Only the sync leader has a verdict (it alone talks to
-            # kv_manager.wait). Followers abstain with 1 so that MIN returns
-            # exactly the leader's 0/1 verdict. Reporting 0 on followers would
-            # make MIN always 0 and hide a leader-side failure, letting the
-            # other ranks run a forward on slots that were never proven loaded.
-            verdict = leader_failed if self._sync_ctx.is_sync_leader else 1
-            failed = self._sync_ctx.all_reduce_min(verdict)
-            if failed and not self._sync_ctx.is_sync_leader:
-                loaded = [0] * len(entries)
+                    if entry.drain_status is None:
+                        status = _status_value(responses.get(entry.task_id))
+                        if status in {"success", "failed", "cancelled"}:
+                            entry.drain_status = status
+                    result["statuses"].append(entry.drain_status)
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = str(exc)
+        if sync.needs_sync:
+            result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=True)
+        statuses = result.get("statuses")
+        drained = (not result.get("error") and result.get("members") == members
+                   and isinstance(statuses, list) and len(statuses) == len(entries)
+                   and all(status in {"success", "failed", "cancelled"} for status in statuses)
+                   and all(entry.launch_confirmed for entry in entries))
+        acknowledged = int(drained)
+        if sync.needs_sync:
+            acknowledged = sync.all_reduce_min(acknowledged)
+        if not acknowledged:
+            raise RuntimeError(result.get("error") or "Non-layerwise restores were not completely drained")
+        loaded = []
+        for entry, status in zip(entries, statuses, strict=True):
+            entry.drain_status = status
+            loaded.append(entry.slots if status == "success" else 0)
+            self._log_cache_op(
+                entry.context, "complete", status, start_ns=entry.start_ns,
+                direction="H2D", transfer_mode=entry.transfer_mode,
+                slots=entry.slots, swa_slots=entry.swa_slots,
+                waited=(time.perf_counter_ns() - entry.start_ns) / 1e6,
+            )
+        settled = {id(entry) for entry in entries}
+        self._pending_retrieves = [entry for entry in self._pending_retrieves if id(entry) not in settled]
         return loaded
+
+    @property
+    def validates_batched_restore_destinations(self) -> bool:
+        return getattr(self, "_batch_mapping_snapshots", False)
 
     def start_load_kv_layerwise(
         self,
         rid: str,
         slot_mapping: torch.Tensor,
+        *,
+        defer_launch: bool = False,
     ) -> Tuple[int, int]:
         """Layerwise load. Fires ``launch(layerwise_transfer=True)`` and
         returns ``(n_slots, producer_id)`` after registering the producer
-        with the layer hook so the KV pool blocks on the right eventfds."""
+        with the layer hook so the KV pool blocks on the right eventfds.
+
+        ``defer_launch=True`` retains destinations without readback or counter
+        registration and returns ``(n_slots, -1)``. Flush the admitted request
+        IDs collectively before sealing the producer and executing forward.
+        """
         assert self.enable_layerwise and self.layer_done_counter is not None, (
             "start_load_kv_layerwise called but layerwise transfer is "
             "disabled. Set FLEXKV_ENABLE_LAYERWISE_TRANSFER=1."
         )
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Previous layerwise batch has unknown launch status")
+        if defer_launch:
+            if (not self.validates_batched_restore_destinations
+                or self._sync_ctx.should_send_slot_mapping_to_remote):
+                raise RuntimeError("Deferred mapping snapshots require layerwise PP1")
+            return self._prepare_layerwise_mapping(rid, slot_mapping)
+        if getattr(self, "_prepared_layerwise_loads", {}):
+            raise RuntimeError("Cannot mix registered and deferred mappings")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
         context = self._pop_context(
             "_pending_lookup_contexts", rid, "load", fkv_task_id
@@ -1723,6 +1785,294 @@ class FlexKVConnector:
 
         return n, producer_id
 
+    @staticmethod
+    def _mapping_version(value):
+        try:
+            return value._version
+        except RuntimeError:
+            return None
+
+    def _prepare_layerwise_mapping(self, rid, slot_mapping):
+        prepared = getattr(self, "_prepared_layerwise_loads", None)
+        if prepared is None:
+            prepared = self._prepared_layerwise_loads = {}
+        if rid in prepared:
+            raise RuntimeError(f"Duplicate prepared layerwise load: rid={rid}")
+        if getattr(self, "_pending_layerwise_launch", []):
+            raise RuntimeError("Cannot mix registered and deferred mappings")
+        full, swa = slot_mapping, None
+        version = self._mapping_version(slot_mapping)
+        receipt = getattr(slot_mapping, "_l2_cpu_slot_receipt", None)
+        owned = False
+        if receipt is not None:
+            owner, receipt_version, cpu_full, cpu_swa = receipt
+            if owner() is slot_mapping and version is not None and version == receipt_version:
+                if (
+                    not isinstance(cpu_full, torch.Tensor)
+                    or not isinstance(cpu_swa, torch.Tensor)
+                    or cpu_full.device.type != "cpu"
+                    or cpu_swa.device.type != "cpu"
+                    or cpu_full.dtype != torch.int64
+                    or cpu_swa.dtype != torch.int64
+                    or cpu_full.ndim != 1
+                    or cpu_swa.ndim != 1
+                    or cpu_full.numel() != slot_mapping.numel()
+                    or cpu_swa.numel() > cpu_full.numel()
+                ):
+                    raise RuntimeError("Invalid CPU allocation receipt")
+                full = cpu_full
+                swa = cpu_swa if self._swa_kv_pool is not None else None
+                owned = True
+        task_id = self._pending_lookups.pop(rid, -1)
+        context = self._pop_context("_pending_lookup_contexts", rid, "load", task_id)
+        member = _PendingLayerwiseLaunch(
+            rid, task_id, full, swa, context, time.perf_counter_ns(), -1,
+            getattr(self, "_layerwise_generation", 0), int(slot_mapping.numel()),
+            0 if swa is None else int(swa.numel()), {},
+        )
+        member._mapping_source = (slot_mapping, version)
+        member._owned_cpu_receipt = owned
+        member._receipt_versions = (
+            self._mapping_version(full), None if swa is None else self._mapping_version(swa)
+        )
+        prepared[rid] = member
+        if owned:
+            self._l2_cpu_slot_restores = getattr(self, "_l2_cpu_slot_restores", 0) + 1
+        return int(slot_mapping.numel()), -1
+
+    def _snapshot_layerwise_mappings(self, members):
+        groups = {"cpu": [], "cuda": []}
+        for member in members:
+            source, version = member._mapping_source
+            full, swa = member.slot_mapping, member.swa_slot_mapping
+            unchanged = (
+                version is not None and self._mapping_version(source) == version
+                and self._mapping_version(full) is not None
+                and (swa is None or self._mapping_version(swa) is not None)
+                and member._receipt_versions == (
+                    self._mapping_version(full),
+                    None if swa is None else self._mapping_version(swa),
+                )
+            )
+            if member._owned_cpu_receipt and unchanged:
+                member.swa_slot_mapping = None if swa is None else self._trim_swa_slot_mapping(swa)
+                self._l2_cpu_slot_nocopy = getattr(self, "_l2_cpu_slot_nocopy", 0) + 1
+                continue
+            translate = getattr(self._kvcache, "translate_loc_from_full_to_swa", None)
+            member.slot_mapping = source
+            member.swa_slot_mapping = (
+                translate(source) if self._swa_kv_pool is not None and translate else None
+            )
+            groups[source.device.type].append(member)
+        for group in groups.values():
+            if not group:
+                continue
+            full = [member.slot_mapping for member in group]
+            swa = [member.swa_slot_mapping for member in group if member.swa_slot_mapping is not None]
+            for values in (full, swa):
+                if values and any(value.ndim != 1 or value.device != values[0].device for value in values):
+                    raise RuntimeError("Batch mappings must be vectors on one device")
+            packed_full = torch.cat(full).to(torch.int64)
+            packed_swa = torch.cat(swa).to(torch.int64) if swa else None
+            if packed_full.is_cuda:
+                cpu_full = torch.empty(packed_full.numel(), dtype=torch.int64, pin_memory=True)
+                cpu_full.copy_(packed_full, non_blocking=True)
+                cpu_swa = None
+                if packed_swa is not None:
+                    cpu_swa = torch.empty(packed_swa.numel(), dtype=torch.int64, pin_memory=True)
+                    cpu_swa.copy_(packed_swa, non_blocking=True)
+                torch.cuda.current_stream(packed_full.device).synchronize()
+            else:
+                cpu_full, cpu_swa = packed_full, packed_swa
+            full_views = cpu_full.split([int(value.numel()) for value in full])
+            offset = 0
+            for member, view in zip(group, full_views, strict=True):
+                raw_swa = member.swa_slot_mapping
+                size = 0 if raw_swa is None else int(raw_swa.numel())
+                member.slot_mapping = view
+                member.swa_slot_mapping = (
+                    None if raw_swa is None else self._trim_swa_slot_mapping(cpu_swa[offset : offset + size])
+                )
+                offset += size
+
+    def _layerwise_destination_digest(self, members):
+        config = getattr(self, "cache_config", None)
+        full_stride = getattr(config, "tokens_per_block", 1)
+        # C's task engine late-binds both FULL and SWA with the FULL page stride.
+        swa_stride = full_stride
+        digest = hashlib.sha256()
+        for member in members:
+            for slots, stride in ((member.slot_mapping, full_stride), (member.swa_slot_mapping, swa_stride)):
+                if slots is None:
+                    digest.update(b"\x00")
+                    continue
+                if slots.device.type != "cpu" or slots.dtype != torch.int64 or slots.ndim != 1:
+                    raise RuntimeError("Invalid CPU restore destinations")
+                if stride <= 0 or np.any(slots.numpy() < 0):
+                    raise RuntimeError("Invalid physical restore destination")
+                block_ids = (slots.numpy()[::stride] // stride).astype("<i8", copy=False)
+                digest.update(b"\x01")
+                digest.update(len(block_ids).to_bytes(8, "little"))
+                digest.update(block_ids.tobytes())
+        return digest.digest()
+
+    def flush_layerwise_loads(self, request_ids: List[str]) -> None:
+        """Validate and ACK a PP1 restore batch without sealing C's producer slot."""
+        if not getattr(self, "_batch_mapping_snapshots", False):
+            return
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Previous layerwise batch has unknown launch status")
+        prepared = self._prepared_layerwise_loads
+        members = [prepared[rid] for rid in request_ids if rid in prepared]
+        sync, counter = self._sync_ctx, self.layer_done_counter
+        generation = getattr(self, "_layerwise_generation", 0)
+        entries, destinations, local_error = [], None, None
+        try:
+            if len(set(request_ids)) != len(request_ids):
+                raise RuntimeError("Duplicate request in admitted layerwise batch")
+            if set(prepared) - set(request_ids):
+                raise RuntimeError("Prepared restore was not admitted to this batch")
+            if getattr(self, "_pending_layerwise_launch", []):
+                raise RuntimeError("Cannot mix registered and deferred mappings")
+            self._snapshot_layerwise_mappings(members)
+            entries = [(m.rid, m.task_id, int(m.slot_mapping.numel()),
+                        0 if m.swa_slot_mapping is None else int(m.swa_slot_mapping.numel()))
+                       for m in members]
+            destinations = self._layerwise_destination_digest(members)
+            task_ids = [m.task_id for m in members]
+            if any(tid < 0 for tid in task_ids) or len(set(task_ids)) != len(task_ids):
+                raise RuntimeError("Invalid or duplicate held layerwise GET task")
+            if any(entry[2] <= 0 for entry in entries):
+                raise RuntimeError("Layerwise restore destinations must be nonempty")
+        except Exception as exc:
+            local_error = str(exc)
+        producer_id, selected = -1, False
+        if sync.is_sync_leader and members and local_error is None:
+            try:
+                producer_id = counter.update_producer()
+                selected = True
+                if counter.expected_transfer_count(producer_id, allow_unclaimed_active=True) != 1:
+                    selected = False
+                    raise RuntimeError("Cannot mix registered and deferred mappings")
+            except Exception as exc:
+                local_error = str(exc)
+        manifest = dict(entries=entries, destinations=destinations, generation=generation,
+                        producer_id=producer_id, error=local_error)
+        if sync.needs_sync:
+            try:
+                manifest = sync.scatter(manifest, channel=FlexKVScatterChannel.LAYERWISE_BATCH)
+            except Exception:
+                self._layerwise_batch_launch_error = "Layerwise batch manifest agreement is unresolved"
+                raise
+        registered = []
+        try:
+            if local_error or manifest["error"]:
+                raise RuntimeError(local_error or manifest["error"])
+            if manifest["entries"] != entries or manifest["generation"] != generation:
+                raise RuntimeError("Layerwise batch members or generation differ across ranks")
+            if manifest["destinations"] != destinations:
+                raise RuntimeError("Layerwise restore destination blocks differ across ranks")
+            producer_id = int(manifest["producer_id"])
+            if members:
+                if counter.expected_transfer_count(producer_id, allow_unclaimed_active=sync.is_sync_leader) != 1:
+                    raise RuntimeError("Layerwise counter is not reusable on this rank")
+            elif producer_id != -1:
+                raise RuntimeError("Empty layerwise batch selected a producer")
+            for index, member in enumerate(members):
+                registered.append(member.task_id)
+                if sync.is_sync_leader:
+                    counter.register_task(member.task_id, producer_id)
+                else:
+                    counter.register_task_with_explicit_counter_id(member.task_id, producer_id)
+                counter.set_consumer(member.task_id)
+                if counter.events[producer_id].pending_transfers() != index + 1:
+                    raise RuntimeError("Layerwise counter changed during registration")
+        except Exception as exc:
+            local_error = str(exc)
+        self._layerwise_generation = generation + max(1, len(entries))
+        ready = int(local_error is None)
+        if sync.needs_sync:
+            try:
+                ready = sync.all_reduce_min(ready)
+            except Exception:
+                self._layerwise_batch_launch_error = "Layerwise batch preflight agreement is unresolved"
+                raise
+        if not ready:
+            cleanup_error = None
+            try:
+                added_ids = (counter._slot_task_ids.get(producer_id, [])
+                             if counter.pipelined else counter._consumer_task_ids)
+                for task_id in reversed(registered):
+                    counter.rollback_prepared_transfer(task_id, producer_id,
+                                                       transfer_added=task_id in added_ids)
+                if sync.is_sync_leader and selected and not registered:
+                    counter.abort_unregistered_selection(producer_id)
+            except Exception as exc:
+                cleanup_error = str(exc)
+            clean = int(cleanup_error is None)
+            if sync.needs_sync:
+                try:
+                    clean = sync.all_reduce_min(clean)
+                except Exception:
+                    self._layerwise_batch_launch_error = "Layerwise counter rollback agreement is unresolved"
+                    raise
+            if not clean:
+                self._layerwise_batch_launch_error = "Layerwise counter rollback failed"
+            raise RuntimeError(local_error or cleanup_error or "Another rank rejected the layerwise batch")
+        if not members:
+            return
+        for member in members:
+            member.producer_id = producer_id
+        # One merged operation emits one signal per layer, independently of
+        # how many request destinations were registered on this producer slot.
+        self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
+        counter.events[producer_id].collapse_transfers(1)
+        result = {"error": None, "task_ids": []}
+        if sync.is_sync_leader:
+            try:
+                result["task_ids"] = self.kv_manager.launch(
+                    task_ids=[m.task_id for m in members],
+                    slot_mappings=[m.slot_mapping for m in members],
+                    swa_slot_mappings=[m.swa_slot_mapping for m in members],
+                    as_batch=True, layerwise_transfer=True, counter_id=producer_id,
+                    confirm_launch=True,
+                )
+                if (not isinstance(result["task_ids"], list) or len(result["task_ids"]) != 1
+                    or type(result["task_ids"][0]) is not int or result["task_ids"][0] < 0):
+                    raise RuntimeError("Layerwise merge did not ACK one batch task")
+                self._launched_load_tids.extend(result["task_ids"])
+                for tid in result["task_ids"]:
+                    self._launched_load_contexts[tid] = replace(
+                        members[0].context, task_id=tid,
+                        start_ns=min(m.start_ns for m in members),
+                    )
+            except Exception as exc:
+                result["error"] = str(exc)
+        if sync.needs_sync:
+            result = sync.scatter(result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True)
+        ack_error = None
+        try:
+            if result["error"]:
+                raise RuntimeError(result["error"])
+            if (not isinstance(result["task_ids"], list) or len(result["task_ids"]) != 1
+                or type(result["task_ids"][0]) is not int or result["task_ids"][0] < 0):
+                raise RuntimeError("Layerwise merge did not ACK one batch task")
+        except Exception as exc:
+            ack_error = str(exc)
+        acknowledged = int(ack_error is None)
+        if sync.needs_sync:
+            acknowledged = sync.all_reduce_min(acknowledged)
+        if not acknowledged:
+            self._layerwise_batch_launch_error = ack_error or "Another rank rejected the launch ACK"
+            raise RuntimeError(f"Layerwise batch launch failed: {self._layerwise_batch_launch_error}")
+        self._layerwise_batch_launch_error = None
+        prepared.clear()
+        for member in members:
+            self._log_cache_op(member.context, "launch", "running", direction="H2D",
+                               flexkv_batch_task_ids=result["task_ids"], transfer_mode="layerwise",
+                               slots=int(member.slot_mapping.numel()), producer_id=producer_id,
+                               merged_requests=len(members), expected_signal_count=1)
+
     def _flush_layerwise_launch_batch(self, source: str = "seal") -> None:
         """Hand every restore registered on the open slot to FlexKV as one
         merged, layer-major transfer. Leader-only; safe to call when empty."""
@@ -1732,7 +2082,8 @@ class FlexKVConnector:
         if not self._sync_ctx.is_sync_leader or self.kv_manager is None:
             self._pending_layerwise_launch = []
             return
-        self._pending_layerwise_launch = []
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Previous layerwise batch has unknown launch status")
 
         producer_id = pending[0].producer_id
         mismatched = [e.producer_id for e in pending if e.producer_id != producer_id]
@@ -1741,6 +2092,7 @@ class FlexKVConnector:
             f"{producer_id} vs {mismatched}"
         )
         flush_start_ns = time.perf_counter_ns()
+        self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
         try:
             launched_task_ids = self.kv_manager.launch(
                 task_ids=[e.task_id for e in pending],
@@ -1749,8 +2101,13 @@ class FlexKVConnector:
                 as_batch=True,
                 layerwise_transfer=True,
                 counter_id=producer_id,
+                confirm_launch=True,
             )
+            if (not isinstance(launched_task_ids, list) or len(launched_task_ids) != 1
+                or type(launched_task_ids[0]) is not int or launched_task_ids[0] < 0):
+                raise RuntimeError("Layerwise merge did not ACK one batch task")
         except Exception as exc:  # noqa: BLE001
+            self._layerwise_batch_launch_error = str(exc) or "Layerwise batch launch is unresolved"
             for entry in pending:
                 self._log_cache_op(
                     entry.context,
@@ -1774,6 +2131,8 @@ class FlexKVConnector:
                 task_id=launched_task_id,
                 start_ns=pending[0].start_ns,
             )
+        self._pending_layerwise_launch = []
+        self._layerwise_batch_launch_error = None
         launch_ms = (time.perf_counter_ns() - flush_start_ns) / 1e6
         for entry in pending:
             self._log_cache_op(
@@ -3352,6 +3711,7 @@ class FlexKVConnector:
         return int(self._prefetch_loaded_tokens.pop(rid, 0))
 
     def cancel_prefetch(self, rid: str, *, ticket: Optional[int] = None):
+        self._assert_retrieve_release_safe(rid)
         if ticket is not None:
             if isinstance(ticket, bool) or not isinstance(ticket, int) or ticket < 0:
                 raise ValueError("prefetch ticket must be a nonnegative integer")
@@ -3360,6 +3720,10 @@ class FlexKVConnector:
             current = entry["ticket"] if entry is not None else getattr(admission, "ticket", None)
             if current != ticket:
                 return False
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Cannot cancel a layerwise batch with unknown launch status")
+        if rid in getattr(self, "_prepared_layerwise_loads", {}):
+            self.release_pending(rid)
         self.release_prepared_cpu_prefix(rid)
         getattr(self, "_prefetch_admissions", {}).pop(rid, None)
         self._drop_arrival_lookup(rid)
@@ -3441,6 +3805,10 @@ class FlexKVConnector:
         there can only be one live at a time -- which is exactly the property
         that prevented batch N+1's transfer from starting during batch N.
         """
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Cannot seal a layerwise batch with unknown launch status")
+        if getattr(self, "_prepared_layerwise_loads", {}):
+            raise RuntimeError("Deferred layerwise loads must be flushed before sealing")
         if self.layer_done_counter is None:
             return -1
         if not self.layer_done_counter.pipelined:
@@ -3454,6 +3822,8 @@ class FlexKVConnector:
 
     def activate_layerwise_consumer(self, counter_id: int) -> None:
         """Point the forward about to run at the slot its batch loaded into."""
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Cannot activate a layerwise batch with unknown launch status")
         if self.layer_done_counter is None:
             return
         self.layer_done_counter.activate_consumer(counter_id)
@@ -3508,6 +3878,13 @@ class FlexKVConnector:
         self._pending_store_batch = None
 
     def reset(self) -> None:
+        self._assert_retrieve_release_safe()
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Cannot reset a layerwise batch with unknown launch status")
+        if getattr(self, "_pending_retrieves", ()) and self.flush_pending_retrieves():
+            raise RuntimeError("Non-layerwise restores failed during reset after complete drain")
+        for rid in list(getattr(self, "_prepared_layerwise_loads", {})):
+            self.release_pending(rid)
         with self._prepared_lock():
             getattr(self, "_prepared_cpu_prefixes", {}).clear()
         self._early_prefetch_sync_entries = {}
@@ -3596,47 +3973,6 @@ class FlexKVConnector:
             )
         if not load_reset_status["ok"]:
             raise RuntimeError(f"[FlexKV] {load_reset_status['error']}")
-
-        # Deferred non-layerwise restores were already launched, so their DMA
-        # may still be writing into slots the caller is about to free. Fence
-        # them here exactly like the layerwise launch list.
-        pending_retrieves = self._pending_retrieves
-        self._pending_retrieves = []
-        if (
-            pending_retrieves
-            and self._sync_ctx.is_sync_leader
-            and self.kv_manager is not None
-        ):
-            task_ids = [entry.task_id for entry in pending_retrieves]
-            try:
-                responses = (
-                    self.kv_manager.wait(task_ids, timeout=30.0, completely=True) or {}
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(
-                    f"[FlexKV] draining deferred restores during reset failed: {exc}"
-                ) from exc
-            failed = [
-                task_id
-                for task_id in task_ids
-                if task_id not in responses
-                or responses[task_id].status != KVResponseStatus.SUCCESS
-            ]
-            for entry in pending_retrieves:
-                self._log_cache_op(
-                    entry.context,
-                    "complete",
-                    _status_value(responses.get(entry.task_id)),
-                    start_ns=entry.start_ns,
-                    direction="H2D",
-                    transfer_mode=entry.transfer_mode,
-                    slots=entry.slots,
-                    source="reset",
-                )
-            if failed:
-                raise RuntimeError(
-                    f"[FlexKV] deferred restores still running at reset: {failed}"
-                )
 
         # Drop pending lookups (cancel their held tasks on the leader).
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
