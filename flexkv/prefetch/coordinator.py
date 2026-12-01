@@ -215,6 +215,9 @@ class PrefetchCoordinator:
     def tick(self):
         self._observe_stalls()
         batch = []
+        self._yielded_to_caller = False
+        runtime = getattr(getattr(self.backend, "engine", None), "_runtime", None)
+        checked = 0
         # Rotate active requests for fair bounded admission.
         for handle in list(self.sessions):
             session = self.sessions[handle]
@@ -238,8 +241,11 @@ class PrefetchCoordinator:
             if session.reason is not None or session.terminal_at is not None:
                 self.sessions.move_to_end(handle)
                 continue
-            if len(batch) >= self.max_batch_graphs:
+            if len(batch) >= self.max_batch_graphs or (
+                checked and self._yield_for_foreground(runtime)
+            ):
                 break
+            checked += 1
             try:
                 chunk = self._plan_and_claim(session)
                 if chunk is not None:
@@ -274,6 +280,14 @@ class PrefetchCoordinator:
                     session.deadline = self.clock() + session.read_budget_s
         self.reap()
         return len(batch)
+
+    def _yield_for_foreground(self, runtime):
+        if runtime is not None and (
+            runtime._callers_waiting > 0 or not runtime.commands.empty()
+        ):
+            self._yielded_to_caller = True
+            return True
+        return False
 
     def converge(self):
         """Publish every outcome that needs no reservation.
