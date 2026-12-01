@@ -16,18 +16,25 @@ def test_swa_multi_group_defaults_to_auto_enabled(monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     ("raw_value", "expected"),
-    [("0", False), ("1", True)],
+    [("0", 0), ("1", 1), ("2", 2)],
 )
 def test_swa_multi_group_env_override(
-    monkeypatch, raw_value: str, expected: bool
+    monkeypatch, raw_value: str, expected: int
 ) -> None:
     monkeypatch.setenv("FLEXKV_SWA_MULTI_GROUP", raw_value)
 
     config = load_user_config_from_env()
 
-    assert config.swa_multi_group is expected
+    assert type(config.swa_multi_group) is int
+    assert config.swa_multi_group == expected
 
 
-def test_swa_multi_group_rejects_non_boolean_config_value() -> None:
-    with pytest.raises(ValueError, match="swa_multi_group must be a boolean"):
-        UserConfig(swa_multi_group="false")
+@pytest.mark.parametrize(("value", "expected"), [(False, 1), (True, 2)])
+def test_swa_multi_group_preserves_legacy_boolean_modes(value: bool, expected: int) -> None:
+    assert UserConfig(swa_multi_group=value).swa_multi_group == expected
+
+
+@pytest.mark.parametrize("value", ["false", "0", -1, 3, 0.0])
+def test_swa_multi_group_rejects_invalid_config_value(value) -> None:
+    with pytest.raises(ValueError, match="swa_multi_group must be 0, 1 or 2"):
+        UserConfig(swa_multi_group=value)
