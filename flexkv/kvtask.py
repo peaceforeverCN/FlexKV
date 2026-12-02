@@ -476,6 +476,7 @@ class KVTaskManager:
                         is_fake_slot_mapping: bool = False,
                         namespace: Optional[List[str]] = None,
                         compact_result: bool = False,
+                        prepared_sequence=None,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -487,7 +488,8 @@ class KVTaskManager:
             dp_client_id=dp_client_id,
             namespace=namespace,
             compact_result=compact_result,
-            unbound_gpu_slots=is_fake_slot_mapping and compact_result)
+            unbound_gpu_slots=is_fake_slot_mapping and compact_result,
+            **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.PUT,
@@ -1791,10 +1793,11 @@ class KVTaskEngine(KVTaskManager):
                   token_mask: Optional[np.ndarray] = None,
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
-                  compact_result: bool = False) -> Tuple[int, np.ndarray]:
+                  compact_result: bool = False,
+                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
         return self.put_match_batch([dict(
             token_ids=token_ids, token_mask=token_mask, task_id=task_id,
-            namespace=namespace, compact_result=compact_result,
+            namespace=namespace, compact_result=compact_result, prepared_prefix=prepared_prefix,
         )], dp_client_id=dp_client_id)[0][:2]
 
     @on_runtime
@@ -1825,7 +1828,7 @@ class KVTaskEngine(KVTaskManager):
                     token_mask=mask, dp_client_id=dp_client_id,
                     task_id=task_id, namespace=request.get("namespace"),
                     compact_result=compact,
-
+                    **({"prepared_prefix": request["prepared_prefix"]} if request.get("prepared_prefix") is not None else {}),
                 )
                 graph = self.tasks[result[0]].graph
                 results.append((*result, graph is not None and graph.num_ops > 0))
@@ -1857,7 +1860,13 @@ class KVTaskEngine(KVTaskManager):
                         token_mask: Optional[np.ndarray] = None,
                         task_id: int = -1,
                         namespace: Optional[List[str]] = None,
-                        compact_result: bool = False) -> Tuple[int, np.ndarray]:
+                        compact_result: bool = False,
+                        prepared_prefix=None) -> Tuple[int, np.ndarray]:
+        prepared_sequence = None
+        if prepared_prefix is not None:
+            prepared_sequence = prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
+            if prepared_sequence is None:
+                raise ValueError("Prepared PUT prefix differs from tokens/page/namespace")
         if token_mask is None and not compact_result:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
@@ -1870,7 +1879,8 @@ class KVTaskEngine(KVTaskManager):
                              token_mask=token_mask,
                              is_fake_slot_mapping=is_fake_slot_mapping,
                              namespace=namespace,
-                             compact_result=compact_result)
+                             compact_result=compact_result,
+                             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self._process_empty_graph(task_id)
         nvtx.pop_range()
         return task_id, self.tasks[task_id].return_mask

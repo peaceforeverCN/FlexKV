@@ -82,6 +82,15 @@ class ControlClient:
                             prefix.tokens_per_block, payload["swa_aware"],
                         ))
                     action, payload = "cpu_prefix_probe", {"specs": specs}
+                elif action == "_prepared_put_match_batch":
+                    from flexkv.common.block import prepare_put_requests
+                    requests = prepare_put_requests(payload["requests"], payload["tokens_per_block"],
+                                                    payload.get("validate_slots"))
+                    action, payload = "put_match_batch", {"requests": requests}
+                elif action in ("start", "start_report"):
+                    prefix = payload.get("prepared_prefix")
+                    if prefix is not None and hasattr(prefix, "sequence"):
+                        prefix.sequence().gen_hashes()
                 prepared.append((future, action, payload))
             except Exception as exc:
                 future.set_exception(exc)

@@ -2265,10 +2265,11 @@ class GlobalCacheEngine:
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
             compact_result: bool = False,
-            unbound_gpu_slots: bool = False) \
+            unbound_gpu_slots: bool = False,
+            prepared_sequence=None) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
-                                    unbound_gpu_slots=unbound_gpu_slots)
+                                    prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
         block_start_idx, block_end_idx = req.block_start_idx, req.block_end_idx
         # the mask should has a prefix of True
         assert block_start_idx == 0

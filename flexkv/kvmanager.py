@@ -28,6 +28,7 @@ from flexkv.server.client import KVDPClient
 from flexkv.server.server import KVServer, DPClient
 from flexkv.kvtask import KVTaskEngine, KVResponse
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot
+from flexkv.common.block import PreparedPrefix
 from flexkv.common.config import ModelConfig, CacheConfig, GLOBAL_CONFIG_FROM_ENV, MooncakeTransferEngineConfig
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.common.debug import eviction_log_aggregator, flexkv_logger
@@ -265,6 +266,15 @@ class KVManager:
             )
         return task_id
 
+    def _prime_lookup_hashes(self, prepared_prefix, token_ids, namespace):
+        if prepared_prefix is None or not hasattr(prepared_prefix, "sequence"):
+            return
+        runtime = None if self.server_client_mode else getattr(self.kv_task_engine, "_runtime", None)
+        if self.server_client_mode or (runtime is not None and not runtime.is_owner and not runtime.can_run_inline()):
+            page = prepared_prefix.tokens_per_block
+            if prepared_prefix.covers(token_ids, page, namespace):
+                prepared_prefix.sequence().gen_hashes()
+
     def get_match(self,
                   token_ids: Union[torch.Tensor, np.ndarray],
                   token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
@@ -272,6 +282,7 @@ class KVManager:
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
                   prepared_prefix=None,
+                  count_only: bool = False,
                   ) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -284,13 +295,14 @@ class KVManager:
             token_ids = token_ids.numpy()
         if isinstance(token_mask, torch.Tensor):
             token_mask = token_mask.numpy()
+        self._prime_lookup_hashes(prepared_prefix, token_ids, namespace)
         if self.server_client_mode:
-            task_id, mask = self.dp_client.get_match(token_ids,
-                                                     token_mask,
-                                                     cpu_only=cpu_only,
-                                                     namespace=namespace,
-                                                     swa_aware=swa_aware,
-                                                     **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}))
+            task_id, mask = self.dp_client.get_match(
+                token_ids, token_mask, cpu_only=cpu_only, namespace=namespace,
+                swa_aware=swa_aware,
+                **({"count_only": True} if count_only else {}),
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+            )
         else:
             task_id, mask = self.kv_task_engine.get_match(
                 token_ids=token_ids,
@@ -299,25 +311,29 @@ class KVManager:
                 dp_client_id=self.dp_client_id,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             )
         return task_id, mask
 
     def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
-                               swa_aware=False, prepared_prefix=None):
+                               swa_aware=False, prepared_prefix=None, count_only=False):
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
         if isinstance(token_mask, torch.Tensor):
             token_mask = token_mask.numpy()
+        self._prime_lookup_hashes(prepared_prefix, token_ids, namespace)
         if self.server_client_mode:
             return self.dp_client.get_match_with_prefetch_async(
                 token_ids, handle, token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
+                **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             ).result(timeout=30)
         return self.kv_task_engine.get_match_with_prefetch(
             token_ids=token_ids, handle=handle, token_mask=token_mask, namespace=namespace,
             swa_aware=swa_aware, dp_client_id=self.dp_client_id,
-            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+            **({"count_only": True} if count_only else {}),
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
 
     def get_match_async(self,
@@ -325,7 +341,7 @@ class KVManager:
                         token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
                         cpu_only: bool = False,
                         namespace: Optional[List[str]] = None,
-                        swa_aware: bool = False, prepared_prefix=None) -> Future:
+                        swa_aware: bool = False, prepared_prefix=None, count_only=False) -> Future:
         """Reserve an ordinary held GET on the existing state owner.
 
         Inputs must remain immutable until completion. Consume the eventual
@@ -337,10 +353,12 @@ class KVManager:
                 token_ids = token_ids.numpy()
             if isinstance(token_mask, torch.Tensor):
                 token_mask = token_mask.numpy()
+            self._prime_lookup_hashes(prepared_prefix, token_ids, namespace)
             if self.server_client_mode:
                 return self.dp_client.get_match_async(
                     token_ids, token_mask, cpu_only=cpu_only,
                     namespace=namespace, swa_aware=swa_aware,
+                    **({"count_only": True} if count_only else {}),
                     **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
                 )
             engine = self.kv_task_engine
@@ -351,6 +369,8 @@ class KVManager:
             )
             if prepared_prefix is not None:
                 kwargs["prepared_prefix"] = prepared_prefix
+            if count_only:
+                kwargs["count_only"] = True
             runtime = getattr(engine, "_runtime", None)
             if runtime is not None:
                 return runtime.submit(engine.get_match, **kwargs)
@@ -393,32 +413,37 @@ class KVManager:
                   token_ids: Union[torch.Tensor, np.ndarray],
                   token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
                   namespace: Optional[List[str]] = None,
+                  compact_result: bool = False,
                   ) -> Tuple[int, np.ndarray]:
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
         if isinstance(token_mask, torch.Tensor):
             token_mask = token_mask.numpy()
+        page = getattr(getattr(self, "cache_config", None), "tokens_per_block", None)
+        lookup = {"compact_result": True} if compact_result else {}
+        if os.getenv("FLEXKV_PREHASH_PUT", "1") != "0" and type(page) is int and page > 0:
+            from flexkv.common.block import prepare_put_requests
+            request = prepare_put_requests([dict(token_ids=token_ids, namespace=namespace)], page)[0]
+            token_ids = request["token_ids"]
+            lookup["prepared_prefix"] = request["prepared_prefix"]
         if self.server_client_mode:
-            task_id, mask = self.dp_client.put_match(token_ids, token_mask,
-                                                     namespace=namespace)
+            task_id, mask = self.dp_client.put_match(token_ids, token_mask, namespace=namespace, **lookup)
         else:
             task_id, mask = self.kv_task_engine.put_match(
-                token_ids=token_ids,
-                token_mask=token_mask,
-                dp_client_id=self.dp_client_id,
-                namespace=namespace,
+                token_ids=token_ids, token_mask=token_mask,
+                dp_client_id=self.dp_client_id, namespace=namespace, **lookup,
             )
         return task_id, mask
 
-    def put_match_batch(self, requests: Sequence[dict]):
+    def put_match_batch(self, requests: Sequence[dict], *, validate_slots=None):
         """Match ordered PUT metadata in one IPC/runtime command."""
-        return self._put_match_batch(requests, asynchronous=False)
+        return self._put_match_batch(requests, asynchronous=False, validate_slots=validate_slots)
 
-    def put_match_batch_async(self, requests: Sequence[dict]) -> Future:
+    def put_match_batch_async(self, requests: Sequence[dict], *, validate_slots=None) -> Future:
         """Reserve on the existing owner, never a new tree-mutating thread."""
-        return self._put_match_batch(requests, asynchronous=True)
+        return self._put_match_batch(requests, asynchronous=True, validate_slots=validate_slots)
 
-    def _put_match_batch(self, requests: Sequence[dict], *, asynchronous: bool):
+    def _put_match_batch(self, requests: Sequence[dict], *, asynchronous: bool, validate_slots=None):
         prepared = [
             dict(
                 request,
@@ -430,10 +455,23 @@ class KVManager:
             )
             for request in requests
         ]
+        page = getattr(getattr(self, "cache_config", None), "tokens_per_block", None)
+        prehash = os.getenv("FLEXKV_PREHASH_PUT", "1") != "0" and type(page) is int and page > 0
         if self.server_client_mode:
+            if prehash:
+                future = self.dp_client.put_match_batch_async(
+                    prepared, tokens_per_block=page, validate_slots=validate_slots)
+                return future if asynchronous else future.result()
+            if validate_slots is not None:
+                validate_slots()
             if asynchronous:
                 return self.dp_client.put_match_batch_async(prepared)
             return self.dp_client.put_match_batch(prepared)
+        if prehash:
+            from flexkv.common.block import prepare_put_requests
+            prepared = prepare_put_requests(prepared, page, validate_slots)
+        elif validate_slots is not None:
+            validate_slots()
         engine = self.kv_task_engine
         if not asynchronous:
             return engine.put_match_batch(prepared, dp_client_id=self.dp_client_id)
@@ -498,7 +536,10 @@ class KVManager:
             from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchSessionCapacityExhausted
 
             try:
-                return runtime.submit_with_setup(
+                submit = (runtime.submit_background_with_setup
+                          if os.getenv("FLEXKV_PREFETCH_BACKGROUND_ADMISSION", "1") != "0"
+                          else runtime.submit_with_setup)
+                return submit(
                     start, setup=lambda: engine.begin_prefetch_query(**payload),
                     cleanup=engine.cancel_unadopted_prefetch_query, **payload,
                 )
@@ -817,6 +858,10 @@ class KVManager:
         idempotent (resetting an already-empty tree/mempool is a no-op).
         """
         if self.server_client_mode:
+            restore_forward_pause = self.forward_pause_owner is not None
             self.dp_client.reset()
+            self._forward_pause_owner = None
+            if restore_forward_pause:
+                self.configure_forward_pause()
         else:
             self.kv_task_engine.reset_cache()

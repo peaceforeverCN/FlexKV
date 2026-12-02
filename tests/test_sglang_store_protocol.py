@@ -512,7 +512,9 @@ def test_batch_store_filters_full_and_swa_then_retains_each_owner_until_drain():
     ]
     assert connector.store_kv_batch(stores) == [17, 18, -1]
     metadata = connector.kv_manager.put_match_batch.call_args.args[0]
-    assert np.shares_memory(metadata[0]["token_ids"], tokens)
+    assert not np.shares_memory(metadata[0]["token_ids"], tokens)
+    assert not metadata[0]["token_ids"].flags.writeable
+    np.testing.assert_array_equal(metadata[0]["token_ids"], tokens)
     assert [item["namespace"] for item in metadata] == [["a"], ["b"], None]
     launch = connector.kv_manager.launch.call_args.kwargs
     assert launch["task_ids"] == [17, 18]
@@ -771,7 +773,10 @@ def test_pending_reset_failure_retains_snapshots_until_every_task_drains():
     with pytest.raises(RuntimeError, match="retain GPU slots"):
         connector.reset()
     assert connector._pending_store_batch is admission
-    assert not admission.reset and admission.stores[0] is stores[0]
+    assert not admission.reset
+    assert admission.stores[0]["rid"] == stores[0]["rid"]
+    assert admission.stores[0] is not stores[0]
+    np.testing.assert_array_equal(admission.stores[0]["token_ids"], list(stores[0]["token_ids"]))
     connector.kv_manager.wait.return_value = {
         17: KVResponse(KVResponseStatus.CANCELLED, 17, None),
     }

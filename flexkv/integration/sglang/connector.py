@@ -66,6 +66,7 @@ from flexkv.common.config import (
     recompute_cache_block_counts,
 )
 from flexkv.common.request import KVResponseStatus
+from flexkv.common.type import PutTokenRange
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.integration.config import FlexKVConfig
 from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchTicketAdmission
@@ -902,6 +903,8 @@ class FlexKVConnector:
                     prefix = active.get("prepared_prefix") or self._prepared_prefix_for(rid)
                     kwargs = dict(token_ids=tids_np, token_mask=mask_np, namespace=namespace,
                                   swa_aware=self._swa_kv_pool is not None)
+                    if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0":
+                        kwargs["count_only"] = True
                     if prefix is not None:
                         kwargs["prepared_prefix"] = prefix
                     atomic_get = getattr(self.kv_manager, "get_match_with_prefetch", None)
@@ -951,6 +954,7 @@ class FlexKVConnector:
                         cpu_only=getattr(self, "_chunked_prefetch", False),
                         swa_aware=self._swa_kv_pool is not None,
                         namespace=namespace,
+                        **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
                         **({"prepared_prefix": query_prefix} if query_prefix is not None else {}),
                     )
             except Exception as exc:  # noqa: BLE001
@@ -964,13 +968,22 @@ class FlexKVConnector:
                 hit_length = 0
             else:
                 fkv_task_id, matched_mask = res
-                hit_length = int(matched_mask.sum()) if matched_mask is not None else 0
+                hit_length = (int(matched_mask) if isinstance(matched_mask, (int, np.integer))
+                              else int(np.count_nonzero(matched_mask)) if matched_mask is not None else 0)
 
         payload = {"task_id": fkv_task_id, "hit": hit_length}
         if settlement is not None:
             payload["prefetch_settlement"] = settlement
         if self._sync_ctx.needs_sync:
-            payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP)
+            sync_kwargs = {}
+            if getattr(self._sync_ctx, "_lookup_channel", None) is not None:
+                n_tok = len(token_ids)
+                sync_kwargs["check_tag"] = (
+                    (n_tok << 32)
+                    ^ (((int(token_ids[0]) & 0xFFFF) << 16) if n_tok else 0)
+                    ^ ((int(token_ids[n_tok - 1]) & 0xFFFF) if n_tok else 0)
+                )
+            payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP, **sync_kwargs)
         fkv_task_id = payload["task_id"]
         hit_length = payload["hit"]
 
@@ -1125,6 +1138,7 @@ class FlexKVConnector:
                 cpu_only=getattr(self, "_chunked_prefetch", False),
                 swa_aware=self._swa_kv_pool is not None,
                 namespace=list(ns) if ns is not None else None,
+                **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("[FlexKV] arrival lookup not issued rid=%s: %s", rid, exc)
@@ -2339,6 +2353,7 @@ class FlexKVConnector:
     def _prepare_store_batch(self, stores: Sequence[dict]) -> _StoreAdmission:
         contexts = []
         prepared = []
+        snapshots = []
         local_error = ""
         try:
             if getattr(self, "_pending_store_batch", None) is not None:
@@ -2362,7 +2377,13 @@ class FlexKVConnector:
                     ):
                         raise ValueError("store sidebands must be equal-length CPU int64 vectors")
                 n = len(tokens) // self.page_size * self.page_size
-                prepared.append((slots[:n], None if swa is None else swa[:n], n))
+                owned = store.get("owned_cpu_snapshot", False)
+                prepared.append((slots[:n] if owned else slots[:n].clone(),
+                                 None if swa is None else swa[:n] if owned else swa[:n].clone(), n))
+                from flexkv.common.block import as_immutable_int64_tokens
+                snapshots.append(dict(store, token_ids=as_immutable_int64_tokens(tokens)[:n],
+                                      kv_indices=prepared[-1][0], swa_indices=prepared[-1][1],
+                                      namespace=None if store.get("namespace") is None else list(store["namespace"])))
                 contexts.append(self._new_op_context(
                     "store", rid, store.get("sglang_req_id", _SGLANG_REQ_ID_UNSET),
                 ))
@@ -2375,11 +2396,29 @@ class FlexKVConnector:
         if not valid:
             raise ValueError(local_error or "another rank rejected the store batch")
         if getattr(self, "_arrival_lookup_enabled", False) and self._sync_ctx.is_sync_leader:
-            self._guard_arrival_lookups(stores, prepared)
+            self._guard_arrival_lookups(snapshots, prepared)
         return _StoreAdmission(
-            list(stores), prepared, contexts,
+            snapshots, prepared, contexts,
             [i for i, p in enumerate(prepared) if p[2]], [],
         )
+
+    def _validate_store_snapshots(self, batch):
+        page = self.page_size
+        offsets = np.arange(page, dtype=np.int64)
+        for slots, swa, n in batch.prepared:
+            for mapping in (slots, None if swa is None else self._trim_swa_slot_mapping(swa.numpy())):
+                if mapping is None:
+                    continue
+                values = np.asarray(mapping)
+                if values.size == 0:
+                    continue
+                if values.size % page or np.any(values < 0):
+                    raise ValueError("invalid GPU page mapping length or negative slot")
+                pages = values.reshape(-1, page)
+                reps = pages[:, 0]
+                if (np.any(reps % page) or np.unique(reps).size != reps.size
+                        or np.any(pages != reps[:, None] + offsets)):
+                    raise ValueError("invalid GPU page mapping alignment, duplicates or contiguity")
 
     def _match_store_batch(self, batch: _StoreAdmission, *, asynchronous: bool) -> None:
         if not self._sync_ctx.is_sync_leader:
@@ -2398,18 +2437,21 @@ class FlexKVConnector:
                         batch.stores[i]["token_ids"], dtype=np.int64,
                     )[:batch.prepared[i][2]],
                     token_mask=None, namespace=batch.stores[i].get("namespace"),
+                    compact_result=os.getenv("FLEXKV_COMPACT_PUT", "1") != "0",
                 )
                 for i in batch.positions
             ]
             if not batch.requests or self.kv_manager is None:
                 batch.future.set_result([])
             elif asynchronous:
-                reservation = self.kv_manager.put_match_batch_async(batch.requests)
+                reservation = self.kv_manager.put_match_batch_async(
+                    batch.requests, validate_slots=lambda: self._validate_store_snapshots(batch))
                 reservation.add_done_callback(
                     lambda done: self._continue_store_batch(batch, done)
                 )
             else:
-                batch.future.set_result(self.kv_manager.put_match_batch(batch.requests))
+                batch.future.set_result(self.kv_manager.put_match_batch(
+                    batch.requests, validate_slots=lambda: self._validate_store_snapshots(batch)))
         except Exception as exc:
             batch.future.set_exception(exc)
 
@@ -2419,19 +2461,29 @@ class FlexKVConnector:
         task_ids, mappings, swa_mappings, active_positions, skipped = [], [], [], [], []
         for i, (task_id, mask, needs_transfer) in zip(batch.positions, batch.matches):
             slots, swa, n = batch.prepared[i]
-            mask = np.asarray(mask, dtype=np.bool_)
-            if mask.ndim != 1 or len(mask) != n:
-                raise ValueError("store match mask length mismatch")
-            count = int(np.count_nonzero(mask))
+            compact = isinstance(mask, PutTokenRange)
+            if compact:
+                if mask.size != n:
+                    raise ValueError("store match range length mismatch")
+                count = mask.count
+                selection = slice(mask.start, mask.stop)
+            else:
+                mask = np.asarray(mask, dtype=np.bool_)
+                if mask.ndim != 1 or len(mask) != n:
+                    raise ValueError("store match mask length mismatch")
+                count = int(np.count_nonzero(mask))
+                selection = mask
             if not needs_transfer:
                 skipped.append(int(task_id))
                 continue
-            mappings.append(slots.numpy()[mask])
+            mappings.append(slots.numpy()[selection])
             swa_mappings.append(
                 None if swa is None else self._trim_swa_slot_mapping(
-                    swa.numpy()[mask] if count else swa.numpy()
+                    swa.numpy()[selection] if count else swa.numpy()
                 )
             )
+            if compact and getattr(self._sync_ctx, "is_cross_node_pp", False):
+                mask = mask.to_mask()
             # An empty Full mask can still own L2->L3 work and a SWA snapshot.
             task_ids.append(int(task_id))
             active_positions.append(i)
@@ -3334,6 +3386,7 @@ class FlexKVConnector:
                     cpu_only=self._chunked_prefetch,
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=list(lookup.namespace) if lookup.namespace is not None else None,
+                    **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
                     **({"prepared_prefix": lookup.prepared_prefix} if lookup.prepared_prefix is not None else {}),
                 )
                 future.add_done_callback(

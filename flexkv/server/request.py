@@ -120,6 +120,8 @@ class PutMatchRequest:
     token_mask: Optional[np.ndarray]
     task_id: int = -1
     namespace: Optional[List[str]] = None
+    compact_result: bool = False
+    prepared_prefix: Any = None
 
 
 @dataclass
@@ -134,6 +136,7 @@ class GetMatchRequest:
     # SWA window is the trailing block of the returned mask.
     swa_aware: bool = False
     prepared_prefix: Any = None
+    count_only: bool = False
 
 
 

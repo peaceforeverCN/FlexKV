@@ -251,8 +251,10 @@ class TaskRuntime:
                 return item
             raise queue.Empty
 
+    def submit_background_with_setup(self, fn, *args, setup, cleanup, **kwargs):
+        return self.submit_with_setup(fn, *args, setup=setup, cleanup=cleanup, background=True, **kwargs)
 
-    def submit_with_setup(self, fn, *args, setup, cleanup, **kwargs):
+    def submit_with_setup(self, fn, *args, setup, cleanup, background=False, **kwargs):
         """Start pure query setup before the owner, with bounded pending admission.
 
         ``cleanup`` must only cancel an unadopted setup context, never mutate
@@ -268,12 +270,15 @@ class TaskRuntime:
                 ) from self.error
             if self.stopping:
                 raise RuntimeError("FlexKV task runtime is stopped")
-            if self.commands.full():
+            commands = self.background_commands if background else self.commands
+            if background and self._background_closed:
+                raise RuntimeError("FlexKV background admission is stopped")
+            if commands.full() or self.commands.full():
                 raise queue.Full
             context = setup()
             future.add_done_callback(lambda _: cleanup(context))
             try:
-                self.commands.put_nowait((
+                commands.put_nowait((
                     future, fn, args, dict(kwargs, query_context=context),
                 ))
             except BaseException:
@@ -281,7 +286,6 @@ class TaskRuntime:
                 raise
             self.wake.set()
         return future
-
 
     def _run(self):
         try:

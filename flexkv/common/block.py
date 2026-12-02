@@ -244,6 +244,22 @@ class PreparedPrefix:
         return _PreparedPrefixProbe(self, length)
 
 
+def prepare_put_requests(requests, tokens_per_block, validate_slots=None):
+    if validate_slots is not None:
+        validate_slots()
+    prepared = []
+    for request in requests:
+        value = dict(request)
+        tokens = as_immutable_int64_tokens(value["token_ids"])
+        prefix = value.get("prepared_prefix")
+        if prefix is None:
+            prefix = PreparedPrefix(tokens, tokens_per_block, value.get("namespace"))
+        if not prefix.covers(tokens, tokens_per_block, value.get("namespace")):
+            raise ValueError("Prepared PUT prefix differs from tokens/page/namespace")
+        prefix.sequence().gen_hashes()
+        value.update(token_ids=tokens, prepared_prefix=prefix)
+        prepared.append(value)
+    return prepared
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,12 @@ class PutTokenRange:
     stop: int
     size: int
 
+    def __post_init__(self):
+        if not all(isinstance(v, (int, np.integer)) for v in (self.start, self.stop, self.size)):
+            raise TypeError("PUT range fields must be integers")
+        if not 0 <= self.start <= self.stop <= self.size:
+            raise ValueError("Invalid PUT token range")
+
     @property
     def count(self):
         return self.stop - self.start

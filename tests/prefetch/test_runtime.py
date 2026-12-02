@@ -187,7 +187,10 @@ def test_foreground_and_background_batches_are_fair():
     try:
         for future in foreground + background:
             future.result(timeout=2)
-        assert called == [item for i in range(200) for item in (("foreground", i), ("background", i))]
+        assert [i for kind, i in called if kind == "foreground"] == list(range(200))
+        assert [i for kind, i in called if kind == "background"] == list(range(200))
+        assert called[:8] == [("foreground", i) for i in range(7)] + [("background", 0)]
+        assert called[159] == ("background", 19)
         with runtime.changed:
             assert runtime.changed.wait_for(lambda: engine.ticks >= 7, timeout=2)
     finally:

@@ -318,6 +318,7 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
                         server._handle_control(req)
                     else:
                         server._handle_wait_request(req)
+                server._drain_control_replies()
                 server._drain_pending_waits()
         except BaseException as exc:
             errors.append(exc)
@@ -1215,3 +1216,78 @@ def test_delayed_get_rpc_callback_cancel_errors_and_close_ownership(tmp_path):
         stop.set()
         server_thread.join(2)
     assert not server_thread.is_alive() and not errors
+
+
+def test_server_client_compact_put_and_count_only_real_planner(engine, tmp_path):
+    from flexkv.common.type import PutTokenRange
+    from test_kvtask_lifecycle import _engine, _put, _tokens
+    cache = _engine()
+    tokens = _tokens(772)
+    _put(cache, tokens)
+    def install():
+        engine.cache_engine, engine.cache_config = cache, cache.cache_config
+        engine.task_id_lock, engine.task_id_counter = threading.Lock(), 100
+        engine.prefetch_tasks, engine.prefetch_jobs = {}, {}
+        from flexkv.common.block import hash_token
+        engine._gen_prefetch_key = hash_token
+        engine.tracer = Mock()
+    engine._runtime.call(install)
+    address = "ipc://" + str(tmp_path / "phase1-control")
+    ready, stop = threading.Event(), threading.Event()
+    errors = []
+    server = KVServer.__new__(KVServer)
+    server.kv_task_engine = engine
+    server._prefetch_clients = {}
+    server._background_store_tasks = set()
+    server.client_manager = NS(client_dict={0: None})
+    def serve():
+        context = zmq.Context()
+        server.context = context
+        socket = context.socket(zmq.PULL)
+        socket.bind(address)
+        ready.set()
+        try:
+            while not stop.is_set():
+                if socket.poll(2):
+                    server._handle_control(socket.recv_pyobj())
+                server._drain_control_replies()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            for reply in getattr(server, "_control_replies", {}).values():
+                reply.close(0)
+            socket.close(0)
+            context.term()
+    worker = threading.Thread(target=serve)
+    worker.start()
+    assert ready.wait(2)
+    client = KVDPClient.__new__(KVDPClient)
+    client.server_recv_port, client.dp_client_id = address, 0
+    client._task_id_lock, client._task_id_counter, client._task_id_range = threading.Lock(), 100, (100, 10000)
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode, manager.dp_client = True, client
+    manager.cache_config = cache.cache_config
+    try:
+        task_id, count = manager.get_match_async(tokens, count_only=True, swa_aware=True).result(timeout=5)
+        assert count == len(tokens)
+        assert task_id in engine.tasks and task_id in server._control_store_tasks
+        assert isinstance(engine.tasks[task_id].return_mask, PutTokenRange)
+        manager.cancel_async(task_id).result(timeout=5)
+        assert task_id not in engine.tasks and task_id not in server._control_store_tasks
+        task_id, count = manager.get_match_async(_tokens(773), count_only=True).result(timeout=5)
+        assert (task_id, count) == (-1, 0)
+        assert not engine.tasks and not server._control_store_tasks
+        matches = manager.put_match_batch_async([dict(
+            token_ids=_tokens(774), compact_result=True,
+        )]).result(timeout=5)
+        task_id, result, transfer = matches[0]
+        assert isinstance(result, PutTokenRange) and result.count == len(tokens) and transfer
+        assert engine.tasks[task_id].slot_mapping.strides == (0,)
+        assert task_id in server._control_store_tasks
+        manager.cancel_async(task_id).result(timeout=5)
+        assert task_id not in engine.tasks and task_id not in server._control_store_tasks
+    finally:
+        client.close_control()
+        stop.set()
+        worker.join(5)
+    assert not worker.is_alive() and not errors

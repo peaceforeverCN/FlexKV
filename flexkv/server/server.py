@@ -17,6 +17,7 @@ from contextlib import suppress
 import os
 import subprocess
 import textwrap
+import numpy as np
 
 from flexkv.common.config import CacheConfig, ModelConfig
 from flexkv.common.debug import flexkv_logger
@@ -506,6 +507,7 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             swa_aware=req.swa_aware,
+            **({"count_only": True} if getattr(req, "count_only", False) else {}),
             **({"prepared_prefix": req.prepared_prefix}
                if getattr(req, "prepared_prefix", None) is not None else {}),
         )
@@ -522,6 +524,8 @@ class KVServer:
             dp_client_id=req.dp_client_id,
             task_id=req.task_id,
             namespace=req.namespace,
+            **({"compact_result": True} if getattr(req, "compact_result", False) else {}),
+            **({"prepared_prefix": req.prepared_prefix} if getattr(req, "prepared_prefix", None) is not None else {}),
         )
         response = Response(dp_client_id=req.dp_client_id,
                             task_id=req_id, mask=mask)
@@ -597,7 +601,7 @@ class KVServer:
                             setup_rejections[index] = PrefetchAdmissionResult("capacity_rejected")
                 query_contexts.append(context)
             if runtime and hasattr(self.kv_task_engine, "_prefetch"):
-                live = runtime.call(
+                live = getattr(runtime, "call_inline", runtime.call)(
                     lambda: set(self.kv_task_engine._prefetch.sessions)
                     | set(self.kv_task_engine._prefetch.expired)
                 )
@@ -620,6 +624,10 @@ class KVServer:
                             req, action, payload,
                             **({"query_context": query_context} if query_context is not None else {}),
                         )
+                    if action == "start_report" and isinstance(value, Future) and query_context is not None:
+                        query_contexts[index] = None
+                        value.add_done_callback(lambda _, context=query_context:
+                            self.kv_task_engine.cancel_unadopted_prefetch_query(context))
                     result.append(ControlResponse(result=value))
                 except Exception as exc:
                     cleanup_task_ids = getattr(exc, "task_ids", None)
@@ -686,6 +694,14 @@ class KVServer:
                             for tid in task_ids:
                                 self._control_store_tasks.pop(tid, None)
                                 self._background_store_tasks.discard(tid)
+                    elif action == "start_report" and item.result.handle is not None:
+                        handle = item.result.handle
+                        if key in self._control_replies:
+                            self._prefetch_clients[handle] = req.dp_client_id
+                            self._prefetch_endpoints[handle] = req.reply_port
+                        else:
+                            self.kv_task_engine.stop_prefetch(handle, "shutdown")
+                            self.kv_task_engine.release_prefetch(handle)
                     elif action == "launch":
                         for tid in payload["task_ids"]:
                             self._control_store_tasks.pop(tid, None)
@@ -837,14 +853,14 @@ class KVServer:
                     or endpoint is not None and endpoint != req.reply_port):
                 raise ValueError("prefetch source belongs to another control client")
             match = engine.get_match_with_prefetch(dp_client_id=req.dp_client_id, **payload)
-            if match[1] is not None and match[1].any():
+            if match[1] is not None and (int(match[1]) > 0 if isinstance(match[1], (int, np.integer)) else match[1].any()):
                 self._control_store_tasks[int(match[0])] = (req.dp_client_id, req.reply_port)
             return match
         if action == "get_match":
             match = engine.get_match(dp_client_id=req.dp_client_id, **payload)
             # Misses have no held transfer graph. Positive hits share the
             # existing control reservation ledger and close/launch lifecycle.
-            if match[1].any():
+            if int(match[1]) > 0 if isinstance(match[1], (int, np.integer)) else match[1].any():
                 self._control_store_tasks[int(match[0])] = (
                     req.dp_client_id, req.reply_port,
                 )
@@ -895,10 +911,15 @@ class KVServer:
             )
             return matches
         if action == "start_report":
-            result = engine.start_prefetch_report(
-                dp_client_id=req.dp_client_id, **payload,
-                **({"query_context": query_context} if query_context is not None else {}),
-            )
+            kwargs = dict(payload, dp_client_id=req.dp_client_id)
+            if query_context is not None:
+                kwargs["query_context"] = query_context
+            if (runtime is not None and hasattr(runtime, "submit_background")
+                    and os.getenv("FLEXKV_PREFETCH_BACKGROUND_ADMISSION", "1") != "0"):
+                result = runtime.submit_background(engine.start_prefetch_report, **kwargs)
+                result._flexkv_control_call = (action, payload)
+                return result
+            result = engine.start_prefetch_report(**kwargs)
             if result.handle is not None:
                 self._prefetch_clients[result.handle] = req.dp_client_id
                 self._prefetch_endpoints[result.handle] = req.reply_port

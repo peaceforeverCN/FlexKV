@@ -164,10 +164,12 @@ class KVDPClient:
         req = ResetRequest(self.dp_client_id)
         self.send_to_server.send_pyobj(req)
         response: Response = self.recv_from_server.recv_pyobj()
-        with self._control_owner_lock:
-            self._control_owner = None
         if response.error_msg:
             raise RuntimeError(f"flexkv reset failed on server: {response.error_msg}")
+        with self._control_owner_lock:
+            self._control_owner = None
+            self._probe_control_owner = None
+            self._forward_pause_owner = None
 
     def put_async(
         self,
@@ -192,6 +194,8 @@ class KVDPClient:
         token_ids: np.ndarray,
         token_mask: Optional[np.ndarray],
         namespace: Optional[List[str]] = None,
+        compact_result: bool = False,
+        prepared_prefix=None,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = PutMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -199,6 +203,8 @@ class KVDPClient:
             token_mask=token_mask if token_mask is not None else None,
             task_id=self._get_task_id(),
             namespace=namespace,
+            compact_result=compact_result,
+            prepared_prefix=prepared_prefix,
         )
         self.send_to_server.send_pyobj(req)
         response: Response = self.recv_from_server.recv_pyobj()
@@ -211,11 +217,14 @@ class KVDPClient:
     def put_match_batch(self, requests):
         return self.put_match_batch_async(requests).result()
 
-    def put_match_batch_async(self, requests):
+    def put_match_batch_async(self, requests, *, tokens_per_block=None, validate_slots=None):
         """Reserve on the server owner while the scheduler continues."""
-        requests = [
-            dict(request, task_id=self._get_task_id()) for request in requests
-        ]
+        requests = [dict(request, task_id=self._get_task_id()) for request in requests]
+        if tokens_per_block is not None:
+            return self.control_async("_prepared_put_match_batch", requests=requests,
+                                      tokens_per_block=tokens_per_block, validate_slots=validate_slots)
+        if validate_slots is not None:
+            validate_slots()
         return self.control_async("put_match_batch", requests=requests)
 
     def prefetch_async(
@@ -260,6 +269,7 @@ class KVDPClient:
         namespace: Optional[List[str]] = None,
         swa_aware: bool = False,
         prepared_prefix=None,
+        count_only=False,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = GetMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -270,11 +280,12 @@ class KVDPClient:
             namespace=namespace,
             swa_aware=swa_aware,
             prepared_prefix=prepared_prefix,
+            count_only=count_only,
         )
         self.send_to_server.send_pyobj(req)
         response: Response = self.recv_from_server.recv_pyobj()
         if response.error_msg is None:
-            return req.task_id, response.mask
+            return (response.task_id if count_only else req.task_id), response.mask
         else:
             flexkv_logger.error(f"get_match failed, error_msg: {response.error_msg}")
             return None
@@ -287,21 +298,24 @@ class KVDPClient:
         namespace: Optional[List[str]] = None,
         swa_aware: bool = False,
         prepared_prefix=None,
+        count_only=False,
     ):
         """Reserve through the same persistent control owner as prefetch."""
         return self.control_async(
             "get_match", token_ids=token_ids, token_mask=token_mask,
             cpu_only=cpu_only, namespace=namespace, swa_aware=swa_aware,
             task_id=self._get_task_id(),
+            **({"count_only": True} if count_only else {}),
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
 
     def get_match_with_prefetch_async(self, token_ids, handle, token_mask=None, namespace=None,
-                                      swa_aware=False, prepared_prefix=None):
+                                      swa_aware=False, prepared_prefix=None, count_only=False):
         return self.control_async(
             "get_match_with_prefetch", token_ids=token_ids, handle=handle,
             token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
             task_id=self._get_task_id(),
+            **({"count_only": True} if count_only else {}),
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
 

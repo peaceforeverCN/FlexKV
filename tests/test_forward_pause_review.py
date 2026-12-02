@@ -194,18 +194,91 @@ def test_successful_close_releases_reservation_but_leaves_background_id(ipc_serv
         client.close()
 
 
-def test_reset_reuses_closed_probe_and_forward_owner(monkeypatch):
+@pytest.mark.parametrize("mode", ["configured", "unconfigured", "disabled", "unsupported"])
+def test_reset_recreates_independent_control_owners(monkeypatch, mode):
+    from concurrent.futures import Future
+
+    monkeypatch.setenv("SGLANG_FLEXKV_PAUSE_ON_FORWARD", "0" if mode == "disabled" else "1")
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "500")
+    closed = []
+
     class Owner:
-        def __init__(self):
+        def __init__(self, *args):
             self.closed = False
+            self.calls = []
 
         def close(self):
             self.closed = True
+            closed.append(self)
 
-        def submit(self, *args, **kwargs):
+        def submit(self, action, **payload):
             if self.closed:
                 raise RuntimeError("closed owner")
-            return object()
+            self.calls.append((action, payload))
+            future = Future()
+            future.set_result(mode != "unsupported")
+            return future
+
+    client = client_for("ipc:///mock")
+    regular, probe = Owner(), Owner()
+    forward = None if mode == "unconfigured" else Owner()
+    client._control_owner = regular
+    client._probe_control_owner = probe
+    client._forward_pause_owner = forward
+    expected_closed = [forward, regular, probe] if forward is not None else [regular, probe]
+
+    def send_reset(request):
+        assert closed == expected_closed
+        assert all(owner.closed for owner in expected_closed)
+
+    client.send_to_server = Mock()
+    client.send_to_server.send_pyobj.side_effect = send_reset
+    client.recv_from_server = Mock()
+    client.recv_from_server.recv_pyobj.return_value = NS(error_msg=None)
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode = True
+    manager.dp_client = client
+    manager.dp_client_id = 0
+    manager._forward_pause_owner = forward
+    monkeypatch.setattr("flexkv.server.control.ControlClient", Owner)
+    monkeypatch.setattr("flexkv.server.forward_pause.ControlClient", Owner)
+    manager.reset()
+    client.send_to_server.send_pyobj.assert_called_once()
+    assert client._probe_control_owner is None
+    assert client.control_async("get_match").result() == (mode != "unsupported")
+    assert client.probe_control_async("cpu_prefix_probe", specs=[]).result() == (mode != "unsupported")
+    assert client._control_owner is not regular
+    assert client._probe_control_owner is not probe
+    assert client._probe_control_owner is not client._control_owner
+    for owner in expected_closed:
+        with pytest.raises(RuntimeError, match="closed owner"):
+            owner.submit("get_match")
+    restored = manager.forward_pause_owner
+    assert restored is client._forward_pause_owner
+    if mode == "configured":
+        assert restored is not forward and not restored.closed
+        assert restored.control not in (client._control_owner, client._probe_control_owner)
+        restored.pause()
+        assert restored.control.calls[-1][1]["paused"] is True
+        restored.resume()
+        assert restored.control.calls[-1][1]["paused"] is False
+        restored.close()
+    else:
+        assert restored is None
+
+
+@pytest.mark.parametrize("failure", ["close", "server"])
+def test_reset_failure_keeps_control_owners_fenced(monkeypatch, failure):
+    closed = []
+
+    class Owner:
+        def close(self):
+            closed.append(self)
+            if failure == "close" and self is probe:
+                raise RuntimeError("close failed")
+
+        def submit(self, *args, **kwargs):
+            raise RuntimeError("closed owner")
 
     client = client_for("ipc:///mock")
     regular, probe, forward = Owner(), Owner(), Owner()
@@ -214,19 +287,31 @@ def test_reset_reuses_closed_probe_and_forward_owner(monkeypatch):
     client._forward_pause_owner = forward
     client.send_to_server = Mock()
     client.recv_from_server = Mock()
-    client.recv_from_server.recv_pyobj.return_value = NS(error_msg=None)
+    client.recv_from_server.recv_pyobj.return_value = NS(error_msg="reset failed")
     manager = KVManager.__new__(KVManager)
     manager.server_client_mode = True
     manager.dp_client = client
     manager._forward_pause_owner = forward
-    monkeypatch.setattr("flexkv.server.control.ControlClient", lambda *args: Owner())
-    manager.reset()
-    assert client._control_owner is None
-    assert client._probe_control_owner is probe and probe.closed
-    assert manager.forward_pause_owner is forward and forward.closed
+    configure = Mock()
+    manager.configure_forward_pause = configure
+    create_owner = Mock()
+    monkeypatch.setattr("flexkv.server.control.ControlClient", create_owner)
+    with pytest.raises(RuntimeError, match="failed"):
+        manager.reset()
+    assert closed == [forward, regular, probe]
+    if failure == "close":
+        client.send_to_server.send_pyobj.assert_not_called()
+    else:
+        client.send_to_server.send_pyobj.assert_called_once()
+    assert client._control_owner is regular
+    assert client._probe_control_owner is probe
+    assert client._forward_pause_owner is manager.forward_pause_owner is forward
+    with pytest.raises(RuntimeError, match="closed owner"):
+        client.control_async("get_match")
     with pytest.raises(RuntimeError, match="closed owner"):
         client.probe_control_async("cpu_prefix_probe", specs=[])
-    assert client.control_async("get_match") is not None
+    configure.assert_not_called()
+    create_owner.assert_not_called()
 
 
 def test_full_outbox_rejects_unsubmitted_graph_after_marking_running(monkeypatch):

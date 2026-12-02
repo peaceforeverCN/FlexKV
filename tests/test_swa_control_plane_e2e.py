@@ -107,7 +107,7 @@ def _run_graph(te, engine, graph, op_cb, cb, full_gpu_blocks, swa_gpu_slot,
     cb()
 
 
-def _run(transfer_engines) -> int:
+def _run(transfer_engines, compact=False) -> int:
     if not torch.cuda.is_available():
         print("[verify] CUDA not available", flush=True)
         return 2
@@ -177,8 +177,11 @@ def _run(transfer_engines) -> int:
 
     # ===== PUT via GlobalCacheEngine.put() (SWA append inside _put_impl_*) ======
     put_graph, _rm, put_cb, put_op_cb, put_end = engine.put(
-        request_id=1, token_ids=tok, token_mask=mask,
-        slot_mapping=put_slot_mapping, dp_client_id=0)
+        request_id=1, token_ids=tok, token_mask=None if compact else mask,
+        slot_mapping=np.broadcast_to(np.int64(0), tok.shape) if compact else put_slot_mapping,
+        dp_client_id=0, compact_result=compact, unbound_gpu_slots=compact)
+    if compact:
+        assert _rm.count == TOKENS_PER_BLOCK
     swa_put_ops = [o for o in put_graph._op_map.values() if getattr(o, "is_swa", False)]
     assert len(swa_put_ops) == 1, f"expected 1 SWA D2H, got {len(swa_put_ops)}"
     reported = {put_end}
@@ -199,7 +202,10 @@ def _run(transfer_engines) -> int:
                                  (GET_FULL_GPU + 1) * TOKENS_PER_BLOCK, dtype=np.int64)
     get_graph, _rm2, get_cb, get_op_cb, get_end = engine.get(
         request_id=2, token_ids=tok, token_mask=np.ones_like(tok, dtype=np.int64),
-        slot_mapping=get_slot_mapping, dp_client_id=0, swa_aware=True)
+        slot_mapping=np.broadcast_to(np.int64(0), tok.shape) if compact else get_slot_mapping,
+        dp_client_id=0, swa_aware=True, count_only=compact, unbound_gpu_slots=compact)
+    if compact:
+        assert _rm2.count == TOKENS_PER_BLOCK
     swa_get_ops = [o for o in get_graph._op_map.values() if getattr(o, "is_swa", False)]
     assert len(swa_get_ops) == 1 and swa_get_ops[0].transfer_type.name == "H2D", \
         f"expected 1 SWA H2D, got {[o.transfer_type.name for o in swa_get_ops]}"
@@ -249,11 +255,11 @@ def _run(transfer_engines) -> int:
     return 0
 
 
-def main() -> int:
+def main(compact=False) -> int:
     """Run the E2E flow and always tear down spawned CUDA workers."""
     transfer_engines = []
     try:
-        return _run(transfer_engines)
+        return _run(transfer_engines, compact=compact)
     finally:
         for transfer_engine in reversed(transfer_engines):
             transfer_engine.shutdown()
@@ -264,10 +270,11 @@ def main() -> int:
 
 @pytest.mark.e2e
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="SWA byte-exact e2e needs a GPU")
-def test_swa_control_plane_e2e_byte_exact():
+@pytest.mark.parametrize("compact", [False, True])
+def test_swa_control_plane_e2e_byte_exact(compact):
     """pytest entry: run the byte-exact GPU->CPU->GPU roundtrip (main() returns 0
     on success). Collected by `pytest -m e2e`; also runnable standalone."""
-    assert main() == 0
+    assert main(compact=compact) == 0
 
 
 if __name__ == "__main__":

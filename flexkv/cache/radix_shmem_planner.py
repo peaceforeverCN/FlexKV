@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 import nvtx
 
+from flexkv.common.type import PutTokenRange
 from flexkv.cache.cache_engine import (
     DEFAULT_CACHE_STRATEGY,
     CacheStrategy,
@@ -202,11 +203,17 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
-            swa_aware: bool = False) \
+            swa_aware: bool = False, prepared_sequence=None,
+            count_only: bool = False, unbound_gpu_slots: bool = False) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace)
+        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
+                                    prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
         if req.block_end_idx == 0:
-            return self._empty_result(token_mask)
+            if count_only:
+                return None, 0, None, {}, -1
+            return self._empty_result(np.zeros(len(token_ids), dtype=np.bool_))
+        if count_only and temp_cache_strategy.ignore_gpu:
+            raise ValueError("count_only is not a prefetch transfer result")
 
         if temp_cache_strategy.ignore_gpu:
             plan = self._plan_prefetch(
@@ -220,13 +227,17 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             plan.transfer_graph, plan.finished_ops_ids, dp_client_id)
 
         tpb = self.tokens_per_block
-        return_mask = np.zeros_like(token_mask, dtype=np.bool_)
+        return_mask = None if count_only else np.zeros(len(token_ids), dtype=np.bool_)
         if plan.prefetch_job is not None:
             return_mask[plan.prefetch_local_hit_blocks * tpb:
                         plan.prefetch_planned_hit_blocks * tpb] = True
         else:
-            return_mask[req.block_start_idx * tpb:
-                        (req.block_start_idx + plan.num_gpu_blocks_to_transfer) * tpb] = True
+            lo = req.block_start_idx * tpb
+            hi = (req.block_start_idx + plan.num_gpu_blocks_to_transfer) * tpb
+            if count_only:
+                return_mask = PutTokenRange(lo, hi, len(token_ids))
+            else:
+                return_mask[lo:hi] = True
 
         handle = RadixPlanHandle(
             complete=partial(self._run_actions, plan.on_complete, "completion"),
@@ -247,13 +258,17 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             slot_mapping: np.ndarray,
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
-            namespace: Optional[List[str]] = None) \
+            namespace: Optional[List[str]] = None,
+            compact_result: bool = False, unbound_gpu_slots: bool = False,
+            prepared_sequence=None) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace)
+        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
+                                    prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
         assert req.block_start_idx == 0
         assert not temp_cache_strategy.ignore_gpu
         if req.block_end_idx == 0:
-            return self._empty_result(token_mask)
+            graph, result, handle, callbacks, end = self._empty_result(np.zeros(len(token_ids), dtype=np.bool_))
+            return graph, PutTokenRange(0, 0, len(token_ids)) if compact_result else result, handle, callbacks, end
 
         plan = self._plan_put(request_id, req.sequence_meta, req.block_start_idx,
                               req.block_end_idx, req.gpu_block_ids, dp_client_id)
@@ -262,9 +277,13 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             plan.transfer_graph, plan.finished_ops_ids, dp_client_id)
 
         tpb = self.tokens_per_block
-        return_mask = np.zeros_like(token_mask, dtype=np.bool_)
         mask_lo = (req.block_start_idx + plan.skipped_gpu_blocks) * tpb
-        return_mask[mask_lo:mask_lo + plan.num_gpu_blocks_to_transfer * tpb] = True
+        mask_hi = mask_lo + plan.num_gpu_blocks_to_transfer * tpb
+        if compact_result:
+            return_mask = PutTokenRange(mask_lo, mask_hi, len(token_ids))
+        else:
+            return_mask = np.zeros(len(token_ids), dtype=np.bool_)
+            return_mask[mask_lo:mask_hi] = True
 
         handle = RadixPlanHandle(
             complete=partial(self._run_actions, plan.on_complete, "completion"),
