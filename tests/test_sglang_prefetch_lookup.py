@@ -5,7 +5,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, get_ident
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -849,10 +849,193 @@ def test_early_sync_sends_ids_once_and_does_not_resurrect_cancelled_ticket(adopt
     leader.sync_early_prefetch(payload)
     result = follower.sync_early_prefetch({})
     assert result["entries"] == {} and result["ready"] == {} and result["wait"] == {}
-    assert ("r" in follower._prefetch_sessions) == adopt
+    assert "r" not in follower._prefetch_sessions
     if adopt:
         assert follower._pending_lookups["r"] == 99
     follower_manager.prefetch_control_async.assert_not_called()
+
+
+@pytest.mark.parametrize("remove_from_window_first", [False, True])
+def test_retired_adopted_ticket_keeps_next_progress_phase_aligned(remove_from_window_first):
+    mailbox = _Mailbox()
+    manager = _Manager(delay_admission=True)
+    leader = _connector(manager, scatter=Mock(side_effect=mailbox.leader))
+    follower_manager = _Manager()
+    follower = _connector(follower_manager, leader=False, scatter=Mock(side_effect=mailbox.follower))
+    ids = np.arange(16, dtype=np.int64)
+    ticket = leader.start_prefetch_local("r", ids, ["salt"])
+    payload = {"entries": {"r": dict(ticket=ticket, token_ids=ids, namespace=("salt",),
+                                    candidate_start_token=0)}}
+    leader.sync_early_prefetch(payload)
+    follower.sync_early_prefetch({})
+    for connector in (leader, follower):
+        assert connector.prefetch_async("r", ids, namespace=["salt"]) == ticket
+        connector._pending_lookups["r"] = 99
+    if remove_from_window_first:
+        leader.sync_early_prefetch({"entries": {}})
+        follower.sync_early_prefetch({})
+        assert "r" in follower._prefetch_sessions
+    leader.cancel_prefetch("r", ticket=ticket)
+    leader.sync_early_prefetch({}, retire_only=True)
+    follower.sync_early_prefetch({}, retire_only=True)
+    assert "r" not in leader._prefetch_sessions
+    assert "r" not in follower._prefetch_sessions
+    assert follower._pending_lookups["r"] == 99
+    before = follower._sync_ctx.scatter.call_count
+    assert leader.check_prefetch_progress("r") is True
+    assert follower.check_prefetch_progress("r") is True
+    assert follower._sync_ctx.scatter.call_count == before
+    assert not mailbox.messages
+    manager.admit(1)
+    assert not manager.leases
+    follower_manager.prefetch_control_async.assert_not_called()
+    follower_manager.cancel.assert_not_called()
+
+
+def test_retired_ticket_is_not_lost_when_scatter_fails():
+    manager = _Manager(delay_admission=True)
+    connector = _connector(manager, scatter=Mock(side_effect=lambda payload, **kwargs: payload))
+    ids = np.arange(16, dtype=np.int64)
+    ticket = connector.start_prefetch_local("r", ids)
+    connector.sync_early_prefetch({"entries": {"r": dict(ticket=ticket, token_ids=ids)}})
+    connector.cancel_prefetch("r", ticket=ticket)
+    connector._sync_ctx.scatter.side_effect = RuntimeError("injected send failure")
+    with pytest.raises(RuntimeError, match="injected send failure"):
+        connector.sync_early_prefetch({"entries": {}})
+    assert connector._early_prefetch_retired == {("r", ticket)}
+    connector._sync_ctx.scatter.side_effect = None
+    connector._sync_ctx.scatter.return_value = {"entries": {}, "retired": (("r", ticket),)}
+    connector.sync_early_prefetch({"entries": {}})
+    assert not connector._early_prefetch_retired
+    manager.admit(1)
+    assert not manager.leases
+
+
+def test_retirement_only_sync_preserves_live_bootstrap_without_token_resend():
+    mailbox = _Mailbox()
+    manager = _Manager(delay_admission=True)
+    leader = _connector(manager, scatter=Mock(side_effect=mailbox.leader))
+    follower = _connector(_Manager(), leader=False, scatter=Mock(side_effect=mailbox.follower))
+    ids = np.arange(16, dtype=np.int64)
+    ticket = leader.start_prefetch_local("r", ids)
+    leader.sync_early_prefetch({"entries": {"r": dict(ticket=ticket, token_ids=ids)}})
+    follower.sync_early_prefetch({})
+    original = follower._prefetch_sessions["r"]
+    for _ in range(3):
+        leader.sync_early_prefetch({}, retire_only=True)
+        frame = mailbox.messages[-1][1]
+        assert frame["entries"]["r"]["ticket"] == ticket
+        assert "token_ids" not in frame["entries"]["r"]
+        follower.sync_early_prefetch({}, retire_only=True)
+        assert follower._prefetch_sessions["r"] is original
+    leader.cancel_prefetch("r", ticket=ticket)
+    leader.sync_early_prefetch({}, retire_only=True)
+    follower.sync_early_prefetch({}, retire_only=True)
+    assert "r" not in follower._prefetch_sessions
+    manager.admit(1)
+    assert not manager.leases
+
+
+@pytest.mark.parametrize("use_sync", [False, True])
+def test_unpublished_ticket_cancellation_does_not_queue_retirement(use_sync):
+    manager = _Manager(delay_admission=True)
+    connector = _connector(manager, scatter=Mock() if use_sync else None)
+    ticket = connector.start_prefetch_local("r", np.arange(16, dtype=np.int64))
+    connector.cancel_prefetch("r", ticket=ticket)
+    assert not getattr(connector, "_early_prefetch_retired", ())
+    manager.admit(1)
+    assert not manager.leases
+
+
+def test_stale_retirement_does_not_remove_reused_rid_ticket_or_held_get():
+    mailbox = _Mailbox()
+    leader = _connector(_Manager(delay_admission=True), scatter=Mock(side_effect=mailbox.leader))
+    follower = _connector(_Manager(), leader=False, scatter=Mock(side_effect=mailbox.follower))
+    ids = np.arange(16, dtype=np.int64)
+    ticket = leader.start_prefetch_local("r", ids)
+    leader.sync_early_prefetch({"entries": {"r": dict(ticket=ticket, token_ids=ids)}})
+    follower.sync_early_prefetch({})
+    follower.prefetch_async("r", ids)
+    follower._pending_lookups["r"] = 99
+    entry = follower._prefetch_sessions["r"]
+    admission = follower._prefetch_admissions["r"]
+    mailbox.leader({"entries": {}, "retired": (("r", ticket + 1),)},
+                   channel=FlexKVScatterChannel.EARLY_PREFETCH)
+    follower.sync_early_prefetch({})
+    assert follower._prefetch_sessions["r"] is entry
+    assert follower._prefetch_admissions["r"] is admission
+    assert follower._pending_lookups["r"] == 99
+    mailbox.leader({"entries": {}, "retired": (("r", ticket),)},
+                   channel=FlexKVScatterChannel.EARLY_PREFETCH)
+    follower.sync_early_prefetch({})
+    assert "r" not in follower._prefetch_sessions
+    assert "r" not in follower._prefetch_admissions
+    assert follower._pending_lookups["r"] == 99
+
+
+@pytest.mark.parametrize("identity", [("r", True), ("r", -1), ("", 0), ("r",), 0])
+def test_invalid_retired_identity_does_not_change_sessions(identity):
+    follower = _connector(_Manager(), leader=False, scatter=Mock())
+    entry = {"ticket": 0}
+    follower._prefetch_sessions["r"] = entry
+    follower._sync_ctx.scatter.return_value = {"entries": {}, "retired": (identity,)}
+    with pytest.raises(ValueError, match="invalid retired prefetch identity"):
+        follower.sync_early_prefetch({})
+    assert follower._prefetch_sessions["r"] is entry
+
+
+def _retired_ticket_gloo_worker(rank, path, world_size, use_shm):
+    from datetime import timedelta
+    import torch.distributed as dist
+    from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method="file://" + path, rank=rank,
+                            world_size=world_size, timeout=timedelta(seconds=30))
+    comm = None
+    try:
+        with patch.dict("os.environ", {"FLEXKV_LOCAL_LOOKUP": str(int(use_shm))}):
+            info = SimpleNamespace(
+                model_config=SimpleNamespace(pp_size=1, attn_tp_size=1, attn_cp_size=world_size),
+                pp_rank=0, attn_tp_rank=0, attn_cp_rank=rank, pp_size_per_node=1)
+            comm = FlexKVComm(info, rank, attn_cp_group=dist.group.WORLD,
+                             world_group=dist.group.WORLD)
+        assert (comm._lookup_channel is not None) == use_shm
+        manager = _Manager(delay_admission=True)
+        connector = _connector(manager, leader=rank == 0)
+        connector._sync_ctx = comm
+        connector._device_prefix_agreement = True
+        ids = np.arange(16, dtype=np.int64)
+        for _ in range(4):
+            ticket = connector.start_prefetch_local("r", ids) if rank == 0 else None
+            payload = ({"entries": {"r": dict(ticket=ticket, token_ids=ids)}}
+                       if rank == 0 else {})
+            result = connector.sync_early_prefetch(payload)
+            ticket = result["entries"]["r"]["ticket"]
+            assert connector.prefetch_async("r", ids) == ticket
+            comm.scatter({"task_id": 99, "hit": 0}, channel=FlexKVScatterChannel.LOOKUP)
+            connector.sync_early_prefetch({"entries": {}})
+            assert "r" in connector._prefetch_sessions
+            if rank == 0:
+                connector.cancel_prefetch("r", ticket=ticket)
+            connector.sync_early_prefetch({}, retire_only=True)
+            assert "r" not in connector._prefetch_sessions
+            assert connector.check_prefetch_progress("r") is True
+            assert connector.agree_device_prefix_match(4, None, 4, rid="r") == (4, None, 4)
+            if rank == 0:
+                manager.admit(len(manager.admissions))
+                assert not manager.leases
+        comm.barrier()
+    finally:
+        if comm is not None and comm._lookup_channel is not None:
+            comm._lookup_channel.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size,use_shm", [(2, False), (8, True)])
+def test_retired_ticket_progress_then_prefix_collective_real_gloo(tmp_path, world_size, use_shm):
+    torch.multiprocessing.spawn(_retired_ticket_gloo_worker,
+        args=(str(tmp_path / "retirement"), world_size, use_shm), nprocs=world_size, join=True)
 
 
 def test_tokenizer_object_release_never_clears_a_new_binding_or_source_lease():

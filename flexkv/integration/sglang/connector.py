@@ -3161,10 +3161,13 @@ class FlexKVConnector:
         return {rid: self.local_prefetch_snapshot(rid)
                 for rid in tuple(getattr(self, "_prefetch_sessions", {}))}
 
-    def sync_early_prefetch(self, payload):
+    def sync_early_prefetch(self, payload, *, retire_only=False):
         """One shared frame; only a newly synchronized ticket carries owned IDs."""
         previous = getattr(self, "_early_prefetch_sync_entries", {})
+        retired = ()
         if self.is_prefetch_leader:
+            if retire_only:
+                payload = {"entries": previous}
             if not isinstance(payload, dict) or not isinstance(payload.get("entries", {}), dict):
                 raise ValueError("early prefetch entries must be a RID dictionary")
             wire = dict(payload)
@@ -3187,6 +3190,8 @@ class FlexKVConnector:
                     item["token_ids"] = session["token_ids"]
                 wire_entries[rid] = item
             wire["entries"] = wire_entries
+            retired = tuple(getattr(self, "_early_prefetch_retired", ()))
+            wire["retired"] = retired
             for name in ("ready", "states", "wait"):
                 if isinstance(wire.get(name), dict):
                     wire[name] = {rid: value for rid, value in wire[name].items() if rid in wire_entries}
@@ -3199,6 +3204,23 @@ class FlexKVConnector:
         entries = wire.get("entries", {})
         if len(entries) > 1024:
             raise ValueError("early prefetch sync batch exceeds limit")
+        wire_retired = wire.get("retired", ())
+        if not isinstance(wire_retired, (tuple, list)):
+            raise ValueError("invalid retired prefetch identities")
+        for identity in wire_retired:
+            if (not isinstance(identity, (tuple, list)) or len(identity) != 2
+                    or not isinstance(identity[0], str) or not identity[0]
+                    or isinstance(identity[1], bool) or not isinstance(identity[1], int)
+                    or identity[1] < 0):
+                raise ValueError("invalid retired prefetch identity")
+        if not self.is_prefetch_leader:
+            for rid, ticket in wire_retired:
+                existing = self._prefetch_sessions.get(rid)
+                if existing is not None and existing["ticket"] == ticket:
+                    self._prefetch_sessions.pop(rid)
+                admission = getattr(self, "_prefetch_admissions", {}).get(rid)
+                if admission is not None and admission.ticket == ticket:
+                    self._prefetch_admissions.pop(rid)
         restored = {}
         for rid, record in entries.items():
             ticket = record["ticket"]
@@ -3254,6 +3276,9 @@ class FlexKVConnector:
                     self._prefetch_sessions.pop(rid)
                     getattr(self, "_prefetch_admissions", {}).pop(rid, None)
         self._early_prefetch_sync_entries = restored
+        self._early_prefetch_sync_active = True
+        if self.is_prefetch_leader:
+            getattr(self, "_early_prefetch_retired", set()).difference_update(retired)
         result = dict(wire)
         result["entries"] = restored
         return result
@@ -3778,10 +3803,15 @@ class FlexKVConnector:
         if rid in getattr(self, "_prepared_layerwise_loads", {}):
             self.release_pending(rid)
         self.release_prepared_cpu_prefix(rid)
-        getattr(self, "_prefetch_admissions", {}).pop(rid, None)
+        admission = getattr(self, "_prefetch_admissions", {}).pop(rid, None)
         self._drop_arrival_lookup(rid)
         if self._uses_queued_prefetch():
             entry = self._prefetch_sessions.pop(rid, None)
+            if (self._sync_ctx.is_sync_leader and self._sync_ctx.needs_sync
+                    and getattr(self, "_early_prefetch_sync_active", False)):
+                retired_ticket = entry["ticket"] if entry is not None else getattr(admission, "ticket", None)
+                if retired_ticket is not None:
+                    self.__dict__.setdefault("_early_prefetch_retired", set()).add((rid, retired_ticket))
             if entry is not None and self._sync_ctx.is_sync_leader:
                 self._retire_prefetch_admission(entry["admission"], entry["lookup"])
             self._release_prefetch_result(rid)
@@ -3941,6 +3971,8 @@ class FlexKVConnector:
         with self._prepared_lock():
             getattr(self, "_prepared_cpu_prefixes", {}).clear()
         self._early_prefetch_sync_entries = {}
+        self._early_prefetch_sync_active = False
+        getattr(self, "_early_prefetch_retired", set()).clear()
         self._drain_pending_store_batch()
         # A deferred batch holds registered transfers that the counter is
         # already waiting for. Launch it before the drain below, or the wait
