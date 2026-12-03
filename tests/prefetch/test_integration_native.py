@@ -342,7 +342,8 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         )
         before = time.monotonic()
         assert client.control("capabilities") == PrefetchCapabilities(
-            partial_swa_checkpoints=True, admission_observation=True
+            partial_swa_checkpoints=True, admission_observation=True,
+            storage_metrics_observation=True,
         )
         assert time.monotonic() - before < 2
         assert server._pending_waits and not legacy_responses
@@ -402,6 +403,25 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
             h
         ]
         assert snapshot.stop_reason in ("demand", "complete")
+        from flexkv.prefetch.types import PrefetchHandle
+
+        stale = PrefetchHandle("stale-epoch", 999)
+        for handles in ([h], [h, stale], [stale], []):
+            snapshots, metrics = manager.prefetch_control_async(
+                "progress", handles=handles, demand_handles=handles,
+                include_storage_metrics=True,
+            ).result(timeout=2)
+            assert set(snapshots) == set(handles)
+            assert "reserved_bytes" in metrics
+            if h in snapshots:
+                assert snapshots[h].storage_metrics is metrics
+            if stale in snapshots:
+                assert snapshots[stale].terminal and not snapshots[stale].lease_valid
+        assert isinstance(manager.progress_prefetch([h]), dict)
+        snapshots, metrics = manager.progress_prefetch([h], include_storage_metrics=True)
+        assert snapshots[h].storage_metrics is metrics
+        with pytest.raises(RuntimeError, match="another client"):
+            other.control("progress", handles=[h], include_storage_metrics=True)
         client.control("release", handle=h)
         client.control("release", handle=h)
         engine._runtime.call(lambda: setattr(engine._prefetch, "max_sessions", 1))
@@ -621,6 +641,7 @@ def test_progress_batches_admitted_requests_and_preserves_loaded_spans(engine):
     from test_coordinator import finish
 
     c = queued_connector(native_manager(engine))
+    c._storage_metrics_observation = c.kv_manager.prefetch_capabilities().storage_metrics_observation
     matches = [Future(), Future()]
     c.kv_manager.get_match_async = Mock(side_effect=matches)
     c.prefetch_async("a", np.arange(32), namespace=["a"])
@@ -638,9 +659,16 @@ def test_progress_batches_admitted_requests_and_preserves_loaded_spans(engine):
     assert c.check_prefetch_progress("a") is False
     future, entries = c._prefetch_progress_batch
     assert {entry["handle"] for entry in entries} == set(handles)
-    future.result(timeout=2)
+    snapshots, metrics = future.result(timeout=2)
+    assert all(snapshot.storage_metrics is metrics for snapshot in snapshots.values())
+    with pytest.raises(TypeError, match="read-only"):
+        metrics["reserved_bytes"] = 12345
+    assert c.kv_manager.progress_prefetch([], include_storage_metrics=True)[1] is metrics
     assert c.check_prefetch_progress("a") is True
     assert c.check_prefetch_progress("b") is True
+    assert c.get_recs_metrics() == metrics
+    assert isinstance(c.kv_manager.progress_prefetch([]), dict)
+    assert c.kv_manager.progress_prefetch([], include_storage_metrics=True)[0] == {}
     assert c.kv_manager.get_match_async.call_count == 2
     for match in matches:
         match.set_result((-1, np.zeros(32, dtype=np.bool_)))

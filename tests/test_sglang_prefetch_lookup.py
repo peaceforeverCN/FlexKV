@@ -1534,6 +1534,29 @@ def test_l3_cancel_and_reset_retire_replication_and_metrics_cache():
     assert connector._last_synced_prefetch_storage_metrics is None
 
 
+def test_global_progress_report_updates_pressure_even_when_snapshot_is_missing():
+    from unittest.mock import Mock
+
+    manager = _Manager(delay_admission=True, delay_progress=True)
+    control = Mock(wraps=manager.prefetch_control_async)
+    manager.prefetch_control_async = control
+    connector = _connector(manager)
+    connector._storage_metrics_observation = True
+    ids = np.arange(8, dtype=np.int64)
+    connector.prefetch_async("r", ids)
+    manager.admit(1)
+    connector._poll_queued_prefetch()
+    assert control.call_args.kwargs["include_storage_metrics"] is True
+    entry = connector._prefetch_sessions["r"]
+    entry["error"] = "retired"
+    manager.progress_batches[0][1].set_result(({}, {"scheduler_visible_bw_bps": 4e9, "reserved_bytes": 0, "stall_ewma": 0}))
+    connector._poll_queued_prefetch()
+    assert connector.get_recs_metrics()["reserved_bytes"] == 0
+    assert entry["progress"] is None
+    connector._poll_queued_prefetch()
+    assert len([c for c in control.call_args_list if c.args[0] == "progress"]) == 1
+
+
 def test_storage_metrics_delta_reuses_state_and_does_not_lose_follower_values():
     methods = {
         name: getattr(FlexKVConnector, name) for name in (

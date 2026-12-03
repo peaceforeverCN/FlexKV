@@ -1312,7 +1312,10 @@ class KVTaskEngine(KVTaskManager):
     def prefetch_capabilities(self) -> PrefetchCapabilities:
         if not hasattr(self, "_prefetch"):
             raise RuntimeError("chunked prefetch is not enabled")
-        return PrefetchCapabilities(partial_swa_checkpoints=True, admission_observation=True)
+        return PrefetchCapabilities(
+            partial_swa_checkpoints=True, admission_observation=True,
+            storage_metrics_observation=True,
+        )
 
     def _canonical_prepared_prefix(self, prefix, client_id):
         from flexkv.common.block import PreparedPrefix
@@ -1407,7 +1410,8 @@ class KVTaskEngine(KVTaskManager):
     @on_runtime
     def progress_prefetch(
         self, handles: Sequence[PrefetchHandle], demand_handles: Sequence[PrefetchHandle] = (),
-    ) -> Dict[PrefetchHandle, PrefetchSnapshot]:
+        include_storage_metrics: bool = False,
+    ):
         self.prefetch_capabilities()
         self._prefetch.demand(demand_handles)
         # Converge before snapshotting: a query that finished since the last
@@ -1415,6 +1419,8 @@ class KVTaskEngine(KVTaskManager):
         # another round trip plus a tick to learn its real outcome. Runs on the
         # runtime thread like tick(), so this adds no concurrency.
         self._prefetch.converge()
+        if include_storage_metrics:
+            return self._prefetch.progress_report(handles)
         return {h: self._prefetch.snapshot(h) for h in handles}
 
     @on_runtime

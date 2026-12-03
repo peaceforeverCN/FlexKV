@@ -25,6 +25,18 @@ from .types import (
 )
 
 
+class _StorageMetricsSnapshot(dict):
+    """Read-only owner state, serialized as a plain dict for older peers."""
+
+    def _readonly(self, *args, **kwargs):
+        raise TypeError("prefetch storage metrics snapshots are read-only")
+
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = _readonly
+
+    def __reduce__(self):
+        return dict, (dict(self),)
+
+
 @dataclass
 class ChunkRead:
     submitted_at: float
@@ -205,12 +217,16 @@ class PrefetchCoordinator:
                 scheduler_visible_bw_bps=metrics.scheduler_visible_bw_bps,
                 wasted_fetch_ratio=metrics.wasted_fetch_ratio,
             )
-            self._storage_metrics_snapshot = values
+            self._storage_metrics_snapshot = _StorageMetricsSnapshot(values)
             self._storage_metrics_key = key
         return self._storage_metrics_snapshot
 
     def storage_metrics(self):
         return dict(self._published_storage_metrics())
+
+    def progress_report(self, handles):
+        snapshots = {handle: self.snapshot(handle) for handle in handles}
+        return snapshots, self._published_storage_metrics()
 
     def tick(self):
         self._observe_stalls()

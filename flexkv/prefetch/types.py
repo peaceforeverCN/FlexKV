@@ -131,3 +131,4 @@ class PrefetchCapabilities:
     partial_dense: bool = True
     partial_swa_checkpoints: bool = False
     admission_observation: bool = False
+    storage_metrics_observation: bool = False

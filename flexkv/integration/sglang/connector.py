@@ -616,11 +616,12 @@ class FlexKVConnector:
                 configure_pause()
 
         if self._chunked_prefetch:
-            status = {"error": None, "admission_observation": False}
+            status = {"error": None, "admission_observation": False, "storage_metrics_observation": False}
             if self._sync_ctx.is_sync_leader:
                 try:
                     caps = self.kv_manager.prefetch_capabilities()
                     status["admission_observation"] = getattr(caps, "admission_observation", False)
+                    status["storage_metrics_observation"] = getattr(caps, "storage_metrics_observation", False)
                     if not caps.stop_and_drain or caps.protocol_version != 1:
                         raise RuntimeError("server lacks chunked prefetch stop/drain support")
                     if self._swa_kv_pool is not None and not caps.partial_swa_checkpoints:
@@ -632,6 +633,7 @@ class FlexKVConnector:
                     status, channel=FlexKVScatterChannel.PREFETCH_START
                 )
             self._admission_observation = status["admission_observation"]
+            self._storage_metrics_observation = status["storage_metrics_observation"]
             if status["error"]:
                 raise RuntimeError(status["error"])
 
@@ -3468,6 +3470,8 @@ class FlexKVConnector:
         # its prefetch lease. No scheduler dictionaries or collectives here.
         try:
             snapshots = progress.result()
+            if isinstance(snapshots, tuple):
+                snapshots = snapshots[0]
         except Exception as exc:
             for _, lookup in lookups:
                 lookup.future.set_exception(exc)
@@ -3570,12 +3574,17 @@ class FlexKVConnector:
                 return
             try:
                 snapshots = future.result()
+                report = isinstance(snapshots, tuple)
+                if report:
+                    snapshots, metrics = snapshots
+                    self._cache_prefetch_storage_metrics(metrics)
                 for entry in entries:
                     entry["progress"] = snapshots.get(entry["handle"])
                     self._record_prefetch_latencies(entry)
-                    self._cache_prefetch_storage_metrics(
-                        getattr(entry["progress"], "storage_metrics", None)
-                    )
+                    if not report:
+                        self._cache_prefetch_storage_metrics(
+                            getattr(entry["progress"], "storage_metrics", None)
+                        )
             except Exception as exc:
                 for entry in entries:
                     entry["error"] = str(exc)
@@ -3592,6 +3601,8 @@ class FlexKVConnector:
                     handles=handles,
                     demand_handles=[e["handle"] for e in entries if e["demand"]],
                 )
+                if getattr(self, "_storage_metrics_observation", False):
+                    kwargs["include_storage_metrics"] = True
             else:
                 kwargs = dict(task_ids=handles)
             lookups = []

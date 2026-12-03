@@ -97,6 +97,39 @@ def finish(coordinator, chunk, success=None):
     coordinator.on_completion(completion)
 
 
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("capacity", [False, True])
+def test_foreground_pressure_bounds_plan_attempts_and_preserves_rotation(queued, capacity):
+    from queue import Queue
+    from unittest.mock import Mock
+
+    c, b, clock, first = setup()
+    handles = [first, c.start(list(range(20))), c.start(list(range(20)))]
+    runtime = NS(_callers_waiting=0 if queued else 1, commands=Queue())
+    if queued:
+        runtime.commands.put(object())
+    b.engine = NS(_runtime=runtime)
+    b.capacity = capacity
+    reserve = Mock(wraps=b.reserve)
+    b.reserve = reserve
+    c.tick()
+    assert c._yielded_to_caller
+    assert reserve.call_count == 1
+    assert list(c.sessions) == handles[1:] + handles[:1]
+    c.tick()
+    assert reserve.call_count == 2
+    assert list(c.sessions) == handles[2:] + handles[:2]
+    runtime._callers_waiting = 0
+    if queued:
+        runtime.commands.get_nowait()
+    b.capacity = True
+    c.start(list(range(20)))
+    c.start(list(range(20)))
+    c.tick()
+    assert not c._yielded_to_caller
+    assert reserve.call_count > 3
+
+
 def test_wakeup_tracks_active_work_then_result_expiry():
     c, b, clock, h = setup()
     assert c.next_wakeup(0.002) == 0.002
@@ -753,6 +786,67 @@ def test_storage_read_completion_stops_active_stall_observation():
     assert c.snapshot(h).outcome == "complete"
 
 
+def test_active_stall_counter_decreases_once_at_completion():
+    c, b, clock, h = setup()
+    b.target = 4
+    c.tick()
+    clock.now = 2
+    c.converge()
+    assert c.storage_metrics()["stalled_chunks"] == 1
+    finish(c, b.sent[0])
+    assert c.storage_metrics()["stalled_chunks"] == 0
+    c.converge()
+    assert c.storage_metrics()["stalled_chunks"] == 0
+    c.tick()
+    assert c.storage_metrics()["stalled_chunks"] == 0
+    assert c.storage_metrics()["stall_ewma"] > 0
+
+
+def test_progress_report_has_fresh_global_metrics_without_live_handles():
+    c, b, clock, h = setup()
+    c.reserved_bytes = 42
+    snapshots, metrics = c.progress_report([h])
+    assert snapshots[h].storage_metrics is metrics
+    assert metrics["reserved_bytes"] == 42
+    c.release(h)
+    c.reserved_bytes = 0
+    snapshots, metrics = c.progress_report([])
+    assert snapshots == {}
+    assert metrics["reserved_bytes"] == 0
+    snapshots, metrics = c.progress_report([h])
+    assert not snapshots[h].lease_valid
+    assert metrics["reserved_bytes"] == 0
+
+
+def test_shared_storage_metrics_reject_mutation_and_pickle_as_legacy_dict():
+    import pickle
+
+    c, _, _, handle = setup()
+    c.reserved_bytes = 42
+    snapshots, metrics = c.progress_report([handle])
+    for mutate in (
+        lambda: metrics.__setitem__("reserved_bytes", 12345),
+        lambda: metrics.__delitem__("reserved_bytes"),
+        lambda: metrics.update(reserved_bytes=12345),
+        lambda: metrics.clear(),
+        lambda: metrics.pop("reserved_bytes"),
+        lambda: metrics.popitem(),
+        lambda: metrics.setdefault("unknown", 1),
+        lambda: metrics.__ior__({"reserved_bytes": 12345}),
+    ):
+        with pytest.raises(TypeError, match="read-only"):
+            mutate()
+        assert c.progress_report([])[1] is metrics
+        assert metrics["reserved_bytes"] == 42
+    restored_snapshots, restored_metrics = pickle.loads(pickle.dumps((snapshots, metrics)))
+    assert type(restored_metrics) is dict
+    assert restored_snapshots[handle].storage_metrics is restored_metrics
+    restored_metrics["reserved_bytes"] = 12345
+    independent = c.storage_metrics()
+    independent["reserved_bytes"] = 12345
+    assert c.progress_report([])[1]["reserved_bytes"] == 42
+
+
 def test_storage_partial_bytes_do_not_prorate_fixed_swa_snapshot():
     for published, expected_bytes, swa_results in (
         (2, 16, None), (4, 42, None), (4, 32, (False,)), (4, 42, (True,)),
@@ -807,3 +901,53 @@ def test_storage_snapshots_reuse_one_published_state_until_values_change():
     external = c.storage_metrics()
     external["reserved_bytes"] = 99
     assert c.snapshot(h).storage_metrics["reserved_bytes"] == 42
+
+
+def test_owner_progress_protocol_preserves_legacy_and_exposes_global_report():
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    path = root / "flexkv/kvtask.py"
+    cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and any(isinstance(m, ast.FunctionDef) and m.name == "progress_prefetch" for m in n.body))
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "progress_prefetch")
+    method.decorator_list = []
+    namespace = {}
+    module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
+    c, b, clock, h = setup()
+    owner = NS(_prefetch=c, prefetch_capabilities=lambda: None)
+    legacy = namespace["progress_prefetch"](owner, [h])
+    assert isinstance(legacy, dict) and h in legacy
+    report = namespace["progress_prefetch"](owner, [h], include_storage_metrics=True)
+    assert isinstance(report, tuple) and report[0][h].storage_metrics is report[1]
+    c.reserved_bytes = 0
+    assert namespace["progress_prefetch"](owner, [], include_storage_metrics=True)[1]["reserved_bytes"] == 0
+
+
+def test_server_global_report_keeps_handle_ownership_and_stale_tombstones():
+    import ast
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    path = Path(__file__).resolve().parents[2] / "flexkv/server/server.py"
+    cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and any(isinstance(m, ast.FunctionDef) and m.name == "_dispatch_control" for m in n.body))
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_dispatch_control")
+    assignment = next(n for n in method.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "stale" for t in n.targets))
+    start = method.body.index(assignment)
+    end = next(i for i, n in enumerate(method.body[start:], start) if isinstance(n, ast.If) and any(isinstance(x, ast.Attribute) and x.attr == "progress_prefetch" for x in ast.walk(n)))
+    body = method.body[start:end + 1]
+    args = ast.arguments(posonlyargs=[], args=[ast.arg(arg=n) for n in ("self", "req", "action", "payload", "engine")], kwonlyargs=[], kw_defaults=[], defaults=[])
+    wrapper = ast.FunctionDef(name="dispatch", args=args, body=body, decorator_list=[])
+    namespace = {}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(path), "exec"), namespace)
+    owner = NS(_prefetch_clients={"live": 1, "other": 2}, _log_stale_prefetch_handle=Mock(), _expired_prefetch_snapshot=lambda h: NS(lease_valid=False))
+    engine = NS(progress_prefetch=Mock(return_value=({"live": NS(lease_valid=True)}, {"reserved_bytes": 0})))
+    payload = {"handles": ["live", "expired"], "include_storage_metrics": True}
+    result = namespace["dispatch"](owner, NS(dp_client_id=1), "progress", payload, engine)
+    assert result[1]["reserved_bytes"] == 0
+    assert not result[0]["expired"].lease_valid
+    assert engine.progress_prefetch.call_args.kwargs["handles"] == ["live"]
+    with pytest.raises(ValueError, match="another client"):
+        namespace["dispatch"](owner, NS(dp_client_id=1), "progress", {"handles": ["other"], "include_storage_metrics": True}, engine)
+    assert engine.progress_prefetch.call_count == 1

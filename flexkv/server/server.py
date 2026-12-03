@@ -963,9 +963,10 @@ class KVServer:
                           if key in ("handles", "demand_handles") else value)
                     for key, value in payload.items()
                 }
-            snapshots = engine.progress_prefetch(**payload)
+            result = engine.progress_prefetch(**payload)
+            snapshots = result[0] if payload.get("include_storage_metrics") else result
             snapshots.update((h, self._expired_prefetch_snapshot(h)) for h in stale)
-            return snapshots
+            return result
         if action == "stop":
             if stale:
                 return self._expired_prefetch_snapshot(payload["handle"])

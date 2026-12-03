@@ -654,10 +654,12 @@ class KVManager:
 
     def progress_prefetch(
         self, handles: Sequence[PrefetchHandle], demand_handles: Sequence[PrefetchHandle] = (),
-    ) -> Dict[PrefetchHandle, PrefetchSnapshot]:
+        include_storage_metrics: bool = False,
+    ) -> Union[Dict[PrefetchHandle, PrefetchSnapshot], Tuple[Dict[PrefetchHandle, PrefetchSnapshot], Dict]]:
+        kwargs = {"include_storage_metrics": True} if include_storage_metrics else {}
         if self.server_client_mode:
-            return self.dp_client.control("progress", handles=handles, demand_handles=demand_handles)
-        return self.kv_task_engine.progress_prefetch(handles, demand_handles)
+            return self.dp_client.control("progress", handles=handles, demand_handles=demand_handles, **kwargs)
+        return self.kv_task_engine.progress_prefetch(handles, demand_handles, **kwargs)
 
     def poll_prefetch(
         self, handles: Sequence[PrefetchHandle]

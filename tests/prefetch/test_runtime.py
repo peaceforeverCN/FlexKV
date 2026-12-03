@@ -897,3 +897,78 @@ def test_bootstrap_native_manager_adopts_same_query_and_canonical_prefix(
         engine._runtime.stop()
         engine._runtime = None
         backend.shutdown()
+
+
+@pytest.mark.parametrize("server_client", [False, True], ids=["native", "server"])
+@pytest.mark.parametrize("include_metrics", [None, False, True])
+def test_progress_storage_report_crosses_manager_and_real_owner_thread(
+    server_client, include_metrics, monkeypatch,
+):
+    import pickle
+    from unittest.mock import Mock
+
+    pytest.importorskip("flexkv.c_ext")
+    from flexkv.kvmanager import KVManager
+    from flexkv.kvtask import KVTaskEngine
+    from flexkv.prefetch.coordinator import PrefetchCoordinator
+    from flexkv.server.request import ControlRequest
+    from flexkv.server.server import KVServer
+
+    monkeypatch.setenv("FLEXKV_INLINE_RUNTIME_CALL", "0")
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.transfer_handles = []
+    engine._update_tasks = lambda timeout: None
+    engine._reap_completed_tasks = lambda: None
+    engine._next_runtime_wakeup = lambda poll_s: None
+    engine._prefetch = PrefetchCoordinator(NS())
+    observed_threads = []
+    converge = engine._prefetch.converge
+
+    def observe():
+        observed_threads.append(threading.get_ident())
+        return converge()
+
+    engine._prefetch.converge = observe
+    engine._runtime = TaskRuntime(engine)
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode, manager.dp_client_id = server_client, 7
+    manager.kv_task_engine = engine
+    if server_client:
+        server = KVServer.__new__(KVServer)
+        server.kv_task_engine = engine
+        server.client_manager = NS(client_dict={7: object()})
+        server._prefetch_clients, server._prefetch_endpoints = {}, {}
+        server._control_store_tasks = {}
+        endpoint = "ipc:///tmp/flexkv-control-" + "a" * 32
+        reply = Mock()
+        server._control_replies = {(7, endpoint): reply}
+
+        def control(action, **payload):
+            request = pickle.loads(pickle.dumps(ControlRequest(7, endpoint, action, payload)))
+            server._handle_control(request)
+            response = pickle.loads(pickle.dumps(reply.send_pyobj.call_args.args[0]))
+            assert response.error is None
+            future = Future()
+            future.set_result(response.result)
+            return future
+
+        manager.dp_client = NS(control_async=control)
+    payload = {"handles": [], "demand_handles": []}
+    if include_metrics is not None:
+        payload["include_storage_metrics"] = include_metrics
+    engine._runtime.start()
+    try:
+        engine._runtime.call(setattr, engine._prefetch, "reserved_bytes", 42)
+        first = manager.prefetch_control_async("progress", **payload).result(timeout=2)
+        engine._runtime.call(setattr, engine._prefetch, "reserved_bytes", 0)
+        second = manager.prefetch_control_async("progress", **payload).result(timeout=2)
+        if include_metrics:
+            assert first[0] == second[0] == {}
+            assert first[1]["reserved_bytes"] == 42
+            assert second[1]["reserved_bytes"] == 0
+        else:
+            assert first == second == {}
+        assert observed_threads == [engine._runtime.thread.ident] * 2
+    finally:
+        engine._runtime.stop()
+        engine._runtime = None
