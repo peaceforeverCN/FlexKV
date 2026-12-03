@@ -2382,11 +2382,14 @@ class FlexKVConnector:
                         raise ValueError("store sidebands must be equal-length CPU int64 vectors")
                 n = len(tokens) // self.page_size * self.page_size
                 owned = store.get("owned_cpu_snapshot", False)
-                prepared.append((slots[:n] if owned else slots[:n].clone(),
-                                 None if swa is None else swa[:n] if owned else swa[:n].clone(), n))
+                cpu_slots = slots[:n] if owned else slots[:n].clone()
+                cpu_swa = (
+                    None if swa is None else swa[:n] if owned else swa[:n].clone()
+                )
+                prepared.append((cpu_slots, cpu_swa, n))
                 from flexkv.common.block import as_immutable_int64_tokens
                 snapshots.append(dict(store, token_ids=as_immutable_int64_tokens(tokens)[:n],
-                                      kv_indices=prepared[-1][0], swa_indices=prepared[-1][1],
+                                      kv_indices=cpu_slots, swa_indices=cpu_swa,
                                       namespace=None if store.get("namespace") is None else list(store["namespace"])))
                 contexts.append(self._new_op_context(
                     "store", rid, store.get("sglang_req_id", _SGLANG_REQ_ID_UNSET),

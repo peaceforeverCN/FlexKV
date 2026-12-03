@@ -405,7 +405,8 @@ class MooncakeChunkPlanner:
             usable = matched
             if context.swa_aware:
                 usable = (
-                    checkpoints[-1] // self.block_size if checkpoints else start_block
+                    checkpoints[len(checkpoints) - 1] // self.block_size
+                    if checkpoints else start_block
                 )
             self._publish_query(context, sequence, usable, checkpoints)
             if count != len(keys):
