@@ -12,7 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Python RadixTreeIndex with node-mounted SWA (mirror of csrc/radix_tree.cpp).
+"""Python RadixTreeIndex with independent SWA and Mamba node sidecars.
+
+Mamba checkpoints use their own slots, pins, LRU and free list with the same
+internal-node/tombstone/leaf eviction policy. Full node deletion releases both
+sidecars, and cascade cleanup stops at either live sidecar or any resource pin.
 
 SWA (sliding-window-attention) KV snapshots are mounted directly on the Full-KV
 radix nodes (hicache / sglang swa_radix_cache.py style) rather than living in a
@@ -60,6 +64,9 @@ class MatchResult:
     # reusable trailing-SWA prefix (one forward pass, no backtracking).
     last_swa_node: Optional['RadixNode'] = None
     swa_hit_blocks: int = 0
+    # Independent checkpoint resource; never aliases the SWA match.
+    last_mamba_node: Optional['RadixNode'] = None
+    mamba_hit_blocks: int = 0
 
     def __post_init__(self) -> None:
         assert self.physical_blocks.ndim == 1
@@ -92,6 +99,25 @@ class RadixNode:
     swa_lru_next: Optional['RadixNode'] = None
     on_swa_lru: bool = False
 
+    # Mamba checkpoints have their own slot, pins and intrusive LRU.
+    mamba_host_slot: int = -1
+    mamba_tombstone: bool = True
+    mamba_lock_ref: int = 0
+    mamba_last_access_time: float = 0.0
+    mamba_lru_prev: Optional['RadixNode'] = None
+    mamba_lru_next: Optional['RadixNode'] = None
+    on_mamba_lru: bool = False
+
+    def has_mamba(self) -> bool:
+        return not self.mamba_tombstone and self.mamba_host_slot >= 0
+
+    def inc_mamba_lock_ref(self) -> None:
+        self.mamba_lock_ref += 1
+
+    def dec_mamba_lock_ref(self) -> None:
+        assert self.mamba_lock_ref > 0
+        self.mamba_lock_ref -= 1
+
     def __post_init__(self) -> None:
         assert self.block_hashes.ndim == 1
         assert self.physical_blocks.ndim == 1
@@ -123,7 +149,7 @@ class RadixNode:
         # SWA is locked (I3: swa_lock_ref>0 implies it must stay). Nodes are only
         # mounted once their data is written, so every node in the tree is
         # readable.
-        return self.lock_cnt > 0 or self.swa_lock_ref > 0
+        return self.lock_cnt > 0 or self.swa_lock_ref > 0 or self.mamba_lock_ref > 0
 
     def has_swa(self) -> bool:
         """True iff this node carries a live (non-tombstone) SWA slot."""
@@ -249,6 +275,29 @@ class RadixTreeIndex:
         # ancestors. evict_swa() needs no gate (it only runs when SWA is enabled).
         self._swa_enabled: bool = False
 
+        # ===== Mamba-only LRU (intrusive doubly-linked list w/ sentinels) =====
+        # head side = MRU, tail side = LRU. Nodes carrying a live Mamba slot are on
+        # this list; Mamba-only eviction walks from the tail. Independent of the
+        # Full-KV leaf_nodes / eviction so Mamba can be reclaimed without touching
+        # Full KV (multi-turn dialogue: evict interior-prefix Mamba first).
+        self._mamba_lru_head = RadixNode(block_hashes=np.array([], dtype=np.int64),
+                                       physical_blocks=np.array([], dtype=np.int64),
+                                       lock_cnt=0, grace_time=0.0)
+        self._mamba_lru_tail = RadixNode(block_hashes=np.array([], dtype=np.int64),
+                                       physical_blocks=np.array([], dtype=np.int64),
+                                       lock_cnt=0, grace_time=0.0)
+        self._mamba_lru_head.mamba_lru_next = self._mamba_lru_tail
+        self._mamba_lru_tail.mamba_lru_prev = self._mamba_lru_head
+        # Mamba slots freed by structural changes (split / merge / evict / evict_mamba),
+        # drained by the cache engine to return them to the Mamba host pool.
+        self._freed_mamba_slots: List[int] = []
+        # True once any Mamba slot has been mounted (set from set_mamba). Gates the I2
+        # tombstone-leaf cascade in the always-running full-KV evict(): a node's
+        # mamba_tombstone DEFAULTS to True, so in a non-Mamba deployment EVERY leaf is
+        # a tombstone and an unconditional cascade would over-evict valid
+        # ancestors. evict_mamba() needs no gate (it only runs when Mamba is enabled).
+        self._mamba_enabled: bool = False
+
     def reset(self) -> None:
         self.root_node = RadixNode(block_hashes=np.array([], dtype=np.int64),
                                    physical_blocks=np.array([], dtype=np.int64),
@@ -258,6 +307,9 @@ class RadixTreeIndex:
         self._swa_lru_head.swa_lru_next = self._swa_lru_tail
         self._swa_lru_tail.swa_lru_prev = self._swa_lru_head
         self._freed_swa_slots.clear()
+        self._mamba_lru_head.mamba_lru_next = self._mamba_lru_tail
+        self._mamba_lru_tail.mamba_lru_prev = self._mamba_lru_head
+        self._freed_mamba_slots.clear()
         # keep _swa_enabled sticky across reset (mirrors C++: the pool geometry /
         # SWA usage is a deployment property, not per-tree-generation state)
 
@@ -313,6 +365,53 @@ class RadixTreeIndex:
         self._freed_swa_slots = []
         return out
 
+    def _mamba_lru_add_mru(self, node: RadixNode) -> None:
+        """Insert (or move) ``node`` at the MRU side (right after head)."""
+        if node.on_mamba_lru:
+            self._mamba_lru_remove(node)
+        nxt = self._mamba_lru_head.mamba_lru_next
+        node.mamba_lru_prev = self._mamba_lru_head
+        node.mamba_lru_next = nxt
+        self._mamba_lru_head.mamba_lru_next = node
+        nxt.mamba_lru_prev = node
+        node.on_mamba_lru = True
+
+    def _mamba_lru_remove(self, node: RadixNode) -> None:
+        if not node.on_mamba_lru:
+            return
+        node.mamba_lru_prev.mamba_lru_next = node.mamba_lru_next
+        node.mamba_lru_next.mamba_lru_prev = node.mamba_lru_prev
+        node.mamba_lru_prev = None
+        node.mamba_lru_next = None
+        node.on_mamba_lru = False
+
+    def _mamba_lru_get_lru_unlocked(self) -> Optional[RadixNode]:
+        """Least-recently-used Mamba node with mamba_lock_ref == 0 (not just leaves)."""
+        x = self._mamba_lru_tail.mamba_lru_prev
+        while x is not self._mamba_lru_head and x.mamba_lock_ref > 0:
+            x = x.mamba_lru_prev
+        return x if x is not self._mamba_lru_head else None
+
+    def record_freed_mamba_slot(self, node: RadixNode) -> None:
+        """Release a node's Mamba slot (if any) and clear its Mamba state.
+
+        Called from every path that deletes or invalidates a node's trailing
+        page (split / merge / evict / evict_mamba) so the slot is never leaked and
+        the Mamba-subset-of-Full invariant (I1) holds. The slot is buffered in
+        ``_freed_mamba_slots`` for the cache engine to drain back to the host pool.
+        """
+        if node.mamba_host_slot >= 0:
+            self._freed_mamba_slots.append(node.mamba_host_slot)
+        node.mamba_host_slot = -1
+        node.mamba_tombstone = True
+        self._mamba_lru_remove(node)
+
+    def drain_freed_mamba_slots(self) -> List[int]:
+        """Return and clear Mamba slots freed since the last call (engine → pool)."""
+        out = self._freed_mamba_slots
+        self._freed_mamba_slots = []
+        return out
+
     def split_node(self, node: RadixNode, prefix_length: int) -> Optional[RadixNode]:
         """Split ``node`` after ``prefix_length`` blocks; return the PREFIX node.
 
@@ -361,6 +460,36 @@ class RadixTreeIndex:
         node.swa_last_access_time = time.time()
         self._swa_lru_add_mru(node)  # remove+reinsert = move to MRU (idempotent)
 
+    def set_mamba(self, node: RadixNode, slot: int) -> None:
+        """Mount an Mamba slot on ``node``'s trailing page (store side).
+
+        The caller guarantees ``node`` is the node whose LAST page is the target
+        window (split first if not — see insert / I0). A different existing slot
+        must be explicitly unmounted first; remounting the same slot refreshes
+        Mamba-LRU recency.
+        """
+        assert node is not self.root_node
+        assert node.mamba_host_slot < 0 or node.mamba_host_slot == slot
+        node.mamba_host_slot = slot
+        node.mamba_tombstone = False
+        node.mamba_last_access_time = time.time()
+        self._mamba_lru_add_mru(node)
+        self._mamba_enabled = True  # arm the I2 cascade in full-KV evict()
+
+    def promote_mamba(self, node: RadixNode) -> None:
+        """Refresh a node's Mamba recency on read-hit: splice it to the Mamba-LRU MRU.
+
+        Mamba recency lives in the LRU *list position* (evict_mamba walks the linked
+        list via _mamba_lru_get_lru_unlocked and never reads mamba_last_access_time),
+        so a hit that only bumped the timestamp would NOT survive eviction — we
+        must actually move the node to MRU. Mirror of set_mamba's LRU touch, minus
+        the mount. No-op for root or a node with no live Mamba (a tombstone is not
+        on the Mamba-LRU; re-adding it would corrupt the list)."""
+        if node is self.root_node or not node.has_mamba():
+            return
+        node.mamba_last_access_time = time.time()
+        self._mamba_lru_add_mru(node)  # remove+reinsert = move to MRU (idempotent)
+
     def merge_child(self, node: RadixNode) -> None:
         """Merge ``node``'s only child into it, moving SWA to follow the child.
 
@@ -371,8 +500,15 @@ class RadixTreeIndex:
         """
         assert node.num_children() == 1
         child = list(node.children.values())[0]
+        if node.in_use() or child.in_use():
+            raise RuntimeError("Cannot merge a node with pinned Full or sidecar state")
+        assert child.is_leaf()
         child_slot = child.swa_host_slot
+        self.leaf_nodes.pop(child.head_hash(), None)
         node.merge_child()  # block-level merge + children.clear()
+        child.parent = None
+        if not node.is_root():
+            self.leaf_nodes[node.head_hash()] = node
         # SWA handoff (I0): release parent's own (now-stale) SWA, then move the
         # child's SWA onto the merged node.
         self.record_freed_swa_slot(node)          # frees parent's old slot (if any)
@@ -386,6 +522,20 @@ class RadixTreeIndex:
                 # root can't carry SWA; free it rather than leak.
                 self._freed_swa_slots.append(child_slot)
 
+        child_slot = child.mamba_host_slot
+        # Mamba handoff (I0): release parent's own (now-stale) Mamba, then move the
+        # child's Mamba onto the merged node.
+        self.record_freed_mamba_slot(node)          # frees parent's old slot (if any)
+        if child_slot >= 0:
+            self._mamba_lru_remove(child)           # detach the doomed child
+            child.mamba_host_slot = -1
+            child.mamba_tombstone = True
+            if node is not self.root_node:
+                self.set_mamba(node, child_slot)    # remount on the merged node
+            else:
+                # root can't carry Mamba; free it rather than leak.
+                self._freed_mamba_slots.append(child_slot)
+
     def match_prefix(self,
                     sequence: SequenceMeta,
                     update_cache_info: bool = True) -> MatchResult:
@@ -397,6 +547,8 @@ class RadixTreeIndex:
         # SWA: deepest fully-matched node carrying a live SWA slot.
         last_swa_node: Optional[RadixNode] = None
         swa_hit_blocks = 0
+        last_mamba_node = None
+        mamba_hit_blocks = 0
         while prefix_blocks_num < sequence.num_blocks:
             if update_cache_info:
                 now = time.time()
@@ -418,6 +570,9 @@ class RadixTreeIndex:
                 if current_node.has_swa():
                     last_swa_node = current_node
                     swa_hit_blocks = prefix_blocks_num
+                if current_node.has_mamba():
+                    last_mamba_node = current_node
+                    mamba_hit_blocks = prefix_blocks_num
                 physical_blocks = np.concatenate([physical_blocks, current_node.physical_blocks])
                 current_node = current_node.children[child_hash]
             else:
@@ -442,6 +597,9 @@ class RadixTreeIndex:
                 if matched_length == current_node.size() and current_node.has_swa():
                     last_swa_node = current_node
                     swa_hit_blocks = prefix_blocks_num
+                if matched_length == current_node.size() and current_node.has_mamba():
+                    last_mamba_node = current_node
+                    mamba_hit_blocks = prefix_blocks_num
                 break
         # Read-hit heat update: on a real match (update_cache_info=True), promote
         # the matched SWA node to its SWA-LRU MRU — the SWA peer of the per-node
@@ -451,12 +609,16 @@ class RadixTreeIndex:
         # A probe (update_cache_info=False) must NOT touch the SWA-LRU.
         if update_cache_info and last_swa_node is not None:
             self.promote_swa(last_swa_node)
+        if update_cache_info and last_mamba_node is not None:
+            self.promote_mamba(last_mamba_node)
         return MatchResult(num_matched_blocks=prefix_blocks_num,
                            last_node=current_node,
                            last_node_matched_length=last_node_matched_length,
                            physical_blocks=physical_blocks,
                            last_swa_node=last_swa_node,
-                           swa_hit_blocks=swa_hit_blocks)
+                           swa_hit_blocks=swa_hit_blocks,
+                           last_mamba_node=last_mamba_node,
+                           mamba_hit_blocks=mamba_hit_blocks)
 
     def num_matched_blocks(self,
                     sequence: SequenceMeta) -> int:
@@ -596,6 +758,7 @@ class RadixTreeIndex:
                 # SWA: node survives but its trailing page changed, so its old
                 # window no longer covers the last page — release it (I1).
                 self.record_freed_swa_slot(node)
+                self.record_freed_mamba_slot(node)
             else:
                 parent = node.parent
                 assert parent is not None  # node is not root
@@ -605,10 +768,11 @@ class RadixTreeIndex:
                 _block_hashes = node.block_hashes
                 # SWA: node is deleted; release its slot so it is not leaked (I1).
                 self.record_freed_swa_slot(node)
+                self.record_freed_mamba_slot(node)
                 node.parent = None
                 if parent.is_leaf() and not parent.is_root():
                     self.leaf_nodes[parent.head_hash()] = parent
-                if self._swa_enabled:
+                if self._swa_enabled or self._mamba_enabled:
                     # I2: a parent that just became a tombstone leaf (Full but no
                     # SWA, not locked) is meaningless — cascade-delete it and its
                     # tombstone ancestors. Their blocks append beyond num_evicted.
@@ -656,12 +820,13 @@ class RadixTreeIndex:
                 # Internal node: drop SWA only, keep Full KV.
                 self.record_freed_swa_slot(x)
                 num_swa_freed += 1
-            elif x.lock_cnt > 0:
+            elif x.lock_cnt > 0 or x.mamba_lock_ref > 0:
                 # Leaf whose Full is still locked: drop SWA only.
                 self.record_freed_swa_slot(x)
                 num_swa_freed += 1
             else:
-                # Leaf, Full unlocked: delete the whole node (Full + SWA).
+                # Leaf, all resources unlocked: atomically delete both sidecars.
+                self.record_freed_mamba_slot(x)
                 self.record_freed_swa_slot(x)
                 num_swa_freed += 1
                 parent = x.parent
@@ -680,6 +845,61 @@ class RadixTreeIndex:
                     evicted_full_blocks = np.concatenate([evicted_full_blocks, freed_full])
         return evicted_full_blocks, num_swa_freed
 
+    def evict_mamba(self, num_mamba_evicted: int) -> Tuple[np.ndarray, int]:
+        """Mamba-only eviction, watermark-driven, WITHOUT touching Full-KV where
+        possible. Uses the same internal/tombstone/leaf policy as evict_swa.
+
+        Walks the Mamba-LRU from the least-recently-used end (any node, not just
+        leaves) and frees Mamba slots until ``num_mamba_evicted`` are reclaimed:
+
+        * internal node: free the Mamba slot + tombstone it; Full KV is KEPT (this
+          is the multi-turn optimization — interior-prefix Mamba is dropped first).
+        * leaf with Full locked: free the Mamba slot + tombstone it; the leaf stays
+          alive because its Full KV is still referenced.
+        * leaf without Full lock: a leaf that would lose its Mamba is meaningless
+          (I2), so delete the whole node (Full + Mamba) and iteratively delete any
+          resulting tombstone leaves.
+
+        Freed Mamba slots are buffered in ``_freed_mamba_slots`` (drain to the pool).
+        Returns ``(evicted_full_blocks, num_mamba_freed)`` — the full physical
+        blocks freed by leaf/tombstone deletions (to recycle into the mempool).
+        """
+        evicted_full_blocks = np.array([], dtype=np.int64)
+        num_mamba_freed = 0
+        while num_mamba_freed < num_mamba_evicted:
+            x = self._mamba_lru_get_lru_unlocked()
+            if x is None:
+                break
+            assert x.has_mamba(), "node on Mamba-LRU must carry a live Mamba slot"
+            if not x.is_leaf():
+                # Internal node: drop Mamba only, keep Full KV.
+                self.record_freed_mamba_slot(x)
+                num_mamba_freed += 1
+            elif x.lock_cnt > 0 or x.swa_lock_ref > 0:
+                # Leaf whose Full is still locked: drop Mamba only.
+                self.record_freed_mamba_slot(x)
+                num_mamba_freed += 1
+            else:
+                # Leaf, all resources unlocked: atomically delete both sidecars.
+                self.record_freed_swa_slot(x)
+                self.record_freed_mamba_slot(x)
+                num_mamba_freed += 1
+                parent = x.parent
+                assert parent is not None
+                parent.children.pop(x.head_hash())
+                self.leaf_nodes.pop(x.head_hash(), None)
+                evicted_full_blocks = np.concatenate([evicted_full_blocks, x.physical_blocks])
+                x.parent = None
+                if parent.is_leaf() and not parent.is_root():
+                    self.leaf_nodes[parent.head_hash()] = parent
+                # Cascade: a parent that just became a tombstone leaf is
+                # meaningless (I2) — delete it and continue up.
+                freed_full, _freed_hashes, _survivor = \
+                    self._iteratively_delete_tombstone_leaf(parent)
+                if freed_full.size:
+                    evicted_full_blocks = np.concatenate([evicted_full_blocks, freed_full])
+        return evicted_full_blocks, num_mamba_freed
+
     def _iteratively_delete_tombstone_leaf(
             self, node: RadixNode) -> Tuple[np.ndarray, np.ndarray, Optional[RadixNode]]:
         """Delete ``node`` and its ancestors while they are tombstone leaves with
@@ -690,13 +910,14 @@ class RadixTreeIndex:
         freed = np.array([], dtype=np.int64)
         freed_hashes = np.array([], dtype=np.int64)
         while (node is not None and not node.is_root() and node.is_leaf()
-               and node.swa_tombstone and node.lock_cnt == 0):
+               and not node.has_swa() and not node.has_mamba() and not node.in_use()):
             parent = node.parent
             assert parent is not None
             parent.children.pop(node.head_hash(), None)
             self.leaf_nodes.pop(node.head_hash(), None)
             # tombstone node has no SWA slot, but call for uniformity / LRU safety
             self.record_freed_swa_slot(node)
+            self.record_freed_mamba_slot(node)
             freed = np.concatenate([freed, node.physical_blocks])
             freed_hashes = np.concatenate([freed_hashes, node.block_hashes])
             node.parent = None
@@ -825,6 +1046,17 @@ class RadixTreeIndex:
         while queue:
             node = queue.pop(0)
             if node.has_swa():
+                total += 1
+            queue.extend(node.children.values())
+        return total
+
+    def total_mamba_slots(self) -> int:
+        """Number of live Mamba slots mounted across the tree (for accounting/tests)."""
+        total = 0
+        queue = [self.root_node]
+        while queue:
+            node = queue.pop(0)
+            if node.has_mamba():
                 total += 1
             queue.extend(node.children.values())
         return total

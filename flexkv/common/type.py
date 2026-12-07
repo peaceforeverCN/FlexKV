@@ -45,6 +45,8 @@ class MatchResultAccel:
     # matched path.
     last_swa_node: Optional['CRadixNode'] = None
     swa_hit_blocks: int = 0
+    last_mamba_node: Optional['CRadixNode'] = None
+    mamba_hit_blocks: int = 0
 
     def __post_init__(self) -> None:
         assert self.physical_blocks.ndim == 1

@@ -150,6 +150,10 @@ void CRadixNode::merge_child() {
 
   assert(get_num_children() == 1);
   assert(child->is_leaf());
+  if ((!index->is_root(this) && in_use()) || child->in_use() ||
+      get_swa_lock_ref() > 0 || get_mamba_lock_ref() > 0) {
+    throw std::runtime_error("Cannot merge a node with pinned Full or sidecar state");
+  }
 
   block_hashes.insert(block_hashes.end(), child->get_block_hashes().cbegin(),
                       child->get_block_hashes().cend());
@@ -196,9 +200,26 @@ void CRadixNode::merge_child() {
     }
   }
 
+  index->record_freed_mamba_slot(this); // release parent's old Mamba (if any)
+  int child_mamba_slot = child->get_mamba_host_slot();
+  if (child_mamba_slot != -1) {
+    index->mamba_lru_remove(child); // detach child from Mamba-LRU
+    child->set_mamba_host_slot(-1); // child no longer owns it
+    child->set_mamba_tombstone(true);
+    if (!index->is_root(this)) {
+      index->set_mamba(this, child_mamba_slot); // remount on the merged node
+    } else {
+      // root cannot carry Mamba; free the slot rather than leak it.
+      index->buffer_freed_mamba_slot(child_mamba_slot);
+    }
+  }
+
   child->clear_parent();
   index->remove_leaf(child);
   index->remove_node(child);
+  if (!index->is_root(this) && !get_leaf_state()) {
+    index->add_leaf(this);
+  }
 }
 
 std::pair<std::deque<int64_t> *, std::deque<HashType> *>
@@ -410,6 +431,7 @@ CRadixTreeIndex::detach_leaf_collect(CRadixNode *node,
   }
   // SWA: node is being deleted; release its slot if any so it is not leaked.
   record_freed_swa_slot(node);
+  record_freed_mamba_slot(node);
   node->clear_parent();
   remove_leaf(node);
   remove_node(node);
@@ -428,7 +450,7 @@ CRadixNode *CRadixTreeIndex::cascade_delete_tombstone_leaves(
     add_leaf(parent);
   }
   while (parent != nullptr && !is_root(parent) && parent->is_leaf() &&
-         parent->get_swa_tombstone() && parent->get_lock_cnt() == 0) {
+         !parent->has_swa() && !parent->has_mamba() && !parent->in_use()) {
     CRadixNode *grandparent = parent->get_parent();
     parent = detach_leaf_collect(parent, out_blocks, out_hashes);
     parent = grandparent;
@@ -492,11 +514,12 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
       // on it no longer covers the full range. Release the slot. (No cascade:
       // the node still has children / is not deleted.)
       record_freed_swa_slot(node);
+      record_freed_mamba_slot(node);
     } else {
       has_evicted += node->size();
       auto parent = detach_leaf_collect(node, freed_blocks, &freed_hashes);
 
-      if (swa_enabled_) {
+      if (swa_enabled_ || mamba_enabled_) {
         // I2: a parent that just became a tombstone leaf (Full but no SWA, not
         // locked) is meaningless — cascade-delete it and its tombstone
         // ancestors. Their blocks append beyond num_evicted.
@@ -560,7 +583,7 @@ int CRadixTreeIndex::evict_swa(torch::Tensor &evicted_full_blocks,
       // Internal node: drop SWA only, keep Full KV.
       record_freed_swa_slot(x); // also unlinks from SWA-LRU
       num_swa_freed++;
-    } else if (x->get_lock_cnt() > 0) {
+    } else if (x->get_lock_cnt() > 0 || x->get_mamba_lock_ref() > 0) {
       // Leaf whose Full is still locked: drop SWA only.
       record_freed_swa_slot(x);
       num_swa_freed++;
@@ -586,6 +609,49 @@ int CRadixTreeIndex::evict_swa(torch::Tensor &evicted_full_blocks,
     FLEXKV_CACHE_EVICT();
   }
   return num_swa_freed;
+}
+
+int CRadixTreeIndex::evict_mamba(torch::Tensor &evicted_full_blocks,
+                               int num_mamba_evicted) {
+  std::vector<int64_t> freed_full;
+  int num_mamba_freed = 0;
+
+  while (num_mamba_freed < num_mamba_evicted) {
+    CRadixNode *x = mamba_lru_get_lru_unlocked();
+    if (x == nullptr) {
+      break;
+    }
+    assert(x->has_mamba()); // nodes on the Mamba-LRU always carry a live slot
+    if (!x->is_leaf()) {
+      // Internal node: drop Mamba only, keep Full KV.
+      record_freed_mamba_slot(x); // also unlinks from Mamba-LRU
+      num_mamba_freed++;
+    } else if (x->get_lock_cnt() > 0 || x->get_swa_lock_ref() > 0) {
+      // Leaf whose Full is still locked: drop Mamba only.
+      record_freed_mamba_slot(x);
+      num_mamba_freed++;
+    } else {
+      // Leaf, Full unlocked: delete the whole node (Full + Mamba), then cascade
+      // the resulting tombstone leaves (I2) via the shared helper.
+      num_mamba_freed++;
+      CRadixNode *parent = detach_leaf_collect(x, freed_full, nullptr);
+      cascade_delete_tombstone_leaves(parent, freed_full, nullptr);
+    }
+  }
+
+  // Publish the freed full blocks into the (resized) output tensor.
+  int n = static_cast<int>(freed_full.size());
+  evicted_full_blocks.resize_({n});
+  if (n > 0) {
+    auto *out = evicted_full_blocks.data_ptr<int64_t>();
+    for (int i = 0; i < n; ++i) {
+      out[i] = freed_full[i];
+    }
+  }
+  if (num_mamba_freed > 0) {
+    FLEXKV_CACHE_EVICT();
+  }
+  return num_mamba_freed;
 }
 
 // ===== dual lock (full + swa), tree-level walk (design §7) =================
@@ -643,6 +709,8 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
   // SWA (node-mount): deepest fully-matched node carrying a live SWA slot.
   CRadixNode *last_swa_node = nullptr;
   int swa_hit_blocks = 0;
+  CRadixNode *last_mamba_node = nullptr;
+  int mamba_hit_blocks = 0;
   auto physical_blocks_tensor =
       torch::empty({num_blocks}, torch::dtype(torch::kInt64));
   auto *pb_out = physical_blocks_tensor.data_ptr<int64_t>();
@@ -685,6 +753,10 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
         last_swa_node = current_node;
         swa_hit_blocks = prefix_blocks_num;
       }
+      if (matched_length == current_node->size() && current_node->has_mamba()) {
+        last_mamba_node = current_node;
+        mamba_hit_blocks = prefix_blocks_num;
+      }
       break;
     }
 
@@ -702,6 +774,10 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
       if (current_node->has_swa()) {
         last_swa_node = current_node;
         swa_hit_blocks = prefix_blocks_num;
+      }
+      if (current_node->has_mamba()) {
+        last_mamba_node = current_node;
+        mamba_hit_blocks = prefix_blocks_num;
       }
       auto &pbs = current_node->get_physical_blocks();
       for (auto pb : pbs) {
@@ -746,6 +822,10 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
         last_swa_node = current_node;
         swa_hit_blocks = prefix_blocks_num;
       }
+      if (matched_length == current_node->size() && current_node->has_mamba()) {
+        last_mamba_node = current_node;
+        mamba_hit_blocks = prefix_blocks_num;
+      }
       break;
     }
   }
@@ -781,9 +861,13 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
   if (update_cache_info && last_swa_node != nullptr) {
     promote_swa(last_swa_node);
   }
+  if (update_cache_info && last_mamba_node != nullptr) {
+    promote_mamba(last_mamba_node);
+  }
   return std::make_shared<CMatchResult>(
       prefix_blocks_num, last_node_matched_length, current_node,
-      physical_blocks, empty_uint32, last_swa_node, swa_hit_blocks);
+      physical_blocks, empty_uint32, last_swa_node, swa_hit_blocks,
+      last_mamba_node, mamba_hit_blocks);
 }
 
 

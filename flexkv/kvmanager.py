@@ -148,6 +148,8 @@ class KVManager:
                 model_config=model_config,
                 dp_client_id=dp_client_id,
                 swa_enabled=bool(cache_config.swa is not None and cache_config.swa.enabled),
+                mamba_enabled=bool(getattr(cache_config, "mamba", None)
+                                   and cache_config.mamba.enabled),
             )
         else:
             # In non-server_client_mode, create RedisMeta here and pass to KVTaskEngine
@@ -283,6 +285,7 @@ class KVManager:
                   swa_aware: bool = False,
                   prepared_prefix=None,
                   count_only: bool = False,
+                  mamba_aware: bool = False,
                   ) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -300,6 +303,7 @@ class KVManager:
             task_id, mask = self.dp_client.get_match(
                 token_ids, token_mask, cpu_only=cpu_only, namespace=namespace,
                 swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}),
                 **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             )
@@ -311,6 +315,7 @@ class KVManager:
                 dp_client_id=self.dp_client_id,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}),
                 **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             )
@@ -341,7 +346,8 @@ class KVManager:
                         token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
                         cpu_only: bool = False,
                         namespace: Optional[List[str]] = None,
-                        swa_aware: bool = False, prepared_prefix=None, count_only=False) -> Future:
+                        swa_aware: bool = False, prepared_prefix=None, count_only=False,
+                        mamba_aware: bool = False) -> Future:
         """Reserve an ordinary held GET on the existing state owner.
 
         Inputs must remain immutable until completion. Consume the eventual
@@ -358,6 +364,7 @@ class KVManager:
                 return self.dp_client.get_match_async(
                     token_ids, token_mask, cpu_only=cpu_only,
                     namespace=namespace, swa_aware=swa_aware,
+                    **({"mamba_aware": True} if mamba_aware else {}),
                     **({"count_only": True} if count_only else {}),
                     **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
                 )
@@ -367,6 +374,8 @@ class KVManager:
                 namespace=namespace, swa_aware=swa_aware,
                 dp_client_id=self.dp_client_id,
             )
+            if mamba_aware:
+                kwargs["mamba_aware"] = True
             if prepared_prefix is not None:
                 kwargs["prepared_prefix"] = prepared_prefix
             if count_only:
@@ -414,6 +423,7 @@ class KVManager:
                   token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
                   namespace: Optional[List[str]] = None,
                   compact_result: bool = False,
+                  mamba_aware: bool = False,
                   ) -> Tuple[int, np.ndarray]:
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
@@ -421,6 +431,8 @@ class KVManager:
             token_mask = token_mask.numpy()
         page = getattr(getattr(self, "cache_config", None), "tokens_per_block", None)
         lookup = {"compact_result": True} if compact_result else {}
+        if mamba_aware:
+            lookup["mamba_aware"] = True
         if os.getenv("FLEXKV_PREHASH_PUT", "1") != "0" and type(page) is int and page > 0:
             from flexkv.common.block import prepare_put_requests
             request = prepare_put_requests([dict(token_ids=token_ids, namespace=namespace)], page)[0]
@@ -700,7 +712,8 @@ class KVManager:
                as_batch: bool = False,
                layerwise_transfer: bool = False,
                counter_id: int = 0,
-               confirm_launch: bool = False) -> List[int]:
+               confirm_launch: bool = False,
+               mamba_slot_mappings=None) -> List[int]:
         if isinstance(task_ids, int):
             task_ids = [task_ids]
         if not isinstance(slot_mappings, List):
@@ -716,11 +729,20 @@ class KVManager:
                 sm.numpy() if isinstance(sm, torch.Tensor) else sm
                 for sm in swa_slot_mappings
             ]
+        if mamba_slot_mappings is not None:
+            if not isinstance(mamba_slot_mappings, list):
+                mamba_slot_mappings = [mamba_slot_mappings]
+            mamba_slot_mappings = [
+                sm.numpy() if isinstance(sm, torch.Tensor) else sm
+                for sm in mamba_slot_mappings
+            ]
         if self.server_client_mode:
             return self.dp_client.launch_tasks(
                 task_ids=task_ids,
                 slot_mappings=slot_mappings,
                 swa_slot_mappings=swa_slot_mappings,
+                **({"mamba_slot_mappings": mamba_slot_mappings}
+                   if mamba_slot_mappings is not None else {}),
                 as_batch=as_batch,
                 layerwise_transfer=layerwise_transfer,
                 counter_id=counter_id,
@@ -731,6 +753,8 @@ class KVManager:
                 task_ids,
                 slot_mappings,
                 swa_slot_mappings=swa_slot_mappings,
+                **({"mamba_slot_mappings": mamba_slot_mappings}
+                   if mamba_slot_mappings is not None else {}),
                 as_batch=as_batch,
                 layerwise_transfer=layerwise_transfer,
                 counter_id=counter_id,
@@ -745,6 +769,7 @@ class KVManager:
         ] = None,
         layerwise_transfer: bool = False,
         counter_id: int = 0,
+        mamba_slot_mappings=None,
     ) -> Future[List[int]]:
         """Enqueue launch on the existing owner, including from its callbacks.
 
@@ -777,6 +802,13 @@ class KVManager:
                 layerwise_transfer=layerwise_transfer,
                 counter_id=counter_id,
             )
+            if mamba_slot_mappings is not None:
+                if not isinstance(mamba_slot_mappings, list):
+                    mamba_slot_mappings = [mamba_slot_mappings]
+                kwargs["mamba_slot_mappings"] = [
+                    sm.numpy() if isinstance(sm, torch.Tensor) else sm
+                    for sm in mamba_slot_mappings
+                ]
             if self.server_client_mode:
                 return self.dp_client.launch_tasks_async(**kwargs)
             engine = self.kv_task_engine

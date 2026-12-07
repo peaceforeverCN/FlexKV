@@ -4,10 +4,11 @@ mooncake_store_keys.py
 Single source of truth for Mooncake-store key suffixes used across the
 FlexKV ↔ mooncake-store integration.
 
-Two pool kinds are defined:
+Pool namespaces are independent:
 
-* ``KV``  – full KV-cache blocks (default FlexKV traffic).
-* ``SWA`` – sliding-window attention snapshot (one tail block per window).
+* ``KV``    – full KV-cache blocks (default FlexKV traffic).
+* ``SWA``   – sliding-window attention snapshot (one tail block per window).
+* ``MAMBA`` – complete recurrent checkpoint at an exact prefix boundary.
 
 Indexer data is stored inside the KV block payload, not as a separate key.
 """
@@ -21,6 +22,7 @@ from typing import Union
 class PoolKind(str, Enum):
     KV = "FlexKV"
     SWA = "FlexKV_swa"
+    MAMBA = "FlexKV_mamba"
 
 
 def build_key(

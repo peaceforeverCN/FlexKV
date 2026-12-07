@@ -83,7 +83,8 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
                  compressor: Optional[CompressionStrategy] = None,
                  layer_groups: Optional[List[LayerGroupSpec]] = None,
                  backend: Optional[StorageBackend] = None,
-                 tp_group_size: int = 1):
+                 tp_group_size: int = 1,
+                 force_multi_group: bool = False):
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
         self._pin_op_buffer()
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
@@ -109,8 +110,16 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
         # region; that must not flip SSD into whole-block blob I/O.
         if getattr(cpu_kv_layout, "layer_groups", None) is not None:
             layer_groups = cpu_kv_layout.layer_groups
-        self.has_multi_group = is_multi_group(
+        self.has_multi_group = force_multi_group or is_multi_group(
             layer_groups, cpu_kv_layout.num_layer)
+        # Mamba is byte-packed even when a single state group spans all layers.
+        # The default keeps uniform Recsys/Full identity-group behavior intact.
+        if force_multi_group and (
+                not layer_groups or dtype != torch.uint8
+                or cpu_kv_layout.type != KVCacheLayoutType.BLOCKFIRST
+                or ssd_kv_layout.type != KVCacheLayoutType.BLOCKFIRST
+                or cpu_kv_layout.get_block_stride() != ssd_kv_layout.get_block_stride()):
+            raise ValueError("Opaque SSD snapshots require matching byte-packed BLOCKFIRST layouts")
         # Identity groups stay on the GPU register but must not disable
         # uniform chunk/layer strides. Opaque packing is has_multi_group.
         if not self.has_multi_group:
