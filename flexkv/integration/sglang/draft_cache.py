@@ -94,7 +94,8 @@ class DraftCachePlan:
     fingerprint: str
 
 
-def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size, target_groups, is_dsv4, identity):
+def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size, target_groups, is_dsv4, identity,
+                           draft_layer_start=None):
     """Build a PP1 plan for MLA and DeepSeek split pools with shared slot maps.
 
     Request rings and unified/fused arenas have different lifetimes. They are
@@ -116,7 +117,9 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
             raise ValueError("Draft caches require nonempty target SWA buffers")
         swa.append(target_group)
     modes = []
-    tail = target_layers
+    tail = target_layers if draft_layer_start is None else draft_layer_start
+    if any(layer_id >= tail for group in full for layer_id in group["layer_ids"]):
+        raise ValueError("Draft layer IDs overlap the target layer namespace")
     for index, pool in enumerate(draft_pools):
         count = int(pool.layer_num)
         if count <= 0:
@@ -155,6 +158,8 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
                 raise ValueError("Draft SWA does not cover the target allocator's physical page space")
             modes.append(_append(swa, candidate))
         else:
+            if int(getattr(pool, "page_size", page_size)) != page_size:
+                raise ValueError("Draft and target KV must use the same physical page size")
             buffers = getattr(pool, "kv_buffer", None)
             if buffers is None:
                 raise NotImplementedError("FlexKV draft support currently requires MLA or DeepSeek split pools")
@@ -212,21 +217,31 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
     return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint)
 
 
-def standard_target_groups(pool, page_size, target_layers, indexer_group=None):
+def standard_target_groups(pool, page_size, target_layers, indexer_group=None, *, target_layer_ids=None):
     if getattr(pool, "layer_shard_enabled", False):
         raise NotImplementedError("Layer-sharded target caches require an owner-aware layer-split registration")
     buffers = getattr(pool, "kv_buffer", None)
     if buffers is None:
         raise NotImplementedError("FlexKV draft target must use MLA or DeepSeek split pools")
-    groups = [_group("kv", _paged_rows(buffers, page_size, "target KV"), range(target_layers), page_size)]
+    ids = list(range(target_layers) if target_layer_ids is None else target_layer_ids)
+    if len(ids) != target_layers or len(set(ids)) != target_layers or any(i < 0 for i in ids):
+        raise ValueError("Invalid target attention layer IDs")
+    groups = [_group("kv", _paged_rows(buffers, page_size, "target KV"), ids, page_size)]
     indexers = (
         list(indexer_group.buffers)
         if indexer_group is not None
         else list(getattr(pool, "index_k_with_scale_buffer", None) or [])
     )
     if indexers:
-        layer_ids = indexer_group.layer_indices if indexer_group is not None else range(target_layers)
-        skip = getattr(pool, "skip_topk_layers", None) if indexer_group is None else None
+        if indexer_group is not None:
+            local_ids = indexer_group.layer_indices
+            if any(i < 0 or i >= target_layers for i in local_ids):
+                raise ValueError("Invalid target Index-K layer IDs")
+            layer_ids = [ids[i] for i in local_ids]
+            skip = None
+        else:
+            layer_ids = ids
+            skip = getattr(pool, "skip_topk_layers", None)
         indexer = _indexer_group("indexer", indexers, layer_ids, page_size, skip)
         if indexer is not None:
             groups.append(indexer)

@@ -87,6 +87,28 @@ def test_sidecar_cannot_use_a_smaller_physical_slot_space():
     assert plan(mla(2), mla(1, pages=8)).modes == ["sidecar"]
 
 
+def test_hybrid_target_keeps_sparse_layer_ids_and_groups_heterogeneous_draft():
+    target, draft = mla(3), mla(1, torch.bfloat16, pages=8)
+    target_index = NS(buffers=[torch.zeros(4, 8, dtype=torch.uint8)], layer_indices=[2])
+    draft.index_k_with_scale_buffer = [torch.ones(8, 16, dtype=torch.uint8)]
+    groups = module.standard_target_groups(target, 4, 3, target_index, target_layer_ids=[3, 7, 11])
+    result = module.build_draft_cache_plan(
+        target_pool=target, draft_pools=(draft,), target_layers=3, page_size=4,
+        target_groups=groups, is_dsv4=False, identity={}, draft_layer_start=45,
+    )
+    assert result.modes == ["sidecar", "sidecar"]
+    assert [group["layer_ids"] for group in result.full_groups] == [[3, 7, 11], [11], [45], [45]]
+    assert result.transfer_layers == 46
+    assert not result.swa_groups
+
+
+def test_draft_cannot_reinterpret_shared_page_ids():
+    target, draft = mla(2), mla(1)
+    draft.page_size = 2
+    with pytest.raises(ValueError, match="same physical page size"):
+        plan(target, draft)
+
+
 @pytest.mark.parametrize("draft_dtype,mode", [(torch.uint8, "packed"), (torch.bfloat16, "sidecar")])
 def test_deepseek_swa_keeps_three_draft_layers_with_target_mapping(draft_dtype, mode):
     mapping = torch.arange(16)
