@@ -909,6 +909,96 @@ def test_layout_fingerprint_includes_mamba_num_kv_heads():
     )
     assert build_layout_fingerprint(m_cfg, c1) != build_layout_fingerprint(m_cfg, c2)
 
+    m_kvd1 = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    m_kvd2 = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=2, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    assert build_layout_fingerprint(m_kvd1, c1) != build_layout_fingerprint(m_kvd2, c1)
+
+
+def test_launch_pp_stage_load_h2d_submit_exception_fails_queued_tasks():
+    """If submit_batch raises after L3 staging succeeds, queued child tasks must become FAILED, not stay RUNNING."""
+    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.model_config = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=2, dp_size=1, nnodes=1,
+    )
+    engine.cache_config = CacheConfig(enable_cpu=True, tokens_per_block=64, num_cpu_blocks=16)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    engine._task_id_counter = 50
+    engine._gen_task_id = lambda: setattr(engine, "_task_id_counter", engine._task_id_counter + 1) or engine._task_id_counter
+
+    class _FakeCE:
+        @staticmethod
+        def slot_mapping_to_block_ids(sm, tpb):
+            return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
+
+    call_count = {"n": 0}
+    staging_graphs = []
+
+    class _FlakyTH:
+        @staticmethod
+        def submit_batch(graphs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                staging_graphs.extend(graphs)
+            else:
+                raise RuntimeError("IPC pipe broken")
+
+        @staticmethod
+        def shutdown():
+            pass
+
+    engine.cache_engine = _FakeCE()
+    engine.transfer_handles = [_FlakyTH()]
+
+    parent_graph = TransferOpGraph.create_empty_graph()
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([10], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+        mooncake_store_block_hashes=np.array([888], dtype=np.int64),
+    ))
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.H2D,
+        src_block_ids=np.array([10], dtype=np.int64),
+        dst_block_ids=np.array([-1], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+    ))
+    pin_releases = []
+    parent = KVTask(
+        task_id=8, task_type=TaskType.GET, task_end_op_id=-1,
+        task_end_op_finished=False, status=TaskStatus.UNREADY,
+        token_ids=np.zeros(64, dtype=np.int64),
+        slot_mapping=np.arange(64, dtype=np.int64),
+        token_mask=None, graph=parent_graph,
+        return_mask=np.ones(64, dtype=np.bool_),
+        callback=lambda: pin_releases.append("released"),
+        op_callback_dict={},
+    )
+    engine.tasks[8] = parent
+
+    st0 = engine.launch_pp_stage_load(8, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([1]))
+    st1 = engine.launch_pp_stage_load(8, pp_rank=1, slot_mapping=np.arange(64, 128, dtype=np.int64), mamba_slot_mapping=np.array([2]))
+
+    staging_tid = engine.graph_to_task[staging_graphs[0].graph_id]
+    engine.tasks[staging_tid].callback()
+
+    assert engine.tasks[st0].status == TaskStatus.FAILED
+    assert engine.tasks[st1].status == TaskStatus.FAILED
+    assert parent.status == TaskStatus.FAILED
+    assert parent.request_returned is True
+    assert pin_releases == ["released"]
+
+
 
 def test_mooncake_store_backend_and_cache_engine_wire_layout_version():
     """MooncakeStoreBackend and MooncakeStoreCacheEngine must both include cache_config.mooncake_store_layout_version."""

@@ -30,6 +30,7 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
     """Deterministic short fingerprint isolating model/PP/layer-group/Mamba layouts."""
     parts = [
         f"L={getattr(model_config, 'num_layers', 0)}",
+        f"kvd={getattr(model_config, 'kv_dim', 1)}",
         f"pp={getattr(model_config, 'pp_size', 1)}",
         f"tp={getattr(model_config, 'tp_size', 1)}",
         f"dt={getattr(model_config, 'dtype', '')}",

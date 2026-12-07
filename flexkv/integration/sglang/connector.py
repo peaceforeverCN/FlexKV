@@ -2722,14 +2722,20 @@ class FlexKVConnector:
                     if skipped:
                         self.kv_manager.cancel(skipped)
                     if task_ids:
-                        batch.launch_started = True
-                        self.kv_manager.launch(
-                            task_ids=task_ids, slot_mappings=mappings,
-                            swa_slot_mappings=swa_mappings, as_batch=False,
-                            layerwise_transfer=False, confirm_launch=True,
-                            **({"mamba_slot_mappings": [batch.stores[i]["mamba_slot_mapping"] for i in active_positions]}
-                               if self.has_mamba else {}),
-                        )
+                        if self._uses_pp_stage_mapping():
+                            for tid, sm, i in zip(task_ids, mappings, active_positions):
+                                self._report_pp_stage_mapping(
+                                    tid, sm, batch.stores[i]["mamba_slot_mapping"]
+                                )
+                        else:
+                            batch.launch_started = True
+                            self.kv_manager.launch(
+                                task_ids=task_ids, slot_mappings=mappings,
+                                swa_slot_mappings=swa_mappings, as_batch=False,
+                                layerwise_transfer=False, confirm_launch=True,
+                                **({"mamba_slot_mappings": [batch.stores[i]["mamba_slot_mapping"] for i in active_positions]}
+                                   if self.has_mamba else {}),
+                            )
                         for i in active_positions:
                             starts[i]["active"] = True
             except Exception as exc:
@@ -5152,11 +5158,26 @@ class FlexKVConnector:
             self._pp_stage_reply_addr = reply_addr
         return push, pull, reply_addr
 
+    def _recv_pp_stage_reply(self, pull: Any, timeout_s: float, op_name: str) -> Any:
+        timeout_ms = max(1, int(float(timeout_s) * 1000))
+        if pull.poll(timeout_ms) == 0:
+            try:
+                pull.close(linger=0)
+            except Exception:
+                pass
+            self._pp_stage_reply_zmq = None
+            raise TimeoutError(
+                f"PP stage RPC '{op_name}' timed out after {timeout_s:.1f}s "
+                f"(pp_rank={self.rank_info.pp_rank})"
+            )
+        return pull.recv_pyobj()
+
     def _launch_pp_stage_load(
         self,
         task_id: int,
         slot_mapping: Any,
         mamba_slot_mapping: Optional[Any] = None,
+        timeout: float = 30.0,
     ) -> int:
         from flexkv.server.request import LaunchPPStageLoadRequest
 
@@ -5174,7 +5195,7 @@ class FlexKVConnector:
             mamba_slot_mapping=msm_np,
             reply_addr=reply_addr,
         ))
-        resp = pull.recv_pyobj()
+        resp = self._recv_pp_stage_reply(pull, timeout, "launch_pp_stage_load")
         if resp.error_msg:
             raise RuntimeError(f"PP stage load launch failed: {resp.error_msg}")
         return int(resp.task_id)
@@ -5190,7 +5211,7 @@ class FlexKVConnector:
             completely=True,
             reply_addr=reply_addr,
         ))
-        resp = pull.recv_pyobj()
+        resp = self._recv_pp_stage_reply(pull, max(float(timeout) + 5.0, 35.0), "wait_pp_stage_load")
         if resp.error_msg:
             raise RuntimeError(f"PP stage load wait failed: {resp.error_msg}")
         return resp.status or {}

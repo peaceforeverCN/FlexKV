@@ -68,6 +68,28 @@ class PPStageMappingCoordinator:
         self._on_abort = on_abort
         self._lock = threading.Lock()
         self._entries: Dict[int, Dict[str, Any]] = {}
+        self._max_completed_entries: int = 4096
+
+    def _prune_terminal_locked(self) -> None:
+        if len(self._entries) <= self._max_completed_entries:
+            return
+        now = time.monotonic()
+        stale = [
+            tid for tid, e in self._entries.items()
+            if e["status"] in ("launched", "aborted")
+            and (now - e.get("done_ts", 0.0) > 300.0)
+        ]
+        for tid in stale:
+            self._entries.pop(tid, None)
+        if len(self._entries) > self._max_completed_entries:
+            terminal = sorted(
+                (e.get("done_ts", 0.0), tid)
+                for tid, e in self._entries.items()
+                if e["status"] in ("launched", "aborted")
+            )
+            excess = len(self._entries) - self._max_completed_entries
+            for _, tid in terminal[:excess]:
+                self._entries.pop(tid, None)
 
     def report(
         self,
@@ -101,7 +123,11 @@ class PPStageMappingCoordinator:
                 reason = error or f"pp_rank={pp_rank} failed stage mapping allocation"
                 entry["status"] = "aborted"
                 entry["error"] = reason
+                entry["done_ts"] = time.monotonic()
+                entry["full"].clear()
+                entry["mamba"].clear()
                 fire_abort = (task_id, reason)
+                self._prune_terminal_locked()
             else:
                 if slot_mapping is None:
                     raise ValueError(f"pp_rank={pp_rank} reported non-failed without slot_mapping")
@@ -117,14 +143,22 @@ class PPStageMappingCoordinator:
                         )
                         entry["status"] = "aborted"
                         entry["error"] = reason
+                        entry["done_ts"] = time.monotonic()
+                        entry["full"].clear()
+                        entry["mamba"].clear()
                         fire_abort = (task_id, reason)
+                        self._prune_terminal_locked()
                     else:
                         entry["status"] = "launched"
+                        entry["done_ts"] = time.monotonic()
                         fire_ready = (
                             task_id,
                             dict(entry["full"]),
                             dict(entry["mamba"]) if has_mamba else None,
                         )
+                        entry["full"].clear()
+                        entry["mamba"].clear()
+                        self._prune_terminal_locked()
             result = entry["status"]
         if fire_abort is not None:
             self._on_abort(*fire_abort)
@@ -2278,6 +2312,12 @@ class KVTaskEngine(KVTaskManager):
                     cb = parent.callback
                     parent.callback = None
                     invoke_op_callback(cb)
+                parent.request_returned = True
+                if parent.graph is not None:
+                    self.graph_to_task.pop(parent.graph.graph_id, None)
+                parent.shed_heavy_resources()
+                if hasattr(self, "_terminal_tasks"):
+                    self._terminal_tasks[parent_task_id] = time.monotonic()
 
         remaining = getattr(parent, "_pp_stage_remaining", None)
         if remaining is None:
@@ -2366,8 +2406,24 @@ class KVTaskEngine(KVTaskManager):
                 parent._pp_waiting_stage_loads = []
                 graphs_to_submit = [g for _, g, _ in waiting]
                 if graphs_to_submit:
-                    for transfer_handle in self.transfer_handles:
-                        transfer_handle.submit_batch(graphs_to_submit)
+                    try:
+                        for transfer_handle in self.transfer_handles:
+                            transfer_handle.submit_batch(graphs_to_submit)
+                    except Exception as exc:
+                        flexkv_logger.error(
+                            f"[FlexKV-PP-Load] parent_task={parent_task_id} H2D submit_batch failed: {exc}",
+                            exc_info=True,
+                        )
+                        parent._pp_staging_state = "failed"
+                        parent._pp_stage_aborted = True
+                        parent._pp_stage_failed = True
+                        if not getattr(parent, "_pp_stage_abort_reason", None):
+                            parent._pp_stage_abort_reason = f"H2D submit failed: {exc}"
+                        for pending_child, pending_graph, pending_done in waiting:
+                            self.graph_to_task.pop(pending_graph.graph_id, None)
+                            pending_child.status = TaskStatus.FAILED
+                            pending_child.transfer_failed = True
+                            pending_done()
                 _maybe_finalize_parent()
 
             staging_task = KVTask(
@@ -2485,8 +2541,17 @@ class KVTaskEngine(KVTaskManager):
             child_task.transfer_failed = True
             _on_stage_done()
         else:
-            for transfer_handle in self.transfer_handles:
-                transfer_handle.submit_batch([stage_graph])
+            try:
+                for transfer_handle in self.transfer_handles:
+                    transfer_handle.submit_batch([stage_graph])
+            except Exception as exc:
+                self.graph_to_task.pop(stage_graph.graph_id, None)
+                child_task.status = TaskStatus.FAILED
+                child_task.transfer_failed = True
+                if not getattr(parent, "_pp_stage_abort_reason", None):
+                    parent._pp_stage_abort_reason = f"pp_rank={pp_rank} H2D submit failed: {exc}"
+                _on_stage_abort()
+                raise
         return child_task_id
 
     @on_runtime
