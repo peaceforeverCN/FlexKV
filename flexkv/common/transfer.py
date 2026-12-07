@@ -238,7 +238,8 @@ class TransferOp:
     # the resident lane free of the staged lane's dependencies -- merging the
     # two would put the whole batch back behind the slowest SSD read.
     src_is_staged: bool = False
-    # Block content hashes for mooncake-store key-based addressing (main KV).
+    # Content hashes for Mooncake key addressing in the op's pool namespace:
+    # Full KV blocks, or checkpoint tail hashes for PoolId.MAMBA.
     mooncake_store_block_hashes: Optional[np.ndarray] = None
     # Tail-hash list for SWA mooncake REMOTE2H/H2REMOTE (one entry per SWA slot).
     mooncake_store_swa_block_hashes: Optional[List[str]] = None
@@ -470,7 +471,21 @@ class TransferOpGraph:
 
     def set_gpu_blocks(self,
                        gpu_blocks: np.ndarray,
-                       swa_gpu_blocks: Optional[np.ndarray] = None) -> None:
+                       swa_gpu_blocks: Optional[np.ndarray] = None,
+                       mamba_gpu_slots: Optional[np.ndarray] = None) -> None:
+        mamba_ops = [self._op_map[i] for i in self._gpu_transfer_op_id
+                     if self._op_map[i].pool_id == PoolId.MAMBA]
+        if mamba_ops:
+            if mamba_gpu_slots is None:
+                raise ValueError("Mamba transfer requires explicit GPU state slot ids")
+            if (mamba_gpu_slots.ndim != 1 or mamba_gpu_slots.dtype != _INT64
+                    or np.any(mamba_gpu_slots < 0)):
+                raise ValueError("Mamba GPU slot ids must be a non-negative int64 array")
+            needed = sum(op.dst_block_ids.size if op.transfer_type == TransferType.H2D
+                         else op.src_block_ids.size for op in mamba_ops)
+            if mamba_gpu_slots.size != needed:
+                raise ValueError(f"Expected {needed} Mamba GPU slots, got {mamba_gpu_slots.size}")
+        mamba_offset = 0
         swa_offset = 0
         swa_base = 0
         if swa_gpu_blocks is not None:
@@ -494,7 +509,13 @@ class TransferOpGraph:
             if getattr(op, "is_swa", False) and swa_gpu_blocks is None:
                 continue
             transfer_type = op.transfer_type
-            if getattr(op, "is_swa", False):
+            if op.pool_id == PoolId.MAMBA:
+                if transfer_type not in (TransferType.H2D, TransferType.D2H):
+                    raise ValueError("Mamba transfers only support CPU H2D/D2H")
+                count = op.dst_block_ids.size if transfer_type == TransferType.H2D else op.src_block_ids.size
+                target_gpu_blocks = mamba_gpu_slots[mamba_offset:mamba_offset + count]
+                mamba_offset += count
+            elif getattr(op, "is_swa", False):
                 count = op.dst_block_ids.size if transfer_type.name.endswith("2D") \
                     else op.src_block_ids.size
                 next_swa_offset = swa_offset + count
@@ -545,7 +566,7 @@ class TransferOpGraph:
         """
         for op_id in self._gpu_transfer_op_id:
             op = self._op_map[op_id]
-            if getattr(op, "is_swa", False):
+            if op.pool_id != PoolId.FULL_KV:
                 continue
             # Replace with empty arrays; set_gpu_blocks() will fill them later
             if op.src_block_ids.size > 0:
@@ -830,9 +851,10 @@ def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
     """
     if not ops:
         return None
-    if any(getattr(op, "is_swa", False) for op in ops):
+    if any(op.pool_id != PoolId.FULL_KV for op in ops):
         raise ValueError(
-            f"_merge_ops[{transfer_type.name}]: SWA ops must go through _merge_swa_ops"
+            f"_merge_ops[{transfer_type.name}]: sidecar ops require pool-specific merging; "
+            "SWA ops must go through _merge_swa_ops"
         )
     if any(op.mooncake_store_swa_block_hashes is not None for op in ops):
         raise ValueError(
@@ -1042,6 +1064,78 @@ def merge_to_batch_graph(batch_id: int,
             "transfer_graphs and task_end_op_ids must have the same length")
 
     merged_graph = TransferOpGraph()
+
+    # Preserve Mamba's pool identity and completion barriers. CPU-only batches
+    # can fuse lanes; tiered graphs retain their exact dependency structure.
+    all_ops = [op for graph in transfer_graphs for op in graph._op_map.values()
+               if op.transfer_type != TransferType.VIRTUAL]
+    if any(op.pool_id == PoolId.MAMBA for op in all_ops):
+        if layerwise_transfer:
+            raise ValueError("Mamba layerwise transfer is not supported")
+        directions = {op.transfer_type for op in all_ops}
+        get_types = {TransferType.H2D, TransferType.DISK2H, TransferType.REMOTE2H}
+        put_types = {TransferType.D2H, TransferType.H2DISK, TransferType.H2REMOTE}
+        if not (directions <= get_types or directions <= put_types):
+            raise ValueError("Mamba batches require a single GET or PUT direction")
+        if any(op.pool_id not in (PoolId.FULL_KV, PoolId.MAMBA) for op in all_ops):
+            raise ValueError("SWA + Mamba transfer is not supported")
+        if len({op.dp_client_id for op in all_ops}) != 1:
+            raise ValueError("Mamba batches must share one DP client")
+        if not directions <= {TransferType.H2D, TransferType.D2H}:
+            # Concatenating by direction would destroy per-tier and cross-pool
+            # dependencies (e.g. publish a remote state key only after Full).
+            # Clone each DAG instead, keeping callbacks and per-key results
+            # local to their original op. A batch ends at the original task
+            # barriers; background L3 writers remain part of the graph drain.
+            callbacks = {}
+            terminals = []
+            for graph, end_id in zip(transfer_graphs, task_end_op_ids):
+                if graph._trigger_ops:
+                    raise ValueError("Mamba tier batches do not support trigger ops")
+                if not graph._op_map:
+                    if end_id != -1:
+                        raise ValueError("Empty Mamba graph has a task-end op")
+                    continue
+                if end_id not in graph._op_map:
+                    raise ValueError("Mamba task-end op must belong to its graph")
+                mapping = {}
+                for old_id, op in graph._op_map.items():
+                    if op.status != TransferOpStatus.PENDING:
+                        raise ValueError("Cannot batch an already started Mamba graph")
+                    clone = replace(op, is_swa=None, predecessors=set(), successors=set())
+                    merged_graph.add_transfer_op(clone)
+                    mapping[old_id] = clone.op_id
+                    if old_id in op_callback_dict:
+                        callbacks[clone.op_id] = op_callback_dict[old_id]
+                for old_id, op in graph._op_map.items():
+                    for predecessor in op.predecessors:
+                        if predecessor not in mapping:
+                            raise ValueError("Mamba dependency crosses source graphs")
+                        merged_graph.add_dependency(mapping[old_id], mapping[predecessor])
+                terminals.append(mapping[end_id])
+            end = _add_batch_sink(merged_graph, terminals, all_ops[0].dp_client_id)
+            return merged_graph, end, callbacks
+        callbacks = {}
+        sinks = []
+        for pool_id in (PoolId.FULL_KV, PoolId.MAMBA):
+            members = [op for op in all_ops if op.pool_id == pool_id]
+            if not members:
+                continue
+            merged = TransferOp(
+                graph_id=merged_graph.graph_id, transfer_type=members[0].transfer_type,
+                src_block_ids=np.concatenate([op.src_block_ids for op in members]),
+                dst_block_ids=np.concatenate([op.dst_block_ids for op in members]),
+                dp_client_id=members[0].dp_client_id, pool_id=pool_id,
+            )
+            _attach_merged_callbacks(
+                merged, members,
+                [(op, op_callback_dict[op.op_id]) for op in members if op.op_id in op_callback_dict],
+                callbacks,
+            )
+            merged_graph.add_transfer_op(merged)
+            sinks.append(merged.op_id)
+        end = _add_batch_sink(merged_graph, sinks, all_ops[0].dp_client_id)
+        return merged_graph, end, callbacks
 
     ops_by_type: Dict[TransferType, List[TransferOp]] = {}
     callbacks_by_type: Dict[TransferType, List[Tuple[TransferOp, Callable]]] = {}

@@ -64,6 +64,7 @@ from flexkv.common.config import (
     GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
     recompute_cache_block_counts,
+    configure_mamba_pool,
 )
 from flexkv.common.request import KVResponseStatus
 from flexkv.common.type import PutTokenRange
@@ -172,6 +173,7 @@ class _PendingRetrieve:
     mapping_source: Optional[torch.Tensor] = None
     slot_mapping: Optional[torch.Tensor] = None
     swa_slot_mapping: Optional[torch.Tensor] = None
+    mamba_slot_mapping: Optional[np.ndarray] = None
     launch_confirmed: bool = False
     drain_status: Optional[str] = None
 
@@ -364,6 +366,10 @@ class FlexKVConnector:
     _chunked_namespace_supported = True
 
     @property
+    def has_mamba(self) -> bool:
+        return bool(getattr(self, "_mamba_state_groups", ()))
+
+    @property
     def supports_cache_namespace(self) -> bool:
         """All enabled lookup/store/prefetch paths accept ``namespace``.
 
@@ -388,8 +394,13 @@ class FlexKVConnector:
         pp_group: Any = None,
         attn_tp_group: Any = None,
         attn_cp_group: Any = None,
+        state_groups: Optional[List[Dict[str, Any]]] = None,
+        attention_layer_ids: Optional[List[int]] = None,
     ) -> None:
         self.page_size = int(page_size)
+        self._mamba_state_groups = list(state_groups or [])
+        self._attention_layer_ids = attention_layer_ids
+        self._mamba_registration = {}
 
         # 1. Resolve FlexKV config from env + sglang server args.
         self.flexkv_config = FlexKVConfig.from_env()
@@ -527,6 +538,8 @@ class FlexKVConnector:
 
         # Heterogeneous groups change the bytes represented by one logical
         # FlexKV block. Recompute CPU/SSD capacities before KVManager starts.
+        if self.has_mamba:
+            self._configure_mamba_registration(kv_caches, indexer_group)
         self._apply_layer_groups_for_cache_sizing(kv_caches, indexer_group)
         if self._is_dsv4 and self.cache_config.swa is not None:
             _, _, swa_layer_groups, _, _ = self._build_dsv4_swa_registration()
@@ -907,6 +920,8 @@ class FlexKVConnector:
                     prefix = active.get("prepared_prefix") or self._prepared_prefix_for(rid)
                     kwargs = dict(token_ids=tids_np, token_mask=mask_np, namespace=namespace,
                                   swa_aware=self._swa_kv_pool is not None)
+                    if self.has_mamba:
+                        kwargs["mamba_aware"] = True
                     if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0":
                         kwargs["count_only"] = True
                     if prefix is not None:
@@ -958,6 +973,7 @@ class FlexKVConnector:
                         cpu_only=getattr(self, "_chunked_prefetch", False),
                         swa_aware=self._swa_kv_pool is not None,
                         namespace=namespace,
+                        **({"mamba_aware": True} if self.has_mamba else {}),
                         **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
                         **({"prepared_prefix": query_prefix} if query_prefix is not None else {}),
                     )
@@ -1142,6 +1158,7 @@ class FlexKVConnector:
                 cpu_only=getattr(self, "_chunked_prefetch", False),
                 swa_aware=self._swa_kv_pool is not None,
                 namespace=list(ns) if ns is not None else None,
+                **({"mamba_aware": True} if self.has_mamba else {}),
                 **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
             )
         except Exception as exc:  # noqa: BLE001
@@ -1321,6 +1338,7 @@ class FlexKVConnector:
         self,
         rid: str,
         slot_mapping: torch.Tensor,
+        state_slot: Optional[int] = None,
     ) -> int:
         """Synchronous load: ``launch`` + ``wait``.
 
@@ -1328,12 +1346,13 @@ class FlexKVConnector:
         responsible for having allocated ``slot_mapping`` of length
         equal to ``hit_length`` from a prior ``lookup_kv``.
         """
-        entry = self._post_retrieve(rid, slot_mapping)
+        entry = self._post_retrieve(rid, slot_mapping, state_slot)
         if entry is None:
             return 0
         return self._settle_retrieves([entry])[0]
 
-    def retrieve_kv_launch(self, rid: str, slot_mapping: torch.Tensor) -> bool:
+    def retrieve_kv_launch(self, rid: str, slot_mapping: torch.Tensor,
+                           state_slot: Optional[int] = None) -> bool:
         """Submit the H2D without waiting for it when the deferral is on.
 
         Returns whether a completion is outstanding for this rid. With
@@ -1343,8 +1362,8 @@ class FlexKVConnector:
         in front of the scheduler.
         """
         if not self.defer_retrieve_wait:
-            return self.retrieve_kv(rid, slot_mapping) > 0
-        entry = self._post_retrieve(rid, slot_mapping)
+            return self.retrieve_kv(rid, slot_mapping, state_slot=state_slot) > 0
+        entry = self._post_retrieve(rid, slot_mapping, state_slot)
         if entry is None:
             return False
         return True
@@ -1358,7 +1377,7 @@ class FlexKVConnector:
             raise RuntimeError("Non-layerwise restore has not been completely drained")
 
     def _post_retrieve(
-        self, rid: str, slot_mapping: torch.Tensor
+        self, rid: str, slot_mapping: torch.Tensor, state_slot: Optional[int] = None
     ) -> Optional[_PendingRetrieve]:
         """Retain destinations before issuing a confirmed, unmerged launch."""
         self._assert_retrieve_release_safe(rid)
@@ -1377,6 +1396,7 @@ class FlexKVConnector:
         sync = self._sync_ctx
         error = None
         try:
+            entry.mamba_slot_mapping = self._mamba_slot_mapping(state_slot, required=True)
             entry.slot_mapping, entry.swa_slot_mapping = self._restore_slot_mappings(slot_mapping)
             entry.slots = int(entry.slot_mapping.numel())
             entry.swa_slots = (0 if entry.swa_slot_mapping is None
@@ -1388,6 +1408,10 @@ class FlexKVConnector:
             ready = sync.all_reduce_min(ready)
         if not ready:
             raise RuntimeError(error or "Another rank rejected non-layerwise restore mappings")
+        if self.has_mamba and sync.needs_sync:
+            agreed_slot = sync.all_reduce_min(int(entry.mamba_slot_mapping[0]))
+            if not sync.all_reduce_min(int(agreed_slot == int(entry.mamba_slot_mapping[0]))):
+                raise RuntimeError("Mamba restore state_slot differs across TP ranks")
         result = {"rid": rid, "task_id": fkv_task_id, "slots": entry.slots,
                   "swa_slots": entry.swa_slots, "task_ids": [], "error": None}
         try:
@@ -1402,6 +1426,7 @@ class FlexKVConnector:
                     task_ids=[fkv_task_id], slot_mappings=[entry.slot_mapping],
                     swa_slot_mappings=[entry.swa_slot_mapping], as_batch=False,
                     layerwise_transfer=False, confirm_launch=True,
+                    **({"mamba_slot_mappings": [entry.mamba_slot_mapping]} if self.has_mamba else {}),
                 )
         except Exception as exc:  # noqa: BLE001
             error = result["error"] = str(exc)
@@ -2291,6 +2316,7 @@ class FlexKVConnector:
         kv_indices: torch.Tensor,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
+        state_slot: Optional[int] = None,
     ) -> int:
         """Ordinary adapter entry point; snapshot before the shared batch path."""
         swa_indices = None
@@ -2302,7 +2328,7 @@ class FlexKVConnector:
             rid=rid, token_ids=token_ids,
             kv_indices=self._to_cpu_int64(kv_indices),
             swa_indices=swa_indices, sglang_req_id=sglang_req_id,
-            namespace=namespace,
+            namespace=namespace, state_slot=state_slot,
         )])[0]
 
     def store_kv_batch(self, stores: Sequence[dict]) -> List[int]:
@@ -2372,6 +2398,9 @@ class FlexKVConnector:
                 seen.add(rid)
                 tokens, slots = store["token_ids"], store["kv_indices"]
                 swa = store.get("swa_indices")
+                mamba_mapping = self._mamba_slot_mapping(store.get("state_slot"))
+                if mamba_mapping is not None and len(tokens) % self.page_size:
+                    raise ValueError("Mamba checkpoint must end exactly on a page boundary")
                 if len(tokens) != len(slots):
                     raise ValueError("store token and slot lengths differ")
                 for mapping in (slots, swa):
@@ -2390,6 +2419,7 @@ class FlexKVConnector:
                 from flexkv.common.block import as_immutable_int64_tokens
                 snapshots.append(dict(store, token_ids=as_immutable_int64_tokens(tokens)[:n],
                                       kv_indices=cpu_slots, swa_indices=cpu_swa,
+                                      mamba_slot_mapping=mamba_mapping,
                                       namespace=None if store.get("namespace") is None else list(store["namespace"])))
                 contexts.append(self._new_op_context(
                     "store", rid, store.get("sglang_req_id", _SGLANG_REQ_ID_UNSET),
@@ -2402,6 +2432,12 @@ class FlexKVConnector:
             valid = int(not local_error)
         if not valid:
             raise ValueError(local_error or "another rank rejected the store batch")
+        if self.has_mamba and self._sync_ctx.needs_sync:
+            local_slots = [int(s["mamba_slot_mapping"][0]) if s["mamba_slot_mapping"] is not None else -1
+                           for s in snapshots]
+            minimum, maximum = self._sync_ctx.all_reduce_minmax_values(local_slots)
+            if minimum != maximum:
+                raise ValueError("Mamba store state_slot differs across TP ranks")
         if getattr(self, "_arrival_lookup_enabled", False) and self._sync_ctx.is_sync_leader:
             self._guard_arrival_lookups(snapshots, prepared)
         return _StoreAdmission(
@@ -2445,6 +2481,8 @@ class FlexKVConnector:
                     )[:batch.prepared[i][2]],
                     token_mask=None, namespace=batch.stores[i].get("namespace"),
                     compact_result=os.getenv("FLEXKV_COMPACT_PUT", "1") != "0",
+                    **({"mamba_aware": batch.stores[i].get("mamba_slot_mapping") is not None}
+                       if self.has_mamba else {}),
                 )
                 for i in batch.positions
             ]
@@ -2531,6 +2569,8 @@ class FlexKVConnector:
                         task_ids=task_ids, slot_mappings=mappings,
                         swa_slot_mappings=swa_mappings,
                         layerwise_transfer=False,
+                        **({"mamba_slot_mappings": [batch.stores[i]["mamba_slot_mapping"] for i in active_positions]}
+                           if self.has_mamba else {}),
                     ).add_done_callback(launched)
                 except Exception as exc:
                     batch.future.set_exception(exc)
@@ -2589,6 +2629,8 @@ class FlexKVConnector:
                             task_ids=task_ids, slot_mappings=mappings,
                             swa_slot_mappings=swa_mappings, as_batch=False,
                             layerwise_transfer=False, confirm_launch=True,
+                            **({"mamba_slot_mappings": [batch.stores[i]["mamba_slot_mapping"] for i in active_positions]}
+                               if self.has_mamba else {}),
                         )
                         for i in active_positions:
                             starts[i]["active"] = True
@@ -2982,7 +3024,7 @@ class FlexKVConnector:
 
     @property
     def supports_queued_cpu_prefix_probe(self):
-        return bool(self.is_prefetch_leader and self.kv_manager is not None
+        return bool(not self.has_mamba and self.is_prefetch_leader and self.kv_manager is not None
                     and self.kv_manager.supports_queued_cpu_prefix_probe)
 
     @property
@@ -3490,6 +3532,7 @@ class FlexKVConnector:
                     cpu_only=self._chunked_prefetch,
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=list(lookup.namespace) if lookup.namespace is not None else None,
+                    **({"mamba_aware": True} if self.has_mamba else {}),
                     **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
                     **({"prepared_prefix": lookup.prepared_prefix} if lookup.prepared_prefix is not None else {}),
                 )
@@ -4416,10 +4459,11 @@ class FlexKVConnector:
         self, kvcache: Any
     ) -> Tuple[List[torch.Tensor], Optional[_IndexerBufferGroup]]:
         """Resolve the GPU buffers and describe heterogeneous DSv4 pools."""
-        for attr in kvcache.__dict__:
-            print(f"attr: {attr}")
-            print(f"value: {getattr(kvcache, attr)}")
-            print("-"*100)
+        if self.has_mamba:
+            # HybridLinearKVPool owns Mamba and Full pools separately. Only
+            # unwrap the local buffer source: self._kvcache must retain the
+            # hybrid pool for registration guards and lifecycle callbacks.
+            kvcache = getattr(kvcache, "full_kv_pool", kvcache)
         indexer_buffers = getattr(kvcache, "index_k_with_scale_buffer", None)
         if indexer_buffers:
             if self._deduplicate_indexer_group:
@@ -4451,6 +4495,10 @@ class FlexKVConnector:
             if hasattr(kvcache, "kv_buffer"):
                 return list(kvcache.kv_buffer), indexer_group
             if hasattr(kvcache, "k_buffer"):
+                if self.has_mamba and (self.model_config.kv_dim != 2
+                        or len(kvcache.k_buffer) != len(self._attention_layer_ids)
+                        or len(kvcache.v_buffer) != len(self._attention_layer_ids)):
+                    raise ValueError("Mamba Full KV requires one K and one V buffer per attention layer")
                 return (
                     list(kvcache.k_buffer) + list(kvcache.v_buffer),
                     indexer_group,
@@ -4782,6 +4830,100 @@ class FlexKVConnector:
             ),
         ]
 
+    def _configure_mamba_registration(self, kv_caches, indexer_group) -> None:
+        if (self._is_dsv4 or getattr(self._kvcache, "swa_kv_pool", None) is not None
+                or self._swa_kv_pool is not None or indexer_group is not None):
+            raise ValueError("Mamba currently supports plain FULL + MAMBA without SWA/indexer")
+        if os.getenv("FLEXKV_SERVER_LAUNCH_MODE", "embedded").lower() == "external":
+            raise ValueError("Mamba external server registration requires layout negotiation (not supported)")
+        if self.model_config.tp_size > 1 and not self._sync_ctx.needs_sync:
+            raise ValueError("Mamba TP registration requires collective slot agreement")
+        if self._chunked_prefetch:
+            raise ValueError("Mamba chunked prefetch is not supported")
+        if bool(int(os.getenv("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0"))):
+            raise ValueError("Mamba layerwise transfer is not supported")
+        ids = self._attention_layer_ids
+        if (not ids or len(set(ids)) != len(ids)
+                or len(kv_caches) != len(ids) * self.model_config.kv_dim
+                or any(i < 0 or i >= self.model_config.num_layers for i in ids)):
+            raise ValueError("Mamba requires exact attention_layer_ids matching the Full KV buffers")
+        sample = kv_caches[0]
+        if (self.model_config.kv_dim not in (1, 2) or sample.ndim != 3
+                or any(dim <= 0 for dim in sample.shape)
+                or sample.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+                or any(b.shape != sample.shape or b.dtype != sample.dtype
+                       or not b[0].is_contiguous() or b.stride(0) != b[0].numel()
+                       for b in kv_caches)):
+            raise ValueError("Mamba Full KV buffers require uniform full-precision contiguous 3D rows")
+        if ((self.page_size * sample[0].numel() * sample.element_size()) % 8
+                or any(b.data_ptr() % 8 for b in kv_caches)):
+            raise ValueError("Mamba Full KV blocks must be 8-byte aligned for native transfer")
+        global_heads = self.model_config.num_kv_heads
+        tp_size = self.model_config.tp_size
+        if ((global_heads == 1 and sample.shape[1] != 1)
+                or (global_heads != 1 and (global_heads % tp_size != 0
+                    or sample.shape[1] != global_heads // tp_size))):
+            raise ValueError("Mamba Full KV heads must be shared MLA/MQA or exact TP shards")
+        # GQA uses [K_layer0, K_layer1, ..., V_layer0, V_layer1, ...].
+        # num_layers remains L, while its layout has kv_dim=2 and 2L handles;
+        # the native SGLANG backend indexes kv_idx * num_layers + layer_idx.
+        full_specs = [LayerGroupSpec(
+            num_layers=len(ids), num_kv_heads=int(sample.shape[1]), head_size=int(sample.shape[2]),
+            layer_indices=list(ids), dtype=sample.dtype,
+        )]
+        model_config = replace(self.model_config, layer_groups=full_specs)
+        model_config.freeze()
+        self.model_config = model_config
+        self.flexkv_config.model_config = model_config
+        self.rank_info = replace(self.rank_info, model_config=model_config)
+        specs, layouts, handles = [], [], []
+        state_slots = None
+        names = set()
+        for group in self._mamba_state_groups:
+            buffers, layer_ids = list(group["buffers"]), list(group["layer_ids"])
+            if not buffers or len(buffers) != len(layer_ids) or group["name"] in names:
+                raise ValueError("Mamba groups need unique names and one buffer per layer")
+            names.add(group["name"])
+            if set(layer_ids) & set(ids):
+                raise ValueError("Mamba and Full attention layer ids must be disjoint")
+            sample = buffers[0]
+            if sample.ndim < 2 or sample.shape[0] <= 0 or sample.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                raise ValueError("Mamba state must use non-empty, full-precision slot rows")
+            if any(b.shape != sample.shape or b.dtype != sample.dtype or not b[0].is_contiguous()
+                   or b.stride(0) != b[0].numel() for b in buffers):
+                raise ValueError("Mamba state group requires identical shapes/dtypes and contiguous rows")
+            if any(b.data_ptr() % 8 for b in buffers):
+                raise ValueError("Mamba state buffers must be 8-byte aligned for native transfer")
+            if state_slots is not None and state_slots != sample.shape[0]:
+                raise ValueError("Every Mamba tensor group must share the same slot id space")
+            state_slots = int(sample.shape[0])
+            width = int(sample[0].numel())
+            specs.append(LayerGroupSpec(num_layers=len(buffers), num_kv_heads=1,
+                                       head_size=width, layer_indices=layer_ids, dtype=sample.dtype))
+            layouts.append(KVCacheLayout(type=KVCacheLayoutType.LAYERFIRST,
+                                         num_layer=len(buffers), num_block=state_slots,
+                                         tokens_per_block=1, num_head=1, head_size=width,
+                                         kv_dim=1, num_kv_heads=max(2, model_config.tp_size)))
+            # Views only: no copy of a live checkpoint during registration.
+            handles.append([b.view(state_slots, 1, width) for b in buffers])
+        configure_mamba_pool(model_config, self.cache_config, specs)
+        self._mamba_num_gpu_slots = state_slots
+        self._mamba_registration = dict(mamba_layer_groups=specs, mamba_gpu_layouts=layouts,
+                                        mamba_handles_per_group=handles)
+
+    def _mamba_slot_mapping(self, state_slot, *, required=False):
+        if state_slot is None:
+            if self.has_mamba and required:
+                raise ValueError("Mamba restore requires a private state_slot")
+            return None
+        if not self.has_mamba:
+            raise ValueError("state_slot supplied without a registered Mamba pool")
+        if isinstance(state_slot, bool) or not isinstance(state_slot, (int, np.integer)):
+            raise ValueError("state_slot must be a physical integer slot id")
+        if state_slot < 0 or state_slot >= self._mamba_num_gpu_slots:
+            raise ValueError("Mamba state_slot is outside the registered GPU pool")
+        return np.array([state_slot], dtype=np.int64)
+
     def _apply_layer_groups_for_cache_sizing(
         self,
         kv_caches: List[torch.Tensor],
@@ -5022,9 +5164,18 @@ class FlexKVConnector:
                 handles_per_group=[list(kv_caches), list(indexer_buffers)],
             )
         else:
+            full_registration = {}
+            if self.has_mamba:
+                full_registration = dict(
+                    layer_groups=self.model_config.layer_groups,
+                    gpu_layouts=[replace(gpu_layout, num_layer=len(self._attention_layer_ids))],
+                    handles_per_group=[list(kv_caches)],
+                    **self._mamba_registration,
+                )
             self.tp_client.register_to_server(
                 kv_caches=kv_caches,
                 kv_layout=gpu_layout,
+                **full_registration,
             )
         logger.info("[FlexKV] Registered KV caches to server %s", self._label)
 

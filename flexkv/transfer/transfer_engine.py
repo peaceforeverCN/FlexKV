@@ -28,7 +28,7 @@ import torch
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.pool import PoolId
-from flexkv.common.storage import StorageHandle
+from flexkv.common.storage import StorageHandle, KVCacheLayoutType
 from flexkv.common.transfer import TransferOp, TransferOpGraph, TransferType, CompletedOp, WorkerKey
 from flexkv.common.transfer import get_nvtx_range_color
 from flexkv.transfer.scheduler import TransferScheduler
@@ -132,6 +132,12 @@ class TransferEngine:
         swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
         swa_gpu_blocks_per_group: Optional[Dict[WorkerKey, List]] = None,
         swa_gpu_layouts_per_group: Optional[Dict[WorkerKey, List]] = None,
+        mamba_cpu_handle: Optional[StorageHandle] = None,
+        mamba_layer_groups: Optional[List[LayerGroupSpec]] = None,
+        mamba_gpu_blocks_per_group: Optional[Dict[WorkerKey, List]] = None,
+        mamba_gpu_layouts_per_group: Optional[Dict[WorkerKey, List]] = None,
+        mamba_ssd_handle: Optional[StorageHandle] = None,
+        mamba_remote_handle: Optional[StorageHandle] = None,
         ):
         """
         Initialize transfer engine
@@ -172,6 +178,40 @@ class TransferEngine:
         self._remote_handle = remote_handle
         self._gpu_blocks_per_group = gpu_blocks_per_group
         self._gpu_layouts_per_group = gpu_layouts_per_group
+
+        self._mamba_cpu_handle = mamba_cpu_handle
+        self._mamba_ssd_handle = mamba_ssd_handle
+        self._mamba_remote_handle = mamba_remote_handle
+        self._mamba_layer_groups = mamba_layer_groups
+        self._mamba_gpu_blocks_per_group = mamba_gpu_blocks_per_group
+        self._mamba_gpu_layouts_per_group = mamba_gpu_layouts_per_group
+        self._has_mamba = mamba_cpu_handle is not None
+        if (cache_config.enable_mamba_transfer or mamba_layer_groups is not None
+                or mamba_ssd_handle is not None or mamba_remote_handle is not None
+                or mamba_gpu_blocks_per_group is not None or mamba_gpu_layouts_per_group is not None) and not self._has_mamba:
+            raise ValueError("Mamba transfer requires its own registered CPU storage")
+        if self._has_mamba:
+            if (not mamba_layer_groups or not mamba_gpu_blocks_per_group or not mamba_gpu_layouts_per_group
+                    or set(mamba_gpu_blocks_per_group) != set(gpu_handles)
+                    or set(mamba_gpu_layouts_per_group) != set(gpu_handles)
+                    or swa_cpu_handle is not None or cache_config.enable_gds
+                    or cache_config.enable_nixl or cache_config.enable_p2p_cpu
+                    or cache_config.enable_p2p_ssd or cache_config.enable_3rd_remote
+                    or GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer):
+                raise ValueError("Mamba requires complete non-layerwise registration without SWA/GDS/P2P")
+            if cache_config.enable_ssd and mamba_ssd_handle is None:
+                raise ValueError("Mamba SSD tier requires its own storage handle")
+            if (cache_config.enable_remote and not cache_config.use_mooncake_store_backend
+                    and mamba_remote_handle is None):
+                raise ValueError("Mamba PCFS tier requires its own storage handle")
+            if cache_config.use_mooncake_store_backend and mamba_remote_handle is not None:
+                raise ValueError("Mooncake Mamba must not allocate a remote slot/file handle")
+            for handle in (mamba_cpu_handle, mamba_ssd_handle, mamba_remote_handle):
+                if handle is not None and (
+                        handle.dtype != torch.uint8
+                        or handle.kv_layout.type != KVCacheLayoutType.BLOCKFIRST
+                        or handle.kv_layout.get_block_stride() != mamba_cpu_handle.kv_layout.get_block_stride()):
+                    raise ValueError("Mamba tiers require identical byte-packed BLOCKFIRST snapshots")
 
         # SWA handles and workers
         self._swa_gpu_handles = swa_gpu_handles
@@ -246,6 +286,11 @@ class TransferEngine:
             return (self._swa_layer_groups,
                     self._swa_gpu_blocks_per_group,
                     self._swa_gpu_layouts_per_group)
+        if pool_id is PoolId.MAMBA:
+            return (self._mamba_layer_groups, self._mamba_gpu_blocks_per_group,
+                    self._mamba_gpu_layouts_per_group)
+        if pool_id is not PoolId.FULL_KV:
+            raise ValueError(f"Unknown transfer pool: {pool_id}")
         return (self.model_config.layer_groups,
                 self._gpu_blocks_per_group,
                 self._gpu_layouts_per_group)
@@ -284,6 +329,20 @@ class TransferEngine:
                 [per_device_layouts[di][gi] for di in range(num_devices)]
                 for gi in range(num_groups)
             ],
+        )
+
+    def _get_mamba_kwargs(self, worker_key: WorkerKey) -> dict:
+        if not getattr(self, "_has_mamba", False):
+            return {}
+        mg = self._get_multi_group_kwargs(worker_key, pool_id=PoolId.MAMBA)
+        if not mg:
+            raise ValueError(f"Missing Mamba registration for worker {worker_key}")
+        return dict(
+            mamba_cpu_blocks=self._mamba_cpu_handle.get_worker_tensor(),
+            mamba_cpu_kv_layout=self._mamba_cpu_handle.kv_layout,
+            mamba_layer_groups=mg["layer_groups"],
+            mamba_gpu_blocks_per_group=mg["gpu_blocks_per_group"],
+            mamba_gpu_layouts_per_group=mg["gpu_layouts_per_group"],
         )
 
     def _get_swa_kwargs(self, worker_key: WorkerKey) -> dict:
@@ -367,6 +426,7 @@ class TransferEngine:
             layerwise_eventfd_socket=layerwise_eventfd_socket,
             **self._get_multi_group_kwargs(worker_key),
             **self._get_swa_kwargs(worker_key),
+            **self._get_mamba_kwargs(worker_key),
         )
 
     def _create_gds_worker(
@@ -436,6 +496,8 @@ class TransferEngine:
         if any(self._get_swa_kwargs(worker_key)
                for worker_key in self.gpu_handle_groups):
             _gpu_cpu_pools.append(PoolId.SWA)
+        if getattr(self, "_has_mamba", False):
+            _gpu_cpu_pools.append(PoolId.MAMBA)
 
         if not _enable_layerwise:
             self.h2d_workers: Dict[WorkerKey, WorkerHandle] = {
@@ -767,6 +829,64 @@ class TransferEngine:
                 "TransferEngine: swa GPU<->CPU is a pool on the main workers; "
                 f"separate-storage swa workers: "
                 f"{sorted(t.name for t in self._workers.get(PoolId.SWA, {}))}")
+
+        if getattr(self, "_has_mamba", False):
+            cpu = self._mamba_cpu_handle
+            if self._mamba_ssd_handle is not None:
+                ssd = self._mamba_ssd_handle
+                for direction in (TransferType.H2DISK, TransferType.DISK2H):
+                    worker = CPUSSDDiskTransferWorker.create_worker(
+                        mp_ctx=self.mp_ctx,
+                        finished_ops_queue=self.finished_ops_queue,
+                        op_buffer_tensor=self.pin_buffer.get_buffer(),
+                        cpu_blocks=cpu.get_worker_tensor(),
+                        ssd_files=ssd.get_file_list(),
+                        cpu_kv_layout=cpu.kv_layout,
+                        ssd_kv_layout=ssd.kv_layout,
+                        dtype=torch.uint8,
+                        num_blocks_per_file=ssd.num_blocks_per_file,
+                        cache_config=self._cache_config,
+                        tp_group_size=self.model_config.effective_tp_size_per_node,
+                        layer_groups=self._mamba_layer_groups,
+                        force_multi_group=True,
+                    )
+                    self._register_worker(PoolId.MAMBA, direction, worker)
+            if self.cache_config.use_mooncake_store_backend:
+                worker = CPURemoteTransferWorker.create_worker(
+                    mp_ctx=self.mp_ctx,
+                    finished_ops_queue=self.finished_ops_queue,
+                    op_buffer_tensor=self.pin_buffer.get_buffer(),
+                    cpu_blocks=cpu.get_worker_tensor(),
+                    cpu_kv_layout=cpu.kv_layout,
+                    dtype=torch.uint8,
+                    cpu_numa_regions=cpu.numa_regions,
+                    backend=MooncakeStoreBackend(
+                        cache_config=self.cache_config,
+                        pool_kind=PoolKind.MAMBA,
+                        override_global_segment_size=0,
+                    ),
+                )
+                self._register_worker(PoolId.MAMBA, TransferType.H2REMOTE, worker)
+                self._register_worker(PoolId.MAMBA, TransferType.REMOTE2H, worker)
+            elif self._mamba_remote_handle is not None:
+                remote = self._mamba_remote_handle
+                for direction in (TransferType.H2REMOTE, TransferType.REMOTE2H):
+                    worker = CPURemoteTransferWorker.create_worker(
+                        mp_ctx=self.mp_ctx,
+                        finished_ops_queue=self.finished_ops_queue,
+                        op_buffer_tensor=self.pin_buffer.get_buffer(),
+                        cpu_blocks=cpu.get_worker_tensor(),
+                        cpu_kv_layout=cpu.kv_layout,
+                        dtype=torch.uint8,
+                        cpu_numa_regions=cpu.numa_regions,
+                        backend=PcfsRemoteBackend(
+                            remote_files=remote.get_file_list(),
+                            remote_kv_layout=remote.kv_layout,
+                            remote_config_custom=remote.remote_config_custom,
+                            enable_pcfs_sharing=False,
+                        ),
+                    )
+                    self._register_worker(PoolId.MAMBA, direction, worker)
 
         if len(self._worker_map) == 0:
             raise ValueError("No workers initialized, please check the config")
@@ -1573,9 +1693,9 @@ class TransferEngine:
             raise NotImplementedError(
                 "GPU hot remap does not support multi-group KV layouts"
             )
-        if self._has_swa:
+        if self._has_swa or getattr(self, "_has_mamba", False):
             raise NotImplementedError(
-                "GPU hot remap does not support SWA KV pools"
+                "GPU hot remap does not support SWA or Mamba pools"
             )
         if self.op_id_to_op or not self.task_queue.empty():
             raise RuntimeError(

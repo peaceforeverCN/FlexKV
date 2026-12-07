@@ -4,6 +4,8 @@ from typing import Any, Dict, Optional, List, Tuple, Union
 
 import torch
 import hashlib
+import math
+from pathlib import Path
 
 from flexkv.common.config import (
     GLOBAL_CONFIG_FROM_ENV,
@@ -11,6 +13,7 @@ from flexkv.common.config import (
     LayerGroupSpec,
     ModelConfig,
     is_multi_group,
+    configure_mamba_pool,
 )
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.memory_handle import TensorSharedHandle
@@ -82,12 +85,40 @@ class StorageEngine:
             return HugePageAllocator
         return CPUAllocator
 
+    @staticmethod
+    def _budgeted_ssd_file_size(layout, dtype, cache_dir, max_file_size_gb):
+        """Avoid SSDAllocator's padded final file for the shared Mamba budget.
+
+        Both FULL and MAMBA use this policy only when Mamba is enabled. A
+        divisor of blocks/device gives equal-sized files with no spare slots.
+        """
+        directories = [cache_dir] if isinstance(cache_dir, str) else cache_dir
+        if layout.num_block % len(directories):
+            raise ValueError("Mamba SSD blocks must be divisible by device count")
+        blocks = layout.num_block // len(directories)
+        block_bytes = layout.get_elements_per_block() * dtype.itemsize
+        for directory in directories:
+            existing = Path(directory)
+            while not existing.exists():
+                existing = existing.parent
+            if SSDAllocator.get_file_size_limit(str(existing)) < blocks * block_bytes:
+                raise ValueError("Insufficient SSD space for the budgeted Mamba/Full pool")
+        cap = blocks if max_file_size_gb == -1 else min(
+            blocks, int(max_file_size_gb * 1024 ** 3) // block_bytes)
+        if cap < 1:
+            raise ValueError("max_file_size_gb must fit one Mamba/Full block")
+        if blocks % cap:
+            cap = max(d for i in range(1, math.isqrt(blocks) + 1) if blocks % i == 0
+                      for d in (i, blocks // i) if d <= cap)
+        return cap * block_bytes / 1024 ** 3
+
     def __init__(self,
                  model_config: ModelConfig,
                  cache_config: CacheConfig,
                  num_layers_per_pp_stage: int,
                  swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
-                 radix_client: Any = None):
+                 radix_client: Any = None,
+                 mamba_layer_groups: Optional[List[LayerGroupSpec]] = None):
         """Initialize storage engine.
 
         ``radix_client`` (a ``radixshmem.RadixClient``, radixshmem mode) makes the
@@ -108,6 +139,15 @@ class StorageEngine:
         self._handles: Dict[Tuple[PoolEndpoint, int], StorageHandle] = {}
         self._model_config = model_config
         self._cache_config = cache_config
+        mamba_cfg = cache_config.mamba
+        self._mamba_layer_groups = _resolve_layer_groups(
+            mamba_layer_groups or (mamba_cfg.layer_groups if mamba_cfg else None), model_config.dtype)
+        if mamba_cfg is not None and mamba_cfg.enabled and not self._mamba_layer_groups:
+            raise ValueError("Enabled Mamba storage requires registered state groups")
+        if self._mamba_layer_groups is not None:
+            if radix_client is not None:
+                raise ValueError("Mamba radixshmem storage is not supported")
+            configure_mamba_pool(model_config, cache_config, self._mamba_layer_groups)
 
         # Resolve per-group dtype inheritance in place so every downstream
         # consumer (KVCacheLayout byte math, worker stride computation,
@@ -211,6 +251,42 @@ class StorageEngine:
                     file_path=self._cache_config.remote_cache_path,
                     remote_config_custom = self._cache_config.remote_config_custom
                 )
+
+        # Checkpoints occupy their own byte-packed, rank-sharded slot space.
+        self._mamba_cpu_layout: Optional[KVCacheLayout] = None
+        self._mamba_ssd_layout: Optional[KVCacheLayout] = None
+        self._mamba_remote_layout: Optional[KVCacheLayout] = None
+        if self._mamba_layer_groups is not None:
+            mamba_cfg = cache_config.mamba
+            for device_type, slots in ((DeviceType.CPU, mamba_cfg.num_cpu_slots),
+                                       (DeviceType.SSD, mamba_cfg.num_ssd_slots),
+                                       (DeviceType.REMOTE, mamba_cfg.num_remote_slots)):
+                # Mooncake owns cluster capacity, not a local file/slot pool.
+                if slots == 0:
+                    continue
+                layout = KVCacheLayout(
+                    type=KVCacheLayoutType.BLOCKFIRST, num_layer=num_layers_per_pp_stage,
+                    num_block=slots, tokens_per_block=1,
+                    num_head=1, head_size=1, kv_dim=1, num_kv_heads=max(2, model_config.num_kv_heads),
+                    layer_groups=self._mamba_layer_groups, tp_size=model_config.tp_size,
+                )
+                if (layout.get_block_stride() != mamba_cfg.snapshot_bytes
+                        or layout.get_total_elements() != slots * mamba_cfg.snapshot_bytes):
+                    raise ValueError("Mamba allocation differs from accounted snapshot bytes")
+                setattr(self, f"_mamba_{device_type.name.lower()}_layout", layout)
+                kwargs = {}
+                if device_type == DeviceType.CPU:
+                    kwargs["pin_memory"] = mamba_cfg.pin_memory
+                elif device_type == DeviceType.SSD:
+                    kwargs.update(cache_dir=cache_config.ssd_cache_dir,
+                                  max_file_size_gb=GLOBAL_CONFIG_FROM_ENV.max_file_size_gb)
+                else:
+                    paths = cache_config.remote_cache_path
+                    kwargs.update(file_path=(paths + "_mamba" if isinstance(paths, str)
+                                             else [path + "_mamba" for path in paths]),
+                                  remote_config_custom=cache_config.remote_config_custom)
+                self.allocate(device_type=device_type, layout=layout,
+                              dtype=torch.uint8, pool_id=PoolId.MAMBA, **kwargs)
 
         # SWA pool allocate
         self._swa_cpu_layout: Optional[KVCacheLayout] = None
@@ -535,6 +611,9 @@ class StorageEngine:
                 # to the "_swa" suffix it always had.
                 if pool_id is not PoolId.FULL_KV:
                     file_prefix = f"{file_prefix}_{pool_id.name.lower()}"
+                if self._cache_config.mamba is not None and self._cache_config.mamba.enabled:
+                    max_file_size_gb = self._budgeted_ssd_file_size(
+                        layout, dtype, cache_dir, max_file_size_gb)
                 storage_handle = SSDAllocator.allocate(
                     layout=layout,
                     dtype=dtype,

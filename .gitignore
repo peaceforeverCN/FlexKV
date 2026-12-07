@@ -88,6 +88,8 @@ ssd_cache*/
 .misc/
 .claude/
 *cache*/
+!/flexkv/cache/
+!/flexkv/cache/mamba_cache_engine.py
 benchmarks/nvcomp_benchmarks/inputs
 benchmarks/nvcomp_benchmarks/runs
 uv.lock

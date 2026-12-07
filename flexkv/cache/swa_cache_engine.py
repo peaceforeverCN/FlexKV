@@ -71,11 +71,17 @@ class SWAOpConstructor:
     Holds a back-reference to the owning ``GlobalCacheEngine`` to reach the
     cache config. Per-tier SWA primitives live on the engines themselves; the
     Full-KV get/put implementations choose the source/destination slots and this
-    class only appends the corresponding SWA peer ops.
+    class only appends the corresponding SWA peer ops. ``pool_id=MAMBA``
+    reuses these chains with independent Mamba slots and the common Mooncake
+    hash field; the default constructor and SWA wire format are unchanged.
     """
 
-    def __init__(self, global_cache_engine) -> None:
+    def __init__(self, global_cache_engine, pool_id: PoolId = PoolId.SWA) -> None:
         self._gce = global_cache_engine
+        if pool_id not in (PoolId.SWA, PoolId.MAMBA):
+            raise ValueError("Sidecar constructor requires SWA or MAMBA")
+        self.pool_id = pool_id
+        self._pool_name = "mamba" if pool_id == PoolId.MAMBA else "swa"
 
     # --- tier access -------------------------------------------------------
 
@@ -85,7 +91,7 @@ class SWAOpConstructor:
     def _swa_enabled_tier(self, device_type: DeviceType) -> bool:
         """True iff the tier's engine has a node-mounted SWA host pool."""
         engine = self._engine(device_type)
-        return bool(getattr(engine, "swa_enabled", False)) if engine is not None else False
+        return bool(getattr(engine, self._pool_name + "_enabled", False)) if engine is not None else False
 
     @property
     def enabled(self) -> bool:
@@ -95,7 +101,7 @@ class SWAOpConstructor:
         (cheap), but graph construction is suppressed until the data plane lands.
         """
         cfg = getattr(self._gce, "cache_config", None)
-        return bool(getattr(cfg, "enable_swa_transfer", False)) and \
+        return bool(getattr(cfg, "enable_" + self._pool_name + "_transfer", False)) and \
             self._swa_enabled_tier(DeviceType.CPU)
 
     # --- peer-op graph construction (gated) --------------------------------
@@ -123,19 +129,21 @@ class SWAOpConstructor:
         if src.size == 0 or dst.size == 0:
             return None
         is_remote = transfer_type in (TransferType.H2REMOTE, TransferType.REMOTE2H)
-        tail_hashes = (
-            [str(h) for h in mooncake_tail_hashes]
-            if (is_remote and mooncake_tail_hashes)
-            else None
-        )
+        has_hashes = (is_remote and mooncake_tail_hashes is not None
+                      and len(mooncake_tail_hashes) > 0)
+        tail_hashes = ([str(h) for h in mooncake_tail_hashes]
+                       if has_hashes and self.pool_id == PoolId.SWA else None)
+        mamba_hashes = (np.asarray(mooncake_tail_hashes).astype(np.uint64)
+                        if has_hashes and self.pool_id == PoolId.MAMBA else None)
         op = TransferOp(
             graph_id=graph.graph_id,
             transfer_type=transfer_type,
             src_block_ids=src,
             dst_block_ids=dst,
             dp_client_id=dp_client_id,
-            pool_id=PoolId.SWA,
+            pool_id=self.pool_id,
             mooncake_store_swa_block_hashes=tail_hashes,
+            mooncake_store_block_hashes=mamba_hashes,
         )
         graph.add_transfer_op(op)
         return op.op_id

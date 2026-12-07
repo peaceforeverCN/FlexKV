@@ -32,6 +32,7 @@ from flexkv.cache.hie_cache_engine import HierarchyLRCacheEngine
 from flexkv.cache.redis_meta import RedisMeta, dist_available
 
 from flexkv.cache.mempool import Mempool
+from flexkv.cache.mamba_cache_engine import MambaCacheEngineMixin, MambaPlannerMixin
 from flexkv.cache.radixtree import RadixTreeIndex, RadixNode, MatchResult
 from flexkv.cache.swa_cache_engine import SWAOpConstructor, SWAPutChainOpIds
 from flexkv.common.block import SequenceMeta, format_block_hash
@@ -364,7 +365,7 @@ class TransferPlanHandle:
         return getattr(self._complete, "keywords", {})
 
 
-class CacheEngineAccel:
+class CacheEngineAccel(MambaCacheEngineMixin):
     def __init__(self,
                  device_type: DeviceType,
                  num_total_blocks: int,
@@ -377,7 +378,8 @@ class CacheEngineAccel:
                  metrics_collector = None,
                  protected_threshold = 2,
                  swa_config: Optional["SWAPoolConfig"] = None,
-                 numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]] = None):
+                 numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]] = None,
+                 mamba_config=None):
         if not isinstance(device_type, DeviceType):
             raise ValueError(f"Unknown device type: {device_type}")
         if num_total_blocks <= 0:
@@ -415,6 +417,9 @@ class CacheEngineAccel:
         # and Full eviction are UNIFIED through the one tree so the two pools
         # never drift. Thisengine owns SWA initialization for its tier; init_swa()
         #  remains public for tests and explicit embedding.
+        self.mamba_pool = None
+        if mamba_config is not None:
+            self.init_mamba(mamba_config)
         self.swa_pool = None
         tier_swa_config = (swa_config.for_cache_tier(device_type)
                            if swa_config is not None else None)
@@ -454,6 +459,7 @@ class CacheEngineAccel:
 
     def _drain_unmounted_swa_slots(self) -> None:
         """Return slots detached by radix-tree structural changes to the pool."""
+        self._drain_unmounted_mamba_slots()
         if self.swa_pool is None:
             return
         for slot in self.index.drain_freed_swa_slots():
@@ -497,6 +503,8 @@ class CacheEngineAccel:
     def reset(self) -> None:
         self.index.reset()
         self.mempool.reset()
+        if self.mamba_enabled:
+            self.mamba_pool.reset()
         # The tree reset bulk-deletes all nodes (their SWA slots are not
         # buffered), so re-arm the SWA pool as fully free to avoid a leak.
         if self.swa_pool is not None:
@@ -536,6 +544,8 @@ class CacheEngineAccel:
             # the SWA-aware get can reuse it (no second match_prefix walk).
             last_swa_node=getattr(match_result, "last_swa_node", None),
             swa_hit_blocks=int(getattr(match_result, "swa_hit_blocks", 0) or 0),
+            last_mamba_node=getattr(match_result, "last_mamba_node", None),
+            mamba_hit_blocks=int(getattr(match_result, "mamba_hit_blocks", 0) or 0),
         )
 
     def insert(self,
@@ -694,7 +704,7 @@ class CacheEngineAccel:
         self.mempool.recycle_blocks(physical_blocks)
         self._drain_unmounted_swa_slots()
 
-class CacheEngine:
+class CacheEngine(MambaCacheEngineMixin):
     def __init__(self,
                  device_type: DeviceType,
                  num_total_blocks: int,
@@ -707,7 +717,8 @@ class CacheEngine:
                  metrics_collector = None,
                  protected_threshold = 2,
                  swa_config: Optional["SWAPoolConfig"] = None,
-                 numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]] = None):
+                 numa_block_ranges: Optional[Sequence[Tuple[int, int, int]]] = None,
+                 mamba_config=None):
         if not isinstance(device_type, DeviceType):
             raise ValueError(f"Unknown device type: {device_type}")
         if num_total_blocks <= 0:
@@ -741,6 +752,9 @@ class CacheEngine:
 
         # Legacy Python mirror. Keep the SWA helpers local to this class; the
         # C++ CacheEngineAccel path is the maintained path.
+        self.mamba_pool = None
+        if mamba_config is not None:
+            self.init_mamba(mamba_config)
         self.swa_pool = None
         self.tier_swa_config = (swa_config.for_cache_tier(device_type)
                            if swa_config is not None else None)
@@ -780,6 +794,7 @@ class CacheEngine:
 
     def _drain_unmounted_swa_slots(self) -> None:
         """Return slots detached by radix-tree structural changes to the pool."""
+        self._drain_unmounted_mamba_slots()
         if self.swa_pool is None:
             return
         for slot in self.index.drain_freed_swa_slots():
@@ -822,6 +837,8 @@ class CacheEngine:
     def reset(self) -> None:
         self.index.reset()
         self.mempool.reset()
+        if self.mamba_enabled:
+            self.mamba_pool.reset()
         if self.swa_pool is not None:
             self.swa_pool.reset()
 
@@ -986,7 +1003,7 @@ def resolve_get_cache_strategy(
     return temp_cache_strategy
 
 
-class GlobalCacheEngine:
+class GlobalCacheEngine(MambaPlannerMixin):
     def __init__(self, cache_config: CacheConfig, model_config: ModelConfig, redis_meta: RedisMeta = None,
                  event_collector: Optional[KVEventCollector] = None):
         # pybind releases the GIL around radix match/insert/evict. Protect the
@@ -995,6 +1012,7 @@ class GlobalCacheEngine:
         self.cache_config = cache_config
         self.model_config = model_config
         self.tokens_per_block = cache_config.tokens_per_block
+        self._validate_mamba_config()
 
         self.cpu_cache_engine = None
         self._cpu_numa_block_ranges: Tuple[Tuple[int, int, int], ...] = ()
@@ -1069,6 +1087,8 @@ class GlobalCacheEngine:
                     metrics_collector=self._metrics_collector,
                     protected_threshold=self.protected_threshold,
                     swa_config=cache_config.swa,
+                    mamba_config=(cache_config.mamba.for_cache_tier(DeviceType.SSD)
+                                  if getattr(cache_config, "mamba", None) is not None else None),
                 )
             else:
                 self.ssd_cache_engine = CacheEngine(
@@ -1083,6 +1103,8 @@ class GlobalCacheEngine:
                     metrics_collector=self._metrics_collector,
                     protected_threshold=self.protected_threshold,
                     swa_config=cache_config.swa,
+                    mamba_config=(cache_config.mamba.for_cache_tier(DeviceType.SSD)
+                                  if getattr(cache_config, "mamba", None) is not None else None),
                 )
             self.cache_engines[DeviceType.SSD] = self.ssd_cache_engine
         if cache_config.enable_remote:
@@ -1108,6 +1130,8 @@ class GlobalCacheEngine:
                     metrics_collector=self._metrics_collector,
                     protected_threshold=self.protected_threshold,
                     swa_config=cache_config.swa,
+                    mamba_config=(cache_config.mamba.for_cache_tier(DeviceType.REMOTE)
+                                  if getattr(cache_config, "mamba", None) is not None else None),
                 )
             else:
                 self.remote_cache_engine = CacheEngine(
@@ -1122,6 +1146,8 @@ class GlobalCacheEngine:
                     metrics_collector=self._metrics_collector,
                     protected_threshold=self.protected_threshold,
                     swa_config=cache_config.swa,
+                    mamba_config=(cache_config.mamba.for_cache_tier(DeviceType.REMOTE)
+                                  if getattr(cache_config, "mamba", None) is not None else None),
                 )
             self.cache_engines[DeviceType.REMOTE] = self.remote_cache_engine
 
@@ -1164,6 +1190,7 @@ class GlobalCacheEngine:
                 metrics_collector=self._metrics_collector,
                 protected_threshold=self.protected_threshold,
                 swa_config=cache_config.swa,
+                mamba_config=getattr(cache_config, "mamba", None),
             )
         return CacheEngine(
             device_type=DeviceType.CPU,
@@ -1177,6 +1204,7 @@ class GlobalCacheEngine:
             metrics_collector=self._metrics_collector,
             protected_threshold=self.protected_threshold,
             swa_config=cache_config.swa,
+            mamba_config=getattr(cache_config, "mamba", None),
         )
 
     @_synchronized_cache_tree
@@ -1266,10 +1294,26 @@ class GlobalCacheEngine:
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
             swa_aware: bool = False, prepared_sequence=None,
-            count_only: bool = False, unbound_gpu_slots: bool = False) \
+            count_only: bool = False, unbound_gpu_slots: bool = False,
+            mamba_aware: bool = False) \
                  -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                     prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
+        if mamba_aware:
+            self._require_mamba_transfer(temp_cache_strategy, swa_aware)
+            if token_mask is not None:
+                selected = np.flatnonzero(token_mask)
+                if len(selected):
+                    begin, stop = int(selected[0]), int(selected[-1]) + 1
+                    if (begin % self.tokens_per_block or len(selected) != stop - begin):
+                        raise ValueError("Mamba GET requires a contiguous block-aligned start")
+                    # The generic Full planner rounds a last partial block up.
+                    # A Mamba checkpoint at that rounded endpoint is NOT a hit.
+                    start, end = begin // self.tokens_per_block, stop // self.tokens_per_block
+                    req = RequestWindow(start, end, req.gpu_block_ids[:end - start],
+                                        req.sequence_meta)
+            return self._get_mamba(req, len(token_ids), dp_client_id, count_only,
+                                   strategy=temp_cache_strategy)
         if req.block_end_idx == 0:
             if count_only:
                 return None, 0, None, {}, -1
@@ -2266,7 +2310,7 @@ class GlobalCacheEngine:
             namespace: Optional[List[str]] = None,
             compact_result: bool = False,
             unbound_gpu_slots: bool = False,
-            prepared_sequence=None) \
+            prepared_sequence=None, mamba_aware: bool = False) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                     prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
@@ -2274,6 +2318,22 @@ class GlobalCacheEngine:
         # the mask should has a prefix of True
         assert block_start_idx == 0
         gpu_block_ids, sequence_meta = req.gpu_block_ids, req.sequence_meta
+
+        if mamba_aware:
+            self._require_mamba_transfer(temp_cache_strategy)
+            # The supplied checkpoint belongs to the requested token endpoint,
+            # not to a rounded-down Full page. Never relabel an unaligned state.
+            if token_mask is None:
+                checkpoint_end = selected_count = len(token_ids)
+            else:
+                selected = np.flatnonzero(token_mask)
+                selected_count = len(selected)
+                checkpoint_end = int(selected[-1]) + 1 if selected_count else 0
+            if (checkpoint_end % self.tokens_per_block
+                    or selected_count != checkpoint_end):
+                raise ValueError("Mamba PUT requires a contiguous block-aligned prefix")
+            return self._put_mamba(req, len(token_ids), dp_client_id, compact_result,
+                                   strategy=temp_cache_strategy)
 
         assert not temp_cache_strategy.ignore_gpu
         if not self.cache_config.enable_remote or temp_cache_strategy.ignore_remote:

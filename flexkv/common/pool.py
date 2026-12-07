@@ -39,6 +39,11 @@ class PoolId(IntEnum):
 
     FULL_KV = 0
     SWA = 1
+    MAMBA = 2
+
+    @property
+    def is_mamba(self) -> bool:
+        return self is PoolId.MAMBA
 
     @property
     def is_swa(self) -> bool:
