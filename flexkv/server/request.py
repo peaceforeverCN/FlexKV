@@ -161,6 +161,47 @@ class LaunchTaskRequest:
 
 
 @dataclass
+class ReportPPStageMappingRequest:
+    dp_client_id: int
+    task_id: int
+    pp_rank: int
+    slot_mapping: Optional[np.ndarray] = None
+    mamba_slot_mapping: Optional[np.ndarray] = None
+    failed: bool = False
+    error: Optional[str] = None
+    as_batch: bool = False
+    layerwise_transfer: bool = False
+    counter_id: int = 0
+
+
+@dataclass
+class LaunchPPStageLoadRequest:
+    dp_client_id: int
+    task_id: int
+    pp_rank: int
+    slot_mapping: np.ndarray
+    mamba_slot_mapping: Optional[np.ndarray] = None
+    reply_addr: str = ""
+
+
+@dataclass
+class WaitPPStageLoadRequest:
+    dp_client_id: int
+    wait_task_ids: List[int]
+    wait_timeout: float = 30.0
+    completely: bool = True
+    reply_addr: str = ""
+
+
+@dataclass
+class CancelPPStageLoadRequest:
+    dp_client_id: int
+    task_id: int
+    pp_rank: int
+    reason: str = ""
+
+
+@dataclass
 class CancelTaskRequest:
     dp_client_id: int
     task_ids: List[int]

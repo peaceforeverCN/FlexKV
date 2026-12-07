@@ -216,6 +216,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                  swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
                  swa_gpu_blocks_per_group: Optional[List[List[List[TensorSharedHandle]]]] = None,
                  swa_gpu_layouts_per_group: Optional[List[List[KVCacheLayout]]] = None,
+                 stage_num_layers: Optional[int] = None,
+                 stage_host_regions: Optional[Tuple] = None,
+                 swa_stage_host_regions: Optional[Tuple] = None,
+                 mamba_stage_host_regions: Optional[Tuple] = None,
                  mamba_cpu_blocks: Optional[Union[torch.Tensor, HugePageTensorHandle]] = None,
                  mamba_cpu_kv_layout: Optional[KVCacheLayout] = None,
                  mamba_layer_groups: Optional[List[LayerGroupSpec]] = None,
@@ -278,8 +282,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         # every layer, SWA covers some), so only the CPU layout carries the
         # full count; using a group's would make layer_indices go out of range.
         self._num_original_layers = (
-            cpu_kv_layout.num_layer if layer_groups is not None
-            else self.num_layers
+            int(stage_num_layers) if stage_num_layers is not None
+            else (cpu_kv_layout.num_layer if layer_groups is not None
+                  else self.num_layers)
         )
 
         self.transfer_num_cta_h2d = transfer_num_cta_h2d
@@ -327,6 +332,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             main_pool = self._init_tp_multi_group(
                 gpu_blocks_per_group, gpu_layouts_per_group,
                 cpu_kv_layout, layer_groups, pool_id=PoolId.FULL_KV,
+                host_regions_override=stage_host_regions,
             )
             # Read as a mode flag ("this worker has layer groups"), not only as
             # a list, so it must be non-None from here on even though the list
@@ -370,6 +376,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     swa_gpu_blocks_per_group, swa_gpu_layouts_per_group,
                     swa_cpu_kv_layout, swa_layer_groups, pool_id=PoolId.SWA,
                     cpu_tensor=swa_cpu_tensor, dtype=swa_dt,
+                    host_regions_override=swa_stage_host_regions,
                 )
             else:
                 imported_swa = [self._import_tensor_handles(h) for h in swa_gpu_blocks]
@@ -394,6 +401,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 mamba_gpu_blocks_per_group, mamba_gpu_layouts_per_group,
                 mamba_cpu_kv_layout, mamba_layer_groups, pool_id=PoolId.MAMBA,
                 cpu_tensor=mamba_cpu_tensor, dtype=torch.uint8,
+                host_regions_override=mamba_stage_host_regions,
             )
 
         self._build_region_batch(cpu_kv_layout)
@@ -867,6 +875,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         pool_id: PoolId = PoolId.FULL_KV,
         cpu_tensor: Optional[torch.Tensor] = None,
         dtype: Optional[torch.dtype] = None,
+        host_regions_override: Optional[Tuple] = None,
     ) -> "_Pool":
         """Compile one pool's layer groups into regions + per-group thread groups.
 
@@ -888,8 +897,13 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         kv_dim = cpu_kv_layout.kv_dim if pool_id == PoolId.MAMBA else self.kv_dim
         # State is head-sharded even when MLA Full KV is shared across ranks.
         num_kv_heads = max(2, self.num_kv_heads) if pool_id == PoolId.MAMBA else self.num_kv_heads
-        host_regions = compile_host_regions(
-            layer_groups, cpu_kv_layout, kv_dim, dtype)
+        host_regions = (
+            host_regions_override
+            if host_regions_override is not None
+            else compile_host_regions(
+                layer_groups, cpu_kv_layout, kv_dim, dtype
+            )
+        )
 
         tpb = cpu_kv_layout.tokens_per_block
         cpu_layout_type = cpu_kv_layout.type
@@ -1110,6 +1124,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
 
         flexkv_logger.info(
             f"multi-group pool {name!r} initialized: {len(layer_groups)} groups, "
+            f"num_original_layers={self._num_original_layers}, "
             f"total_block_bytes={total_block_bytes}"
         )
         return pool

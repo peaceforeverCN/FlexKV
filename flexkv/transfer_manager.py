@@ -128,10 +128,15 @@ class TransferManager:
                 f"intra_client_id (registered so far: "
                 f"{sorted(self.all_gpu_blocks)}).")
         else:
+            expected_groups = (
+                self.model_config.pp_stage_layer_groups(req.pp_rank)
+                if self.model_config.has_pp_stage_layout
+                else self.model_config.layer_groups
+            )
             if (
                 req.layer_groups is not None
-                and self.model_config.layer_groups is not None
-                and self.model_config.layer_groups != req.layer_groups
+                and expected_groups is not None
+                and expected_groups != req.layer_groups
             ):
                 # Validate before mutating any registration maps.  Compact
                 # indexer groups must be identical on every TP/ordinary-CP
@@ -140,13 +145,24 @@ class TransferManager:
                     "layer groups differ across GPU registrations: "
                     f"worker={registration_key}"
                 )
+            mamba_cfg = self.cache_config.mamba
+            mamba_has_pp = mamba_cfg is not None and mamba_cfg.has_pp_stage_layout
             mamba_fields = (req.mamba_layer_groups, req.mamba_gpu_layouts, req.mamba_handles_per_group)
             if any(v is not None for v in mamba_fields):
-                if not all(v is not None for v in mamba_fields) or not req.mamba_layer_groups:
+                if not all(v is not None for v in mamba_fields):
+                    raise ValueError("Mamba registration requires groups, layouts and handles together")
+                if not req.mamba_layer_groups and not mamba_has_pp:
                     raise ValueError("Mamba registration requires groups, layouts and handles together")
                 if not len(req.mamba_layer_groups) == len(req.mamba_gpu_layouts) == len(req.mamba_handles_per_group):
                     raise ValueError("Mamba registration group counts differ")
-                if self.mamba_layer_groups is not None and self.mamba_layer_groups != req.mamba_layer_groups:
+                if mamba_has_pp:
+                    expected_mamba_groups = mamba_cfg.pp_stage_layer_groups(req.pp_rank)
+                    if expected_mamba_groups != req.mamba_layer_groups:
+                        raise ValueError(
+                            f"Mamba layer groups differ from PP stage {req.pp_rank} layout: "
+                            f"worker={registration_key}"
+                        )
+                elif self.mamba_layer_groups is not None and self.mamba_layer_groups != req.mamba_layer_groups:
                     raise ValueError("Mamba layer groups differ across GPU registrations")
                 for group, layout, handles in zip(*mamba_fields):
                     if (layout.tokens_per_block != 1 or layout.kv_dim != 1
@@ -156,9 +172,12 @@ class TransferManager:
             try:
                 self.all_gpu_blocks[registration_key] = req.handles
                 if req.mamba_layer_groups is not None:
-                    self.mamba_layer_groups = req.mamba_layer_groups
-                    self.all_mamba_gpu_blocks_per_group[registration_key] = req.mamba_handles_per_group
-                    self.all_mamba_gpu_layouts_per_group[registration_key] = req.mamba_gpu_layouts
+                    self.mamba_layer_groups = (
+                        list(mamba_cfg.layer_groups) if mamba_has_pp else req.mamba_layer_groups
+                    )
+                    if req.mamba_layer_groups:
+                        self.all_mamba_gpu_blocks_per_group[registration_key] = req.mamba_handles_per_group
+                        self.all_mamba_gpu_layouts_per_group[registration_key] = req.mamba_gpu_layouts
                 self.all_gpu_layouts[registration_key] = req.gpu_layout
                 self.gpu_device_id_mapping[registration_key] = req.device_id
                 self.gpu_numa_identity_mapping[registration_key] = (
@@ -184,7 +203,20 @@ class TransferManager:
                         req.swa_handles_per_group
                     )
                     if req.swa_layer_groups is not None:
-                        if self.swa_layer_groups is None:
+                        if (
+                            self.cache_config.swa is not None
+                            and self.cache_config.swa.has_pp_stage_layout
+                        ):
+                            expected_swa = self.cache_config.swa.pp_stage_layer_groups(
+                                req.pp_rank
+                            )
+                            if expected_swa != req.swa_layer_groups:
+                                raise ValueError(
+                                    f"SWA layer groups differ for pp_rank={req.pp_rank}: "
+                                    f"worker={registration_key}"
+                                )
+                            self.swa_layer_groups = self.cache_config.swa.layer_groups
+                        elif self.swa_layer_groups is None:
                             self.swa_layer_groups = req.swa_layer_groups
                         elif self.swa_layer_groups != req.swa_layer_groups:
                             raise ValueError(
@@ -507,9 +539,24 @@ class TransferManager:
         # KVManager; this path covers late discovery at GPU registration.
         recompute_cache_block_counts(self.model_config, self.cache_config)
         if self.mamba_layer_groups is not None:
-            if set(self.all_mamba_gpu_blocks_per_group) != set(self.all_gpu_blocks):
-                raise ValueError("Every TP rank must register Mamba state")
-            configure_mamba_pool(self.model_config, self.cache_config, self.mamba_layer_groups)
+            mamba_cfg = self.cache_config.mamba
+            if mamba_cfg is not None and mamba_cfg.has_pp_stage_layout:
+                expected_mamba_keys = {
+                    k for k, wk in self.gpu_worker_key_mapping.items()
+                    if mamba_cfg.pp_stage_layer_groups(wk.pp_rank)
+                }
+                if set(self.all_mamba_gpu_blocks_per_group) != expected_mamba_keys:
+                    raise ValueError("Every TP rank on Mamba-owning PP stages must register Mamba state")
+                configure_mamba_pool(
+                    self.model_config,
+                    self.cache_config,
+                    self.mamba_layer_groups,
+                    pp_stage_group_counts=mamba_cfg.pp_stage_group_counts,
+                )
+            else:
+                if set(self.all_mamba_gpu_blocks_per_group) != set(self.all_gpu_blocks):
+                    raise ValueError("Every TP rank must register Mamba state")
+                configure_mamba_pool(self.model_config, self.cache_config, self.mamba_layer_groups)
         elif self.cache_config.enable_mamba_transfer:
             raise ValueError("Mamba transfer enabled but no state registered")
 
