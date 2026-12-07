@@ -364,6 +364,7 @@ class FlexKVConnector:
     """
 
     supports_draft_cache = True
+    supports_mamba_draft_cache = True
     _chunked_namespace_supported = True
 
     @property
