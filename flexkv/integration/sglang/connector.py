@@ -5147,7 +5147,9 @@ class FlexKVConnector:
         reply_addr = getattr(self, "_pp_stage_reply_addr", None)
         if pull is None:
             ctx = zmq.Context.instance()
-            reply_addr = f"ipc:///tmp/flexkv_pp_reply_{os.getpid()}_{self.rank_info.pp_rank}"
+            seq = getattr(self, "_pp_stage_reply_seq", 0) + 1
+            self._pp_stage_reply_seq = seq
+            reply_addr = f"ipc:///tmp/flexkv_pp_reply_{os.getpid()}_{self.rank_info.pp_rank}_{seq}"
             try:
                 os.unlink(reply_addr.removeprefix("ipc://"))
             except FileNotFoundError:
@@ -5161,11 +5163,18 @@ class FlexKVConnector:
     def _recv_pp_stage_reply(self, pull: Any, timeout_s: float, op_name: str) -> Any:
         timeout_ms = max(1, int(float(timeout_s) * 1000))
         if pull.poll(timeout_ms) == 0:
+            old_addr = getattr(self, "_pp_stage_reply_addr", None)
             try:
                 pull.close(linger=0)
             except Exception:
                 pass
+            if old_addr and old_addr.startswith("ipc://"):
+                try:
+                    os.unlink(old_addr.removeprefix("ipc://"))
+                except FileNotFoundError:
+                    pass
             self._pp_stage_reply_zmq = None
+            self._pp_stage_reply_addr = None
             raise TimeoutError(
                 f"PP stage RPC '{op_name}' timed out after {timeout_s:.1f}s "
                 f"(pp_rank={self.rank_info.pp_rank})"

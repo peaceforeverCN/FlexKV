@@ -2446,8 +2446,20 @@ class KVTaskEngine(KVTaskManager):
                 f"[FlexKV-PP-Load] parent_task={parent_task_id} launched L3 staging_task={staging_task_id} "
                 f"ops={staging_graph.num_ops}"
             )
-            for transfer_handle in self.transfer_handles:
-                transfer_handle.submit_batch([staging_graph])
+            try:
+                for transfer_handle in self.transfer_handles:
+                    transfer_handle.submit_batch([staging_graph])
+            except Exception as exc:
+                self.graph_to_task.pop(staging_graph.graph_id, None)
+                staging_task.status = TaskStatus.FAILED
+                staging_task.transfer_failed = True
+                staging_task.request_returned = True
+                if not getattr(parent, "_pp_stage_abort_reason", None):
+                    parent._pp_stage_abort_reason = f"L3 staging submit failed: {exc}"
+                _on_staging_abort()
+                remaining.discard(pp_rank)
+                _maybe_finalize_parent()
+                raise
 
         stage_graph = TransferOpGraph.create_empty_graph()
         op_id_map: Dict[int, int] = {}
@@ -2584,6 +2596,12 @@ class KVTaskEngine(KVTaskManager):
                 cb = parent.callback
                 parent.callback = None
                 invoke_op_callback(cb)
+            parent.request_returned = True
+            if parent.graph is not None:
+                self.graph_to_task.pop(parent.graph.graph_id, None)
+            parent.shed_heavy_resources()
+            if hasattr(self, "_terminal_tasks"):
+                self._terminal_tasks[parent_task_id] = time.monotonic()
 
     @on_runtime
     def cancel_tasks(self, task_ids: Union[int, List[int]]) -> None:

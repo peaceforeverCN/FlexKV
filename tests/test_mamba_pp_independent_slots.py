@@ -999,6 +999,79 @@ def test_launch_pp_stage_load_h2d_submit_exception_fails_queued_tasks():
     assert pin_releases == ["released"]
 
 
+def test_launch_pp_stage_load_staging_submit_exception_does_not_hang_parent():
+    """If submitting the initial L3 staging graph raises, parent must abort cleanly and release on settle."""
+    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.model_config = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=2, dp_size=1, nnodes=1,
+    )
+    engine.cache_config = CacheConfig(enable_cpu=True, tokens_per_block=64, num_cpu_blocks=16)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    engine._task_id_counter = 70
+    engine._gen_task_id = lambda: setattr(engine, "_task_id_counter", engine._task_id_counter + 1) or engine._task_id_counter
+
+    class _FakeCE:
+        @staticmethod
+        def slot_mapping_to_block_ids(sm, tpb):
+            return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
+
+    class _BrokenTH:
+        @staticmethod
+        def submit_batch(graphs):
+            raise RuntimeError("staging submit failed")
+
+        @staticmethod
+        def shutdown():
+            pass
+
+    engine.cache_engine = _FakeCE()
+    engine.transfer_handles = [_BrokenTH()]
+
+    parent_graph = TransferOpGraph.create_empty_graph()
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([10], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+        mooncake_store_block_hashes=np.array([901], dtype=np.int64),
+    ))
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.H2D,
+        src_block_ids=np.array([10], dtype=np.int64),
+        dst_block_ids=np.array([-1], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+    ))
+    pin_releases = []
+    parent = KVTask(
+        task_id=9, task_type=TaskType.GET, task_end_op_id=-1,
+        task_end_op_finished=False, status=TaskStatus.UNREADY,
+        token_ids=np.zeros(64, dtype=np.int64),
+        slot_mapping=np.arange(64, dtype=np.int64),
+        token_mask=None, graph=parent_graph,
+        return_mask=np.ones(64, dtype=np.bool_),
+        callback=lambda: pin_releases.append("released"),
+        op_callback_dict={},
+    )
+    engine.tasks[9] = parent
+    engine.graph_to_task[parent_graph.graph_id] = 9
+
+    with pytest.raises(RuntimeError, match="staging submit failed"):
+        engine.launch_pp_stage_load(9, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([1]))
+    assert getattr(parent, "_pp_staging_state", None) == "failed"
+    assert pin_releases == []
+
+    # PP1 cancels -> last stage settles, parent graph is popped and resources released
+    engine.cancel_pp_stage_load(9, pp_rank=1, reason="peer failed")
+    assert parent.status == TaskStatus.FAILED
+    assert parent.request_returned is True
+    assert parent.graph is None
+    assert parent_graph.graph_id not in engine.graph_to_task
+    assert pin_releases == ["released"]
+
 
 def test_mooncake_store_backend_and_cache_engine_wire_layout_version():
     """MooncakeStoreBackend and MooncakeStoreCacheEngine must both include cache_config.mooncake_store_layout_version."""
@@ -1037,4 +1110,3 @@ def test_mooncake_store_backend_and_cache_engine_wire_layout_version():
     ce.total_layers = cfg.mooncake_store_total_layers
     ce.layout_version = cfg.mooncake_store_layout_version
     assert ce._build_pool_key("777", PoolKind.MAMBA) == keys[0]
-
