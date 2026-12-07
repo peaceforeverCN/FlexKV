@@ -2297,6 +2297,13 @@ class KVTaskEngine(KVTaskManager):
         if pp_rank < 0 or pp_rank >= pp_size:
             raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
 
+        def _next_pp_internal_task_id() -> int:
+            nxt = getattr(self, "_pp_internal_task_id_counter", 1 << 29)
+            while nxt in self.tasks:
+                nxt += 1
+            self._pp_internal_task_id_counter = nxt + 1
+            return nxt
+
         def _maybe_finalize_parent() -> None:
             rem = getattr(parent, "_pp_stage_remaining", None)
             if rem or getattr(parent, "_pp_staging_state", "done") == "running":
@@ -2370,9 +2377,7 @@ class KVTaskEngine(KVTaskManager):
                     staging_op_callbacks[cloned_staging.op_id] = parent.op_callback_dict[orig_op.op_id]
                 last_staging_op_id = cloned_staging.op_id
 
-            staging_task_id = self._gen_task_id()
-            while staging_task_id in self.tasks:
-                staging_task_id = self._gen_task_id()
+            staging_task_id = _next_pp_internal_task_id()
 
             def _on_staging_abort() -> None:
                 if getattr(parent, "_pp_staging_state", None) != "running":
@@ -2495,9 +2500,7 @@ class KVTaskEngine(KVTaskManager):
                 raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
         stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
 
-        child_task_id = self._gen_task_id()
-        while child_task_id in self.tasks:
-            child_task_id = self._gen_task_id()
+        child_task_id = _next_pp_internal_task_id()
 
         def _on_stage_abort() -> None:
             parent._pp_stage_aborted = True
