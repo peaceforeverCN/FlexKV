@@ -919,6 +919,7 @@ class CacheConfig:
     mooncake_store_node_layer_start: int = 0
     mooncake_store_node_layer_end: int = 0
     mooncake_store_total_layers: int = 0
+    mooncake_store_layout_version: str = ""
 
     # Stored for deferred recomputation when layer_groups become known
     _user_cpu_cache_gb: float = 0
@@ -1186,6 +1187,7 @@ class UserConfig:
     mooncake_store_node_layer_start: int = 0
     mooncake_store_node_layer_end: int = 0
     mooncake_store_total_layers: int = 0
+    mooncake_store_layout_version: str = ""
 
     # distributed zmq configs
     local_zmq_ip: Optional[str] = None
@@ -1517,6 +1519,11 @@ def configure_mamba_pool(
     cache_config.num_ssd_blocks = ssd_blocks
     cache_config.num_remote_blocks = remote_blocks
     cache_config.remote_cache_path = remote_paths
+    if not getattr(cache_config, "_mooncake_layout_version_explicit", False):
+        from flexkv.external.mooncake_store_keys import build_layout_fingerprint
+        cache_config.mooncake_store_layout_version = build_layout_fingerprint(
+            model_config, cache_config
+        )
 
 
 def recompute_cache_block_counts(
@@ -1681,6 +1688,16 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     if int(rank_info.model_config.nnodes) == 1:
         cache_config.mooncake_store_node_layer_start = 0
         cache_config.mooncake_store_node_layer_end = int(rank_info.model_config.num_layers)
+    explicit_lv = str(getattr(user_config, "mooncake_store_layout_version", "") or "")
+    if explicit_lv:
+        cache_config.mooncake_store_layout_version = explicit_lv
+        cache_config._mooncake_layout_version_explicit = True
+    else:
+        from flexkv.external.mooncake_store_keys import build_layout_fingerprint
+        cache_config.mooncake_store_layout_version = build_layout_fingerprint(
+            rank_info.model_config, cache_config
+        )
+        cache_config._mooncake_layout_version_explicit = False
     # Update derived flags after setting p2p and remote configs
     cache_config.enable_kv_sharing = (cache_config.enable_p2p_cpu or
                                       cache_config.enable_p2p_ssd or

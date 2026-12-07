@@ -612,3 +612,339 @@ def test_mooncake_store_keys_isolate_uneven_pp4_and_mamba_layouts():
     k_mamba = build_key(12345, PoolKind.MAMBA, pp_rank=0, pp_size=4, node_layer_start=0, node_layer_end=45, total_layers=45, layout_version=fp_pp4)
     assert len({k_pp4, k_pp1, k_mamba}) == 3
     assert f"_lv_{fp_pp4}" in k_pp4 and f"_lv_{fp_pp4}" in k_mamba
+
+
+def test_launch_pp_stage_load_l3_staging_success_gates_h2d():
+    """L3 REMOTE2H staging ops run once and gate per-stage H2D until staging completes."""
+    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.model_config = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    engine.cache_config = CacheConfig(enable_cpu=True, tokens_per_block=64, num_cpu_blocks=16)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    engine._task_id_counter = 10
+    engine._gen_task_id = lambda: setattr(engine, "_task_id_counter", engine._task_id_counter + 1) or engine._task_id_counter
+
+    class _FakeCE:
+        @staticmethod
+        def slot_mapping_to_block_ids(sm, tpb):
+            return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
+
+    submitted_graphs = []
+
+    class _FakeTH:
+        @staticmethod
+        def submit_batch(graphs):
+            submitted_graphs.extend(graphs)
+
+        @staticmethod
+        def shutdown():
+            pass
+
+    engine.cache_engine = _FakeCE()
+    engine.transfer_handles = [_FakeTH()]
+
+    parent_graph = TransferOpGraph.create_empty_graph()
+    full_r2h = TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0, 1], dtype=np.int64),
+        dst_block_ids=np.array([10, 11], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+        mooncake_store_block_hashes=np.array([111, 222], dtype=np.int64),
+    )
+    mamba_r2h = TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([3], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.MAMBA,
+        mooncake_store_block_hashes=np.array([222], dtype=np.int64),
+    )
+    full_h2d = TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.H2D,
+        src_block_ids=np.array([10, 11], dtype=np.int64),
+        dst_block_ids=np.array([-1, -1], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+    )
+    mamba_h2d = TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.H2D,
+        src_block_ids=np.array([3], dtype=np.int64),
+        dst_block_ids=np.array([-1], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.MAMBA,
+    )
+    for op in (full_r2h, mamba_r2h, full_h2d, mamba_h2d):
+        parent_graph.add_transfer_op(op)
+
+    op_cb_calls = []
+    pin_releases = []
+    parent = KVTask(
+        task_id=5, task_type=TaskType.GET, task_end_op_id=-1,
+        task_end_op_finished=False, status=TaskStatus.UNREADY,
+        token_ids=np.zeros(128, dtype=np.int64),
+        slot_mapping=np.arange(128, dtype=np.int64),
+        token_mask=None, graph=parent_graph,
+        return_mask=np.ones(128, dtype=np.bool_),
+        callback=lambda: pin_releases.append("released"),
+        op_callback_dict={
+            full_r2h.op_id: lambda: op_cb_calls.append("full_r2h"),
+            mamba_r2h.op_id: lambda: op_cb_calls.append("mamba_r2h"),
+        },
+    )
+    engine.tasks[5] = parent
+
+    # PP0 and PP1 launch while staging is still running -> ONLY 1 staging graph submitted!
+    st0 = engine.launch_pp_stage_load(5, pp_rank=0, slot_mapping=np.arange(128, dtype=np.int64), mamba_slot_mapping=np.array([1]))
+    st1 = engine.launch_pp_stage_load(5, pp_rank=1, slot_mapping=np.arange(128, 256, dtype=np.int64), mamba_slot_mapping=np.array([2]))
+    assert len(submitted_graphs) == 1
+    staging_graph = submitted_graphs[0]
+    assert {op.transfer_type for op in staging_graph._op_map.values()} == {TransferType.REMOTE2H}
+    staging_tid = engine.graph_to_task[staging_graph.graph_id]
+    staging_task = engine.tasks[staging_tid]
+    assert len(staging_task.op_callback_dict) == 2
+
+    # Simulate staging completion (op callbacks + task callback)
+    for cb in staging_task.op_callback_dict.values():
+        cb()
+    staging_task.callback()
+    assert sorted(op_cb_calls) == ["full_r2h", "mamba_r2h"]
+    # Now PP0 and PP1 H2D stage graphs should have been released!
+    assert len(submitted_graphs) == 3
+    assert {op.target_pp_rank for op in submitted_graphs[1]._op_map.values()} == {0}
+    assert {op.target_pp_rank for op in submitted_graphs[2]._op_map.values()} == {1}
+
+    # PP2 & PP3 launch after staging is done -> submitted immediately
+    st2 = engine.launch_pp_stage_load(5, pp_rank=2, slot_mapping=np.arange(256, 384, dtype=np.int64), mamba_slot_mapping=np.array([3]))
+    st3 = engine.launch_pp_stage_load(5, pp_rank=3, slot_mapping=np.arange(384, 512, dtype=np.int64), mamba_slot_mapping=np.array([4]))
+    assert len(submitted_graphs) == 5
+
+    # Complete all 4 PP stages -> parent pin released once
+    for st in (st0, st1, st2):
+        engine.tasks[st].callback()
+        assert pin_releases == []
+    engine.tasks[st3].callback()
+    assert pin_releases == ["released"]
+    assert parent.status == TaskStatus.COMPLETED
+
+
+def test_launch_pp_stage_load_l3_staging_failure_aborts_waiting_stages():
+    """If L3 REMOTE2H staging fails, queued PP stages fail cleanly and parent pins release once all settle."""
+    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.model_config = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    engine.cache_config = CacheConfig(enable_cpu=True, tokens_per_block=64, num_cpu_blocks=16)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    engine._task_id_counter = 20
+    engine._gen_task_id = lambda: setattr(engine, "_task_id_counter", engine._task_id_counter + 1) or engine._task_id_counter
+
+    class _FakeCE:
+        @staticmethod
+        def slot_mapping_to_block_ids(sm, tpb):
+            return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
+
+    submitted_graphs = []
+
+    class _FakeTH:
+        @staticmethod
+        def submit_batch(graphs):
+            submitted_graphs.extend(graphs)
+
+        @staticmethod
+        def shutdown():
+            pass
+
+    engine.cache_engine = _FakeCE()
+    engine.transfer_handles = [_FakeTH()]
+
+    parent_graph = TransferOpGraph.create_empty_graph()
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([10], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+        mooncake_store_block_hashes=np.array([999], dtype=np.int64),
+    ))
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.H2D,
+        src_block_ids=np.array([10], dtype=np.int64),
+        dst_block_ids=np.array([-1], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+    ))
+    pin_releases = []
+    parent = KVTask(
+        task_id=6, task_type=TaskType.GET, task_end_op_id=-1,
+        task_end_op_finished=False, status=TaskStatus.UNREADY,
+        token_ids=np.zeros(64, dtype=np.int64),
+        slot_mapping=np.arange(64, dtype=np.int64),
+        token_mask=None, graph=parent_graph,
+        return_mask=np.ones(64, dtype=np.bool_),
+        callback=lambda: pin_releases.append("released"),
+        op_callback_dict={},
+    )
+    engine.tasks[6] = parent
+
+    st0 = engine.launch_pp_stage_load(6, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([1]))
+    st1 = engine.launch_pp_stage_load(6, pp_rank=1, slot_mapping=np.arange(64, 128, dtype=np.int64), mamba_slot_mapping=np.array([2]))
+    assert len(submitted_graphs) == 1
+
+    # Simulate Mooncake REMOTE2H failure
+    staging_tid = engine.graph_to_task[submitted_graphs[0].graph_id]
+    staging_task = engine.tasks[staging_tid]
+    staging_task.transfer_failed = True
+    staging_task.callback()
+
+    # Queued H2D stages were never submitted and are marked FAILED
+    assert len(submitted_graphs) == 1
+    assert engine.tasks[st0].status == TaskStatus.FAILED
+    assert engine.tasks[st1].status == TaskStatus.FAILED
+    assert pin_releases == []  # PP2 & PP3 not settled yet
+
+    # PP2 & PP3 try to launch -> immediately rejected and settled
+    with pytest.raises(RuntimeError, match="L3 staging transfer failed"):
+        engine.launch_pp_stage_load(6, pp_rank=2, slot_mapping=np.arange(128, 192, dtype=np.int64), mamba_slot_mapping=np.array([3]))
+    with pytest.raises(RuntimeError, match="L3 staging transfer failed"):
+        engine.launch_pp_stage_load(6, pp_rank=3, slot_mapping=np.arange(192, 256, dtype=np.int64), mamba_slot_mapping=np.array([4]))
+    assert pin_releases == ["released"]
+    assert parent.status == TaskStatus.FAILED
+
+
+def test_launch_pp_stage_load_single_stage_h2d_failure_fails_parent():
+    """If PP1 H2D aborts after PP0 succeeded, parent must end FAILED (not COMPLETED) and abort remaining stages."""
+    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.model_config = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    engine.cache_config = CacheConfig(enable_cpu=True, tokens_per_block=64, num_cpu_blocks=16)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    engine._task_id_counter = 30
+    engine._gen_task_id = lambda: setattr(engine, "_task_id_counter", engine._task_id_counter + 1) or engine._task_id_counter
+
+    class _FakeCE:
+        @staticmethod
+        def slot_mapping_to_block_ids(sm, tpb):
+            return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
+
+    class _FakeTH:
+        @staticmethod
+        def submit_batch(graphs):
+            pass
+
+        @staticmethod
+        def shutdown():
+            pass
+
+    engine.cache_engine = _FakeCE()
+    engine.transfer_handles = [_FakeTH()]
+
+    parent_graph = TransferOpGraph.create_empty_graph()
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.H2D,
+        src_block_ids=np.array([2], dtype=np.int64),
+        dst_block_ids=np.array([-1], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.MAMBA,
+    ))
+    pin_releases = []
+    parent = KVTask(
+        task_id=7, task_type=TaskType.GET, task_end_op_id=-1,
+        task_end_op_finished=False, status=TaskStatus.UNREADY,
+        token_ids=np.zeros(64, dtype=np.int64),
+        slot_mapping=np.arange(64, dtype=np.int64),
+        token_mask=None, graph=parent_graph,
+        return_mask=np.ones(64, dtype=np.bool_),
+        callback=lambda: pin_releases.append("released"),
+        op_callback_dict={},
+    )
+    engine.tasks[7] = parent
+
+    st0 = engine.launch_pp_stage_load(7, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([7]))
+    st1 = engine.launch_pp_stage_load(7, pp_rank=1, slot_mapping=np.arange(64, 128, dtype=np.int64), mamba_slot_mapping=np.array([12]))
+
+    # PP0 succeeds, PP1 H2D aborts
+    engine.tasks[st0].callback()
+    engine.tasks[st1].callback.abort()
+    assert pin_releases == []  # PP2 & PP3 not settled yet
+
+    # PP2 tries to launch -> rejected because PP1 failed
+    with pytest.raises(RuntimeError, match="pp_rank=1 H2D failed"):
+        engine.launch_pp_stage_load(7, pp_rank=2, slot_mapping=np.arange(128, 192, dtype=np.int64), mamba_slot_mapping=np.array([13]))
+    # PP3 cancels -> all 4 settled -> parent MUST be FAILED, not COMPLETED
+    engine.cancel_pp_stage_load(7, pp_rank=3, reason="peer failed")
+    assert pin_releases == ["released"]
+    assert parent.status == TaskStatus.FAILED
+
+
+def test_layout_fingerprint_includes_mamba_num_kv_heads():
+    """Changing Mamba LayerGroupSpec.num_kv_heads must change the Mooncake layout fingerprint."""
+    from flexkv.common.config import MambaPoolConfig
+    from flexkv.external.mooncake_store_keys import build_layout_fingerprint
+
+    m_cfg = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    c1 = CacheConfig(
+        enable_cpu=True, tokens_per_block=256, num_cpu_blocks=16,
+        mamba=MambaPoolConfig(
+            enabled=True,
+            layer_groups=[LayerGroupSpec(num_layers=34, num_kv_heads=1, head_size=128, layer_indices=list(range(34)), dtype=torch.bfloat16)],
+        ),
+    )
+    c2 = CacheConfig(
+        enable_cpu=True, tokens_per_block=256, num_cpu_blocks=16,
+        mamba=MambaPoolConfig(
+            enabled=True,
+            layer_groups=[LayerGroupSpec(num_layers=34, num_kv_heads=2, head_size=128, layer_indices=list(range(34)), dtype=torch.bfloat16)],
+        ),
+    )
+    assert build_layout_fingerprint(m_cfg, c1) != build_layout_fingerprint(m_cfg, c2)
+
+
+def test_mooncake_store_backend_and_cache_engine_wire_layout_version():
+    """MooncakeStoreBackend and MooncakeStoreCacheEngine must both include cache_config.mooncake_store_layout_version."""
+    from types import SimpleNamespace
+    from flexkv.external.mooncake_store_keys import PoolKind
+    from flexkv.external.mooncake_store_utils import MooncakeStoreCacheEngine
+    from flexkv.transfer.backends import MooncakeStoreBackend
+
+    cfg = CacheConfig(
+        enable_cpu=True, tokens_per_block=256, num_cpu_blocks=16,
+        use_mooncake_store_backend=True,
+        mooncake_store_config_path="/tmp/dummy_mooncake.json",
+        mooncake_store_pp_rank=0, mooncake_store_pp_size=4,
+        mooncake_store_node_layer_start=0, mooncake_store_node_layer_end=45,
+        mooncake_store_total_layers=45,
+        mooncake_store_layout_version="deadbeef1234",
+    )
+    backend = MooncakeStoreBackend(cache_config=cfg, pool_kind=PoolKind.MAMBA)
+    backend._cpu_buffer = torch.zeros(4, 16, dtype=torch.uint8)
+    backend.block_size_bytes = 16
+    op = SimpleNamespace(
+        transfer_type=TransferType.H2REMOTE,
+        valid_block_num=1,
+        pool_id=PoolId.MAMBA,
+        mooncake_store_block_hashes=np.array([777], dtype=np.int64),
+        mooncake_store_swa_block_hashes=None,
+    )
+    _, _, keys = backend._keys_and_ptrs(op, torch.tensor([2]), torch.tensor([0]))
+    assert keys == ["777_FlexKV_mamba_lv_deadbeef1234"]
+
+    ce = MooncakeStoreCacheEngine.__new__(MooncakeStoreCacheEngine)
+    ce.pp_rank = cfg.mooncake_store_pp_rank
+    ce.pp_size = cfg.mooncake_store_pp_size
+    ce.node_layer_start = cfg.mooncake_store_node_layer_start
+    ce.node_layer_end = cfg.mooncake_store_node_layer_end
+    ce.total_layers = cfg.mooncake_store_total_layers
+    ce.layout_version = cfg.mooncake_store_layout_version
+    assert ce._build_pool_key("777", PoolKind.MAMBA) == keys[0]
+

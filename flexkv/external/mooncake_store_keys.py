@@ -51,7 +51,7 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
             parts.append(
                 f"mamba={getattr(mcfg, 'pp_stage_group_counts', None)}:"
                 + ",".join(
-                    f"{g.num_layers}:{g.head_size}:{g.dtype}:{g.layer_indices}"
+                    f"{g.num_layers}:{g.num_kv_heads}:{g.head_size}:{g.dtype}:{g.layer_indices}"
                     for g in mlgs
                 )
             )

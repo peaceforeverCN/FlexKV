@@ -388,7 +388,7 @@ class MambaPlannerMixin:
                     ssd_slot_ids=remote_slot if device == DeviceType.SSD else None,
                     remote_slot_ids=remote_slot if device == DeviceType.REMOTE else None,
                     dp_client_id=dp_client_id,
-                    mooncake_tail_hashes=sequence.block_hashes[end - 1:end] if mooncake else None)
+                    mooncake_tail_hashes=list(sequence.block_hashes[end - 1:end]) if mooncake else None)
                 state_read = next(i for i in graph._op_map
                                   if i not in before and i != state_id)
                 reads = [full_read, state_read]
@@ -492,7 +492,7 @@ class MambaPlannerMixin:
                 state_id = sidecar.build_swa_op(
                     graph, transfer, np.array([slot], dtype=np.int64),
                     np.array([target_slot], dtype=np.int64), dp_client_id=dp_client_id,
-                    mooncake_tail_hashes=sequence.block_hashes[end - 1:end] if mooncake else None)
+                    mooncake_tail_hashes=list(sequence.block_hashes[end - 1:end]) if mooncake else None)
                 # Order the Mooncake checkpoint after the Full writer. A
                 # partial Full result may still run its successors; the joint
                 # remote probe independently verifies the complete Full prefix.

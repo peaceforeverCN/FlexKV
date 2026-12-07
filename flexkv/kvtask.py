@@ -2251,6 +2251,7 @@ class KVTaskEngine(KVTaskManager):
         The parent GET task's CPU/Mamba read pins stay alive until all ``pp_size`` stages
         have completed their stage-local H2D transfers.
         """
+        from flexkv.cache.cache_engine import TransferPlanHandle
         from flexkv.common.transfer import TransferOp
 
         parent = self.tasks.get(parent_task_id)
@@ -2262,6 +2263,22 @@ class KVTaskEngine(KVTaskManager):
         if pp_rank < 0 or pp_rank >= pp_size:
             raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
 
+        def _maybe_finalize_parent() -> None:
+            rem = getattr(parent, "_pp_stage_remaining", None)
+            if rem or getattr(parent, "_pp_staging_state", "done") == "running":
+                return
+            if parent.status in (TaskStatus.RUNNING, TaskStatus.CANCELLED):
+                if getattr(parent, "_pp_stage_failed", False):
+                    parent.status = TaskStatus.FAILED
+                elif getattr(parent, "_pp_stage_aborted", False):
+                    parent.status = TaskStatus.CANCELLED
+                else:
+                    parent.status = TaskStatus.COMPLETED
+                if parent.callback is not None:
+                    cb = parent.callback
+                    parent.callback = None
+                    invoke_op_callback(cb)
+
         remaining = getattr(parent, "_pp_stage_remaining", None)
         if remaining is None:
             remaining = set(range(pp_size))
@@ -2271,15 +2288,110 @@ class KVTaskEngine(KVTaskManager):
                 parent.status = TaskStatus.RUNNING
         if getattr(parent, "_pp_stage_aborted", False) or parent.status == TaskStatus.CANCELLED:
             remaining.discard(pp_rank)
-            if not remaining and parent.callback is not None:
-                cb = parent.callback
-                parent.callback = None
-                invoke_op_callback(cb)
+            _maybe_finalize_parent()
             reason = getattr(parent, "_pp_stage_abort_reason", "cancelled")
             raise RuntimeError(f"Parent GET task {parent_task_id} aborted: {reason}")
         if pp_rank in parent._pp_stage_launched:
             raise ValueError(f"pp_rank={pp_rank} already launched for task {parent_task_id}")
         parent._pp_stage_launched.add(pp_rank)
+
+        # If the parent GET plan pulls from L3 (REMOTE2H / DISK2H), execute those
+        # staging reads once on the shared host CPU pool before dispatching any
+        # per-stage H2D graph.
+        staging_ops = [
+            op for op in parent.graph._op_map.values()
+            if op.transfer_type in (TransferType.REMOTE2H, TransferType.DISK2H)
+        ]
+        if staging_ops and getattr(parent, "_pp_staging_state", None) is None:
+            parent._pp_staging_state = "running"
+            parent._pp_waiting_stage_loads = []
+            staging_graph = TransferOpGraph.create_empty_graph()
+            staging_op_callbacks: Dict[int, Callable] = {}
+            last_staging_op_id = -1
+            for orig_op in staging_ops:
+                cloned_staging = TransferOp(
+                    graph_id=staging_graph.graph_id,
+                    transfer_type=orig_op.transfer_type,
+                    src_block_ids=orig_op.src_block_ids.copy(),
+                    dst_block_ids=orig_op.dst_block_ids.copy(),
+                    dp_client_id=orig_op.dp_client_id,
+                    pool_id=orig_op.pool_id,
+                    mooncake_store_block_hashes=(
+                        orig_op.mooncake_store_block_hashes.copy()
+                        if orig_op.mooncake_store_block_hashes is not None else None
+                    ),
+                    mooncake_store_swa_block_hashes=(
+                        list(orig_op.mooncake_store_swa_block_hashes)
+                        if orig_op.mooncake_store_swa_block_hashes is not None else None
+                    ),
+                )
+                staging_graph.add_transfer_op(cloned_staging)
+                if orig_op.op_id in parent.op_callback_dict:
+                    staging_op_callbacks[cloned_staging.op_id] = parent.op_callback_dict[orig_op.op_id]
+                last_staging_op_id = cloned_staging.op_id
+
+            staging_task_id = self._gen_task_id()
+            while staging_task_id in self.tasks:
+                staging_task_id = self._gen_task_id()
+
+            def _on_staging_abort() -> None:
+                if getattr(parent, "_pp_staging_state", None) != "running":
+                    return
+                parent._pp_staging_state = "failed"
+                parent._pp_stage_aborted = True
+                parent._pp_stage_failed = True
+                if not getattr(parent, "_pp_stage_abort_reason", None):
+                    parent._pp_stage_abort_reason = "L3 staging transfer failed"
+                staging_task.request_returned = True
+                waiting = list(getattr(parent, "_pp_waiting_stage_loads", []))
+                parent._pp_waiting_stage_loads = []
+                for pending_child, pending_graph, pending_done in waiting:
+                    self.graph_to_task.pop(pending_graph.graph_id, None)
+                    pending_child.status = TaskStatus.FAILED
+                    pending_child.transfer_failed = True
+                    pending_done()
+                _maybe_finalize_parent()
+
+            def _on_staging_done() -> None:
+                if getattr(parent, "_pp_staging_state", None) != "running":
+                    return
+                if (staging_task.transfer_failed
+                        or staging_task.cancel_requested
+                        or getattr(parent, "_pp_stage_aborted", False)):
+                    _on_staging_abort()
+                    return
+                parent._pp_staging_state = "done"
+                staging_task.request_returned = True
+                waiting = list(getattr(parent, "_pp_waiting_stage_loads", []))
+                parent._pp_waiting_stage_loads = []
+                graphs_to_submit = [g for _, g, _ in waiting]
+                if graphs_to_submit:
+                    for transfer_handle in self.transfer_handles:
+                        transfer_handle.submit_batch(graphs_to_submit)
+                _maybe_finalize_parent()
+
+            staging_task = KVTask(
+                task_id=staging_task_id,
+                task_type=TaskType.GET,
+                task_end_op_id=last_staging_op_id,
+                task_end_op_finished=False,
+                status=TaskStatus.RUNNING,
+                token_ids=parent.token_ids,
+                slot_mapping=parent.slot_mapping,
+                token_mask=parent.token_mask,
+                graph=staging_graph,
+                return_mask=parent.return_mask,
+                callback=TransferPlanHandle(_on_staging_done, _on_staging_abort),
+                op_callback_dict=staging_op_callbacks,
+            )
+            self.tasks[staging_task_id] = staging_task
+            self.graph_to_task[staging_graph.graph_id] = staging_task_id
+            flexkv_logger.info(
+                f"[FlexKV-PP-Load] parent_task={parent_task_id} launched L3 staging_task={staging_task_id} "
+                f"ops={staging_graph.num_ops}"
+            )
+            for transfer_handle in self.transfer_handles:
+                transfer_handle.submit_batch([staging_graph])
 
         stage_graph = TransferOpGraph.create_empty_graph()
         op_id_map: Dict[int, int] = {}
@@ -2319,19 +2431,24 @@ class KVTaskEngine(KVTaskManager):
         while child_task_id in self.tasks:
             child_task_id = self._gen_task_id()
 
-        def _on_stage_done() -> None:
+        def _on_stage_abort() -> None:
+            parent._pp_stage_aborted = True
+            parent._pp_stage_failed = True
+            if not getattr(parent, "_pp_stage_abort_reason", None):
+                parent._pp_stage_abort_reason = f"pp_rank={pp_rank} H2D failed"
             rem = getattr(parent, "_pp_stage_remaining", None)
             if rem is not None:
                 rem.discard(pp_rank)
-                if not rem and parent.status in (TaskStatus.RUNNING, TaskStatus.CANCELLED):
-                    if not getattr(parent, "_pp_stage_aborted", False):
-                        parent.status = TaskStatus.COMPLETED
-                    else:
-                        parent.status = TaskStatus.CANCELLED
-                    if parent.callback is not None:
-                        cb = parent.callback
-                        parent.callback = None
-                        invoke_op_callback(cb)
+                _maybe_finalize_parent()
+
+        def _on_stage_done() -> None:
+            if child_task.transfer_failed or child_task.cancel_requested:
+                _on_stage_abort()
+                return
+            rem = getattr(parent, "_pp_stage_remaining", None)
+            if rem is not None:
+                rem.discard(pp_rank)
+                _maybe_finalize_parent()
 
         child_task = KVTask(
             task_id=child_task_id,
@@ -2344,7 +2461,7 @@ class KVTaskEngine(KVTaskManager):
             token_mask=parent.token_mask,
             graph=stage_graph,
             return_mask=parent.return_mask,
-            callback=_on_stage_done,
+            callback=TransferPlanHandle(_on_stage_done, _on_stage_abort),
             op_callback_dict={},
             mamba_slot_mapping=mamba_slots,
         )
@@ -2354,14 +2471,22 @@ class KVTaskEngine(KVTaskManager):
         flexkv_logger.info(
             f"[FlexKV-PP-Load] parent_task={parent_task_id} pp_rank={pp_rank} -> "
             f"stage_task={child_task_id} mamba_slot={mamba_slots.tolist() if mamba_slots is not None else None} "
-            f"full_slots[:4]={np.asarray(slot_mapping)[:4].tolist()}"
+            f"full_slots[:4]={np.asarray(slot_mapping)[:4].tolist()} "
+            f"staging_state={getattr(parent, '_pp_staging_state', 'none')}"
         )
-        if stage_graph.num_ops > 0:
-            for transfer_handle in self.transfer_handles:
-                transfer_handle.submit_batch([stage_graph])
-        else:
+        if stage_graph.num_ops == 0:
             child_task.status = TaskStatus.COMPLETED
             _on_stage_done()
+        elif getattr(parent, "_pp_staging_state", "done") == "running":
+            parent._pp_waiting_stage_loads.append((child_task, stage_graph, _on_stage_done))
+        elif getattr(parent, "_pp_staging_state", "done") == "failed":
+            self.graph_to_task.pop(stage_graph.graph_id, None)
+            child_task.status = TaskStatus.FAILED
+            child_task.transfer_failed = True
+            _on_stage_done()
+        else:
+            for transfer_handle in self.transfer_handles:
+                transfer_handle.submit_batch([stage_graph])
         return child_task_id
 
     @on_runtime
@@ -2385,8 +2510,11 @@ class KVTaskEngine(KVTaskManager):
         if not getattr(parent, "_pp_stage_abort_reason", None):
             parent._pp_stage_abort_reason = reason or f"pp_rank={pp_rank} cancelled"
         remaining.discard(int(pp_rank))
-        if not remaining:
-            parent.status = TaskStatus.CANCELLED
+        if not remaining and getattr(parent, "_pp_staging_state", "done") != "running":
+            parent.status = (
+                TaskStatus.FAILED if getattr(parent, "_pp_stage_failed", False)
+                else TaskStatus.CANCELLED
+            )
             if parent.callback is not None:
                 cb = parent.callback
                 parent.callback = None
