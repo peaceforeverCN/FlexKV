@@ -434,21 +434,23 @@ class KVServer:
             dp_client_id=req.dp_client_id,
             client_recv_port=req.client_recv_port,
         )
-        expected_swa = getattr(req, "swa_enabled", None)
-        if expected_swa is not None:
-            config = self.kv_task_engine.cache_config
-            server_swa = bool(config.swa is not None and config.swa.enabled)
-            errors = getattr(self, "_client_registration_errors", None)
-            if errors is None:
-                errors = self._client_registration_errors = {}
-            if expected_swa != server_swa:
+        errors = getattr(self, "_client_registration_errors", None)
+        if errors is None:
+            errors = self._client_registration_errors = {}
+        errors.pop(req.dp_client_id, None)
+        for name in ("swa", "mamba"):
+            expected = getattr(req, f"{name}_enabled", None)
+            if expected is None:
+                continue
+            pool_config = getattr(self.kv_task_engine.cache_config, name, None)
+            enabled = bool(pool_config is not None and pool_config.enabled)
+            if expected != enabled:
                 errors[req.dp_client_id] = (
-                    "FlexKV SWA capability mismatch between client and server: "
-                    f"client={expected_swa}, server={server_swa}. "
-                    "Encoder bounded replay requires a FULL-only server (swa=None)."
+                    f"FlexKV {name.upper()} capability mismatch between client and server: "
+                    f"client={expected}, server={enabled}. "
+                    "Client and server must register the same independent pools."
                 )
-            else:
-                errors.pop(req.dp_client_id, None)
+                break
 
     def _handle_is_ready_request(self, req: IsReadyRequest) -> None:
         """Handle ready state check request.
@@ -507,6 +509,7 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             swa_aware=req.swa_aware,
+            **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
             **({"count_only": True} if getattr(req, "count_only", False) else {}),
             **({"prepared_prefix": req.prepared_prefix}
                if getattr(req, "prepared_prefix", None) is not None else {}),
@@ -525,6 +528,7 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             **({"compact_result": True} if getattr(req, "compact_result", False) else {}),
+            **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
             **({"prepared_prefix": req.prepared_prefix} if getattr(req, "prepared_prefix", None) is not None else {}),
         )
         response = Response(dp_client_id=req.dp_client_id,
@@ -1056,6 +1060,8 @@ class KVServer:
                 task_ids=req.task_ids,
                 slot_mappings=req.slot_mappings,
                 swa_slot_mappings=req.swa_slot_mappings,
+                **({"mamba_slot_mappings": req.mamba_slot_mappings}
+                   if getattr(req, "mamba_slot_mappings", None) is not None else {}),
                 as_batch=req.as_batch,
                 batch_id=req.batch_id,
                 layerwise_transfer=req.layerwise_transfer,

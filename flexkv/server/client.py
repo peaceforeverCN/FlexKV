@@ -48,6 +48,7 @@ class KVDPClient:
         model_config: ModelConfig,
         dp_client_id: int,
         swa_enabled: Optional[bool] = None,
+        mamba_enabled: Optional[bool] = None,
     ):
         # Init inter-process communication
         context = zmq.Context(2)
@@ -62,6 +63,7 @@ class KVDPClient:
         self.server_recv_port = server_recv_port
         self.model_config = model_config
         self.swa_enabled = swa_enabled
+        self.mamba_enabled = mamba_enabled
 
         self._task_id_range = (self.dp_client_id * 10000000, (self.dp_client_id + 1) * 10000000)
         self._task_id_counter = self._task_id_range[0]
@@ -129,6 +131,7 @@ class KVDPClient:
             model_config=model_config,
             client_recv_port=client_recv_port,
             swa_enabled=getattr(self, "swa_enabled", None),
+            mamba_enabled=getattr(self, "mamba_enabled", None),
         )
         self.send_to_server.send_pyobj(register_req)
         flexkv_logger.info(f"DP client {self.dp_client_id} registered to server request sent!")
@@ -196,6 +199,7 @@ class KVDPClient:
         namespace: Optional[List[str]] = None,
         compact_result: bool = False,
         prepared_prefix=None,
+        mamba_aware: bool = False,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = PutMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -205,6 +209,7 @@ class KVDPClient:
             namespace=namespace,
             compact_result=compact_result,
             prepared_prefix=prepared_prefix,
+            mamba_aware=mamba_aware,
         )
         self.send_to_server.send_pyobj(req)
         response: Response = self.recv_from_server.recv_pyobj()
@@ -270,6 +275,7 @@ class KVDPClient:
         swa_aware: bool = False,
         prepared_prefix=None,
         count_only=False,
+        mamba_aware: bool = False,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = GetMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -281,6 +287,7 @@ class KVDPClient:
             swa_aware=swa_aware,
             prepared_prefix=prepared_prefix,
             count_only=count_only,
+            mamba_aware=mamba_aware,
         )
         self.send_to_server.send_pyobj(req)
         response: Response = self.recv_from_server.recv_pyobj()
@@ -299,11 +306,13 @@ class KVDPClient:
         swa_aware: bool = False,
         prepared_prefix=None,
         count_only=False,
+        mamba_aware: bool = False,
     ):
         """Reserve through the same persistent control owner as prefetch."""
         return self.control_async(
             "get_match", token_ids=token_ids, token_mask=token_mask,
             cpu_only=cpu_only, namespace=namespace, swa_aware=swa_aware,
+            **({"mamba_aware": True} if mamba_aware else {}),
             task_id=self._get_task_id(),
             **({"count_only": True} if count_only else {}),
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
@@ -328,6 +337,7 @@ class KVDPClient:
         counter_id: int = 0,
         swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
         confirm_launch: bool = False,
+        mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
     ) -> List[int]:
         with self._rpc_lock:
             batch_id = -1
@@ -338,6 +348,7 @@ class KVDPClient:
                 task_ids=task_ids,
                 slot_mappings=slot_mappings,
                 swa_slot_mappings=swa_slot_mappings,
+                mamba_slot_mappings=mamba_slot_mappings,
                 as_batch=as_batch,
                 batch_id=batch_id,
                 layerwise_transfer=layerwise_transfer,
@@ -358,6 +369,7 @@ class KVDPClient:
         layerwise_transfer: bool = False,
         counter_id: int = 0,
         swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
+        mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
     ):
         """Acknowledge native launch through the persistent control owner."""
         return self.control_async(
@@ -365,6 +377,8 @@ class KVDPClient:
             task_ids=task_ids,
             slot_mappings=slot_mappings,
             swa_slot_mappings=swa_slot_mappings,
+            **({"mamba_slot_mappings": mamba_slot_mappings}
+               if mamba_slot_mappings is not None else {}),
             layerwise_transfer=layerwise_transfer,
             counter_id=counter_id,
         )
@@ -539,6 +553,9 @@ class KVTPClient:
         swa_gpu_layouts: Optional[List[KVCacheLayout]] = None,
         swa_handles_per_group: Optional[List[List[torch.Tensor]]] = None,
         resume: bool = False,
+        mamba_layer_groups: Optional[List[LayerGroupSpec]] = None,
+        mamba_gpu_layouts: Optional[List[KVCacheLayout]] = None,
+        mamba_handles_per_group: Optional[List[List[torch.Tensor]]] = None,
     ) -> None:
         group_fields = (layer_groups, gpu_layouts, handles_per_group)
         if any(value is not None for value in group_fields) and not all(
@@ -556,11 +573,12 @@ class KVTPClient:
             for group_idx, (spec, layout, group_handles) in enumerate(
                 zip(layer_groups, gpu_layouts, handles_per_group, strict=True)
             ):
-                if not (
-                    spec.num_layers
-                    == layout.num_layer
-                    == len(group_handles)
-                ):
+                expected_handles = spec.num_layers
+                if mamba_layer_groups is not None:
+                    # Hybrid Full groups retain SGLang's K-list then V-list
+                    # pointer order; MLA has one buffer per attention layer.
+                    expected_handles *= layout.kv_dim
+                if spec.num_layers != layout.num_layer or expected_handles != len(group_handles):
                     raise ValueError(
                         "multi-group layer count mismatch: "
                         f"group={group_idx} spec={spec.num_layers} "
@@ -586,6 +604,23 @@ class KVTPClient:
             == len(swa_handles_per_group)
         ):
             raise ValueError("SWA multi-group registration length mismatch")
+
+        mamba_group_fields = (
+            mamba_layer_groups, mamba_gpu_layouts, mamba_handles_per_group,
+        )
+        if any(value is not None for value in mamba_group_fields):
+            if not all(value is not None for value in mamba_group_fields):
+                raise ValueError("Mamba groups, layouts and handles must be provided together")
+            if not mamba_layer_groups or not (
+                len(mamba_layer_groups) == len(mamba_gpu_layouts)
+                == len(mamba_handles_per_group)
+            ):
+                raise ValueError("Mamba multi-group registration length mismatch")
+            for spec, layout, tensors in zip(*mamba_group_fields, strict=True):
+                if spec.num_layers != layout.num_layer or spec.num_layers != len(tensors):
+                    raise ValueError("Mamba multi-group layer count mismatch")
+                if not tensors or any(not tensor.is_cuda for tensor in tensors):
+                    raise ValueError("Mamba group blocks must be non-empty CUDA tensors")
 
         # Use override_device_id if provided, otherwise use self.device_id
         device_id = override_device_id if override_device_id is not None else self.device_id
@@ -625,9 +660,16 @@ class KVTPClient:
                     [TensorSharedHandle(t, device_id) for t in group_tensors]
                 )
 
+        mamba_handles_per_group_shared = None
+        if mamba_handles_per_group is not None:
+            mamba_handles_per_group_shared = [
+                [TensorSharedHandle(t, device_id) for t in tensors]
+                for tensors in mamba_handles_per_group
+            ]
+
         registered_tensors = list(kv_caches)
         registered_tensors.extend(swa_caches or [])
-        for groups in (handles_per_group, swa_handles_per_group):
+        for groups in (handles_per_group, swa_handles_per_group, mamba_handles_per_group):
             for tensors in groups or []:
                 registered_tensors.extend(tensors)
         exporter_devices = {
@@ -656,6 +698,9 @@ class KVTPClient:
             swa_layer_groups=swa_layer_groups,
             swa_gpu_layouts=swa_gpu_layouts,
             swa_handles_per_group=swa_handles_per_group_shared,
+            mamba_layer_groups=mamba_layer_groups,
+            mamba_gpu_layouts=mamba_gpu_layouts,
+            mamba_handles_per_group=mamba_handles_per_group_shared,
             gpu_pci_bus_id=gpu_pci_bus_id,
             numa_host_id=numa_host_id,
         )
@@ -665,6 +710,8 @@ class KVTPClient:
             exported_handles.extend(group)
         exported_handles.extend(swa_handles_shared or [])
         for group in swa_handles_per_group_shared or []:
+            exported_handles.extend(group)
+        for group in mamba_handles_per_group_shared or []:
             exported_handles.extend(group)
 
         if resume:

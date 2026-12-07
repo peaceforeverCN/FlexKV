@@ -693,6 +693,49 @@ class SWAPoolConfig:
 
 
 @dataclass
+class MambaPoolConfig:
+    """Independent immutable recurrent checkpoints; one slot is one snapshot."""
+    enabled: bool = False
+    num_cpu_slots: int = 0  # Zero selects capacity from cpu_mamba_cache_ratio.
+    snapshot_bytes: Optional[int] = None  # All local TP slices, resolved at registration.
+    rank_sharded: bool = True
+    pin_memory: bool = True
+    evict_ratio: float = 0.1
+    layer_groups: Optional[List[LayerGroupSpec]] = None
+    num_ssd_slots: int = 0  # Zero derives the CPU state share of the SSD budget.
+    num_remote_slots: int = 0  # PCFS only; Mooncake capacity is cluster-managed.
+    # Preserve auto (zero) requests and the block_num REMOTE byte budget across
+    # registration/recompute; resolved capacities must not become new inputs.
+    _requested_slots: Optional[Tuple[int, int, int]] = field(default=None, init=False, repr=False)
+    _remote_budget_bytes: Optional[int] = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        for name in ("num_cpu_slots", "num_ssd_slots", "num_remote_slots"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"mamba.{name} must be a non-negative integer")
+        if not self.rank_sharded:
+            raise ValueError("Mamba checkpoints must be rank_sharded")
+        if not 0 < self.evict_ratio <= 1:
+            raise ValueError("mamba.evict_ratio must be in (0, 1]")
+
+    def for_cache_tier(self, device_type) -> Optional["MambaPoolConfig"]:
+        """Independent tier config; num_cpu_slots is the cache pool's capacity.
+
+        A Mooncake REMOTE tier has no local slot allocator and returns None.
+        Each call returns a separate config, including for CPU.
+        """
+        if not self.enabled:
+            return None
+        name = getattr(device_type, "name", str(device_type))
+        slots = {"CPU": self.num_cpu_slots, "SSD": self.num_ssd_slots,
+                 "REMOTE": self.num_remote_slots}.get(name, 0)
+        if slots <= 0:
+            return None
+        return replace(self, num_cpu_slots=slots,
+                       pin_memory=self.pin_memory if name == "CPU" else False)
+
+
+@dataclass
 class CacheConfig:
     tokens_per_block: int = 16
     eviction_policy: str = "lru"
@@ -791,6 +834,9 @@ class CacheConfig:
     # until that worker is registered, otherwise SWA ops would hit "Unsupported
     # transfer type" in the transfer engine. Flip to True once the worker lands.
     enable_swa_transfer: bool = False
+    mamba: Optional[MambaPoolConfig] = None
+    enable_mamba_transfer: bool = False
+    cpu_mamba_cache_ratio: float = 0.1
 
     enable_chunked_prefetch: bool = False
     prefetch_options: Optional[Dict[str, Any]] = None
@@ -809,7 +855,8 @@ class CacheConfig:
         # False and trips the check below (FlexKVConfig default_factory path).
         self.use_mooncake_store_backend = self.use_mooncake_store_backend or bool(
             int(os.getenv('FLEXKV_USE_MOONCAKE_STORE_BACKEND', '0')))
-        self.enable_remote = self.enable_3rd_remote or self.use_mooncake_store_backend
+        self.enable_remote = (self.enable_remote or self.enable_3rd_remote
+                              or self.use_mooncake_store_backend)
         if self.use_mooncake_store_backend and self.mooncake_store_config_path is None:
             self.mooncake_store_config_path = os.getenv(
                 'FLEXKV_MOONCAKE_STORE_CONFIG_PATH', None)
@@ -1054,6 +1101,8 @@ class UserConfig:
     # Legacy booleans retain their original meanings (False=1, True=2).
     swa_multi_group: Optional[int] = None
     swa: Optional[Dict[str, int]] = None
+    mamba: Optional[Dict[str, Any]] = None
+    cpu_mamba_cache_ratio: float = 0.1
 
     enable_chunked_prefetch: bool = False
     prefetch_options: Optional[Dict[str, Any]] = None
@@ -1062,7 +1111,23 @@ class UserConfig:
     prefetch_max_pinned_bytes: int = 2 * 1024 * 1024 * 1024
     prefetch_result_ttl_s: float = 60.0
 
+    # Standalone PCFS is a cold tier, not 3rd_remote distributed sharing.
+    # None preserves an explicitly supplied CacheConfig value; JSON fields
+    # must reach CacheConfig before deriving flags and validating capacity.
+    enable_remote: Optional[bool] = None
+    remote_cache_size_mode: Optional[str] = None
+    remote_file_size: Optional[int] = None
+    remote_file_num: Optional[int] = None
+    remote_file_prefix: Optional[str] = None
+    remote_cache_path: Optional[Union[str, List[str]]] = None
+    remote_config_custom: Optional[Dict[str, Any]] = None
+    num_remote_blocks: Optional[int] = None
+
     def __post_init__(self):
+        if self.enable_remote is not None and type(self.enable_remote) is not bool:
+            raise ValueError("enable_remote must be a boolean")
+        if not 0 < self.cpu_mamba_cache_ratio < 1:
+            raise ValueError("cpu_mamba_cache_ratio must be in (0, 1)")
         if self.cpu_cache_gb <= 0:
             raise ValueError(f"Invalid cpu_cache_gb: {self.cpu_cache_gb}")
         if self.ssd_cache_gb < 0:
@@ -1129,7 +1194,10 @@ def load_user_config_from_env() -> UserConfig:
         if num_cpu_slots <= 0:
             raise ValueError(f"FLEXKV_SWA_NUM_CPU_SLOTS must be positive, got {num_cpu_slots}")
         swa = {'num_cpu_slots': num_cpu_slots}
+    mamba_slots_env = os.getenv('FLEXKV_MAMBA_NUM_CPU_SLOTS')
     return UserConfig(
+        mamba=({'num_cpu_slots': int(mamba_slots_env)} if mamba_slots_env is not None else None),
+        cpu_mamba_cache_ratio=float(os.getenv('FLEXKV_CPU_MAMBA_CACHE_RATIO', '0.1')),
         swa=swa,
         enable_chunked_prefetch=bool(int(os.getenv('FLEXKV_ENABLE_CHUNKED_PREFETCH', 0))),
         prefetch_options=json.loads(os.getenv('FLEXKV_PREFETCH_OPTIONS', '{}')),
@@ -1203,6 +1271,136 @@ def block_size_in_bytes_for_cache(
     return rank_info.token_size_in_bytes_per_pp_stage * cache_config.tokens_per_block
 
 
+def configure_mamba_pool(model_config: ModelConfig, cache_config: CacheConfig,
+                         layer_groups: List[LayerGroupSpec]) -> None:
+    """Resolve independent state capacity from registered, actual tensor shapes.
+
+    Mamba groups use tpb=1 and kv_dim=1; Full groups are deliberately untouched.
+    Calling again is idempotent: the budget is never reduced in place.
+    """
+    if not layer_groups:
+        raise ValueError("Mamba requires at least one registered state group")
+    if (not cache_config.enable_cpu or cache_config.enable_gds or cache_config.enable_nixl
+            or cache_config.enable_p2p_cpu or cache_config.enable_p2p_ssd
+            or cache_config.enable_3rd_remote or cache_config.enable_kv_sharing
+            or (cache_config.swa is not None and cache_config.swa.enabled)):
+        raise ValueError("Mamba requires CPU staging without SWA/GDS/P2P/3rd_remote sharing")
+    if model_config.pp_size != 1 or model_config.cp_size != 1 or model_config.nnodes != 1:
+        raise ValueError("Mamba currently requires PP=CP=nnodes=1")
+    if (model_config.num_kv_heads == 1 and model_config.tp_size > 1
+            and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"):
+        raise ValueError("Mamba + MLA TP all_write is unsupported; use sharded or rank0_only")
+    if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
+        raise ValueError("Mamba layerwise transfer is not supported")
+    if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem:
+        raise ValueError("Mamba radixshmem storage is not supported")
+    for tier, enabled in (("cpu", True), ("ssd", cache_config.enable_ssd),
+                          ("remote", cache_config.enable_remote)):
+        if enabled and getattr(GLOBAL_CONFIG_FROM_ENV, f"{tier}_layout_type") != KVCacheLayoutType.BLOCKFIRST:
+            raise ValueError(f"Mamba requires FLEXKV_{tier.upper()}_LAYOUT=BLOCKFIRST")
+    if not 0 < cache_config.cpu_mamba_cache_ratio < 1:
+        raise ValueError("cpu_mamba_cache_ratio must be in (0, 1)")
+    for group in layer_groups:
+        if (group.dtype is None or group.compress_ratio != 1 or group.num_layers <= 0
+                or len(group.layer_indices) != group.num_layers
+                or len(set(group.layer_indices)) != group.num_layers
+                or any(i < 0 or i >= model_config.num_layers for i in group.layer_indices)
+                or group.num_kv_heads <= 0 or group.head_size <= 0):
+            raise ValueError("Invalid Mamba state group geometry/dtype")
+        # The native GTensorHandler addresses rows in int64 units. Reject
+        # shapes it cannot represent instead of truncating their byte stride.
+        if (group.num_kv_heads * group.head_size * group.dtype.itemsize) % 8:
+            raise ValueError("Mamba state rows must be 8-byte aligned for native transfer")
+    cfg = cache_config.mamba or MambaPoolConfig()
+    cfg.__post_init__()
+    snapshot_bytes = model_config.tp_size * sum(
+        g.num_layers * g.num_kv_heads * g.head_size * g.dtype.itemsize for g in layer_groups)
+    budget = int(cache_config._user_cpu_cache_gb * 1024 ** 3)
+    if budget <= 0:
+        raise ValueError("Mamba requires a positive cpu_cache_gb budget")
+    full_bytes = block_size_in_bytes_for_cache(model_config, cache_config)
+    requested = cfg._requested_slots or (cfg.num_cpu_slots, cfg.num_ssd_slots, cfg.num_remote_slots)
+    slots = requested[0] or int(budget * cache_config.cpu_mamba_cache_ratio) // snapshot_bytes
+    full_blocks = (budget - slots * snapshot_bytes) // full_bytes
+    if slots < 1 or full_blocks < 1:
+        raise ValueError("CPU budget must fit at least one Mamba slot and one Full KV block")
+
+    def split_tier(tier: str, tier_budget: int, explicit_slots: int,
+                   file_count: int) -> Tuple[int, int]:
+        if tier_budget <= 0 or file_count <= 0:
+            raise ValueError(f"Mamba {tier} requires a positive byte budget and file/device count")
+        if explicit_slots and explicit_slots % file_count:
+            raise ValueError(f"Mamba {tier} slots must be divisible by file/device count {file_count}")
+        # The CPU's actual state fraction (including explicit slots) also
+        # partitions cold-tier budgets. Round DOWN, never allocate padding.
+        tier_slots = explicit_slots or ((tier_budget * slots // budget) // file_count * file_count)
+        tier_full = ((tier_budget - tier_slots * snapshot_bytes) // full_bytes
+                     // file_count * file_count)
+        if tier_slots < file_count or tier_full < file_count:
+            raise ValueError(f"{tier} budget must fit one Mamba slot and Full KV block per file/device")
+        return tier_slots, tier_full
+
+    ssd_slots, ssd_blocks = 0, cache_config.num_ssd_blocks
+    if cache_config.enable_ssd:
+        directories = cache_config.ssd_cache_dir
+        device_count = 1 if isinstance(directories, str) and directories else len(directories or [])
+        ssd_slots, ssd_blocks = split_tier(
+            "SSD", int(cache_config._user_ssd_cache_gb * 1024 ** 3), requested[1], device_count)
+    elif requested[1]:
+        raise ValueError("mamba.num_ssd_slots requires enable_ssd")
+
+    remote_slots, remote_blocks = 0, cache_config.num_remote_blocks
+    remote_budget = cfg._remote_budget_bytes
+    remote_paths = cache_config.remote_cache_path
+    if cache_config.use_mooncake_store_backend:
+        if requested[2]:
+            raise ValueError("Mooncake Mamba capacity is cluster-managed; num_remote_slots must be 0")
+    elif cache_config.enable_remote:
+        file_count = cache_config.remote_file_num
+        if file_count is not None and (type(file_count) is not int or file_count <= 0):
+            raise ValueError("remote_file_num must be a positive integer")
+        if remote_paths is None and cache_config.remote_file_prefix and file_count:
+            remote_paths = [f"{cache_config.remote_file_prefix}_{i}" for i in range(file_count)]
+        paths = [remote_paths] if isinstance(remote_paths, str) else remote_paths
+        if not paths or any(not isinstance(path, str) or not path for path in paths):
+            raise ValueError("Mamba PCFS requires remote_cache_path or remote_file_prefix/file_num")
+        if len(set(paths)) != len(paths) or set(paths) & {path + "_mamba" for path in paths}:
+            raise ValueError("Mamba PCFS paths must be unique and isolated from _mamba paths")
+        if file_count is not None and (type(file_count) is not int or file_count != len(paths)):
+            raise ValueError("remote_file_num must match remote_cache_path file count")
+        file_count = len(paths)
+        if cache_config.remote_cache_size_mode == "file_size":
+            file_size = cache_config.remote_file_size
+            if type(file_size) is not int or file_size <= 0:
+                raise ValueError("Mamba PCFS remote_file_size must be positive bytes per file")
+            # Historical remote_file_size is per PP-stage, per file, not
+            # per layer or an extra per-pool allocation. Share that budget.
+            remote_budget = file_size * file_count
+        elif cache_config.remote_cache_size_mode == "block_num":
+            if remote_budget is None:
+                if type(remote_blocks) is not int or remote_blocks <= 0:
+                    raise ValueError("Mamba PCFS block_num requires positive num_remote_blocks")
+                remote_budget = remote_blocks * full_bytes
+        else:
+            raise ValueError("remote_cache_size_mode must be 'file_size' or 'block_num'")
+        remote_slots, remote_blocks = split_tier("REMOTE", remote_budget, requested[2], file_count)
+    elif requested[2]:
+        raise ValueError("mamba.num_remote_slots requires enable_remote")
+
+    cfg.enabled = True
+    cfg._requested_slots = requested
+    cfg._remote_budget_bytes = remote_budget
+    cfg.num_cpu_slots, cfg.num_ssd_slots, cfg.num_remote_slots = slots, ssd_slots, remote_slots
+    cfg.snapshot_bytes = snapshot_bytes
+    cfg.layer_groups = layer_groups
+    cache_config.mamba = cfg
+    cache_config.enable_mamba_transfer = True
+    cache_config.num_cpu_blocks = full_blocks
+    cache_config.num_ssd_blocks = ssd_blocks
+    cache_config.num_remote_blocks = remote_blocks
+    cache_config.remote_cache_path = remote_paths
+
+
 def recompute_cache_block_counts(
     model_config: ModelConfig,
     cache_config: CacheConfig,
@@ -1212,6 +1410,14 @@ def recompute_cache_block_counts(
     No-op when ``layer_groups`` is unset (initial uniform estimate is final).
     Returns True if any block count changed.
     """
+    if cache_config.mamba is not None and cache_config.mamba.enabled:
+        def counts():
+            return (cache_config.num_cpu_blocks, cache_config.num_ssd_blocks,
+                    cache_config.num_remote_blocks, cache_config.mamba.num_cpu_slots,
+                    cache_config.mamba.num_ssd_slots, cache_config.mamba.num_remote_slots)
+        old_counts = counts()
+        configure_mamba_pool(model_config, cache_config, cache_config.mamba.layer_groups)
+        return old_counts != counts()
     if model_config.layer_groups is None:
         return False
 
@@ -1268,6 +1474,9 @@ def recompute_cache_block_counts(
 def update_default_config_from_user_config(rank_info: RankInfo,
                                            cache_config: CacheConfig,
                                            user_config: UserConfig) -> None:
+    cache_config.cpu_mamba_cache_ratio = user_config.cpu_mamba_cache_ratio
+    if user_config.mamba is not None:
+        cache_config.mamba = MambaPoolConfig(**user_config.mamba)
     if user_config.swa_multi_group == 0:
         cache_config.swa = None
         cache_config.enable_swa_transfer = False
@@ -1335,6 +1544,12 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     cache_config.enable_p2p_cpu = user_config.enable_p2p_cpu
     cache_config.enable_p2p_ssd = user_config.enable_p2p_ssd
     cache_config.enable_3rd_remote = user_config.enable_3rd_remote
+    for name in ("enable_remote", "remote_cache_size_mode", "remote_file_size",
+                 "remote_file_num", "remote_file_prefix", "remote_cache_path",
+                 "remote_config_custom", "num_remote_blocks"):
+        value = getattr(user_config, name, None)
+        if value is not None:
+            setattr(cache_config, name, value)
     cache_config.use_mooncake_store_backend = user_config.use_mooncake_store_backend
     cache_config.mooncake_store_config_path = user_config.mooncake_store_config_path
     cache_config.mooncake_store_pp_rank = int(rank_info.pp_rank)
@@ -1347,13 +1562,13 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     cache_config.enable_kv_sharing = (cache_config.enable_p2p_cpu or
                                       cache_config.enable_p2p_ssd or
                                       cache_config.enable_3rd_remote)
-    cache_config.enable_remote = (cache_config.enable_3rd_remote or
+    cache_config.enable_remote = (cache_config.enable_remote or cache_config.enable_3rd_remote or
                                   cache_config.use_mooncake_store_backend)
 
     if cache_config.use_mooncake_store_backend:
         flexkv_logger.info(
-            "Mooncake store: REMOTE2H is prefetch-only; "
-            "compute GET will force ignore_remote"
+            "Mooncake store: non-Mamba Full/SWA REMOTE2H is prefetch-only; "
+            "non-Mamba compute GET will force ignore_remote"
         )
 
     if cache_config.num_ssd_blocks % len(cache_config.ssd_cache_dir) != 0:

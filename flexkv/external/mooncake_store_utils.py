@@ -853,6 +853,10 @@ class MooncakeStoreCacheEngine:
         )
         swa_cfg = getattr(cache_config, "swa", None)
         self._swa_enabled = swa_cfg is not None and getattr(swa_cfg, "enabled", False)
+        mamba_cfg = getattr(cache_config, "mamba", None)
+        self._mamba_enabled = bool(getattr(mamba_cfg, "enabled", False))
+        if self._mamba_enabled and self._swa_enabled:
+            raise ValueError("Mooncake joint SWA + Mamba matching is not implemented")
 
         mooncake_store_config = MooncakeStoreConfig.from_file(cache_config)
         if mooncake_store_config is None:
@@ -870,6 +874,10 @@ class MooncakeStoreCacheEngine:
     @property
     def swa_enabled(self) -> bool:
         return self._swa_enabled
+
+    @property
+    def mamba_enabled(self) -> bool:
+        return getattr(self, "_mamba_enabled", False)
 
     def _build_pool_key(self, block_hash: str, kind: PoolKind) -> str:
         return build_key(
@@ -944,6 +952,33 @@ class MooncakeStoreCacheEngine:
                 break
         return joint_matched, kv_matched, joint_matched
 
+    def _mamba_match_length(self, block_hashes: List[str]) -> Tuple[int, int]:
+        """Return Full prefix length and its deepest complete checkpoint.
+
+        A checkpoint is keyed by the same prefix hash as Full, in an independent
+        namespace. Never clamp a deeper checkpoint to a shorter Full prefix.
+        Existence is advisory: a concurrent remote eviction still has to be
+        handled by the transfer completion's per-key success results.
+        """
+        n = len(block_hashes)
+        if not n:
+            return 0, 0
+        kv_keys = [self._build_pool_key(h, PoolKind.KV) for h in block_hashes]
+        state_keys = [self._build_pool_key(h, PoolKind.MAMBA) for h in block_hashes]
+        exists = self.mooncake_store_client.batch_exists_impl(kv_keys + state_keys)
+        if len(exists) != 2 * n:
+            raise ValueError("Mooncake returned incomplete Mamba existence results")
+        full_hit = self._longest_kv_prefix(exists, n)
+        state_hit = next((end for end in range(full_hit, 0, -1)
+                          if exists[n + end - 1] == 1), 0)
+        return full_hit, state_hit
+
+    def mamba_tail_key_exists(self, tail_hash: str) -> bool:
+        if not self.mamba_enabled:
+            return False
+        key = self._build_pool_key(str(tail_hash), PoolKind.MAMBA)
+        return self.mooncake_store_client.batch_exists([key]) > 0
+
     def swa_tail_key_exists(self, tail_hash: str) -> bool:
         if not self._swa_enabled:
             return False
@@ -995,6 +1030,18 @@ class MooncakeStoreCacheEngine:
             )
 
         block_hashes = [str(sequence_meta.block_hashes[i]) for i in range(n_blocks)]
+        if self.mamba_enabled:
+            full_hit, state_hit = self._mamba_match_length(block_hashes)
+            # Like the local radix engine, report Full coverage independently.
+            # Mamba-aware planners use only the exact mamba_hit_blocks boundary;
+            # Full-only writers can still deduplicate blocks without a state.
+            return MatchResultAccel(
+                num_matched_blocks=full_hit, kv_matched_blocks=full_hit,
+                mamba_hit_blocks=state_hit, last_mamba_node=None,
+                last_node=None, last_node_matched_length=full_hit,
+                physical_blocks=np.arange(full_hit, dtype=np.int64),
+                matched_pos=self.MATCHED_POS,
+            )
         joint_matched, kv_matched, swa_hit = self._joint_match_length(block_hashes)
 
         return MatchResultAccel(

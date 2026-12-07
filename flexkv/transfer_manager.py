@@ -25,7 +25,7 @@ import sys
 from flexkv.common.transfer import TransferOpGraph, CompletedOp, WorkerKey
 from flexkv.common.config import (
     CacheConfig, LayerGroupSpec, ModelConfig,
-    recompute_cache_block_counts, GLOBAL_CONFIG_FROM_ENV,
+    recompute_cache_block_counts, configure_mamba_pool, GLOBAL_CONFIG_FROM_ENV,
 )
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.numa import reset_inherited_numa_binding
@@ -79,6 +79,9 @@ class TransferManager:
             RegistrationKey, Optional[List[List[TensorSharedHandle]]]
         ] = {}
         self.swa_layer_groups: Optional[List[LayerGroupSpec]] = None
+        self.mamba_layer_groups: Optional[List[LayerGroupSpec]] = None
+        self.all_mamba_gpu_blocks_per_group: Dict[RegistrationKey, List[List[TensorSharedHandle]]] = {}
+        self.all_mamba_gpu_layouts_per_group: Dict[RegistrationKey, List[KVCacheLayout]] = {}
 
         self.context = zmq.Context(2)
         self.recv_from_client = get_zmq_socket(
@@ -137,8 +140,25 @@ class TransferManager:
                     "layer groups differ across GPU registrations: "
                     f"worker={registration_key}"
                 )
+            mamba_fields = (req.mamba_layer_groups, req.mamba_gpu_layouts, req.mamba_handles_per_group)
+            if any(v is not None for v in mamba_fields):
+                if not all(v is not None for v in mamba_fields) or not req.mamba_layer_groups:
+                    raise ValueError("Mamba registration requires groups, layouts and handles together")
+                if not len(req.mamba_layer_groups) == len(req.mamba_gpu_layouts) == len(req.mamba_handles_per_group):
+                    raise ValueError("Mamba registration group counts differ")
+                if self.mamba_layer_groups is not None and self.mamba_layer_groups != req.mamba_layer_groups:
+                    raise ValueError("Mamba layer groups differ across GPU registrations")
+                for group, layout, handles in zip(*mamba_fields):
+                    if (layout.tokens_per_block != 1 or layout.kv_dim != 1
+                            or layout.num_layer != group.num_layers or layout.num_head != group.num_kv_heads
+                            or layout.head_size != group.head_size or len(handles) != group.num_layers):
+                        raise ValueError("Mamba registration must describe one physical slot per row")
             try:
                 self.all_gpu_blocks[registration_key] = req.handles
+                if req.mamba_layer_groups is not None:
+                    self.mamba_layer_groups = req.mamba_layer_groups
+                    self.all_mamba_gpu_blocks_per_group[registration_key] = req.mamba_handles_per_group
+                    self.all_mamba_gpu_layouts_per_group[registration_key] = req.mamba_gpu_layouts
                 self.all_gpu_layouts[registration_key] = req.gpu_layout
                 self.gpu_device_id_mapping[registration_key] = req.device_id
                 self.gpu_numa_identity_mapping[registration_key] = (
@@ -486,6 +506,12 @@ class TransferManager:
         # main process — sglang DSv4 applies the same recompute before
         # KVManager; this path covers late discovery at GPU registration.
         recompute_cache_block_counts(self.model_config, self.cache_config)
+        if self.mamba_layer_groups is not None:
+            if set(self.all_mamba_gpu_blocks_per_group) != set(self.all_gpu_blocks):
+                raise ValueError("Every TP rank must register Mamba state")
+            configure_mamba_pool(self.model_config, self.cache_config, self.mamba_layer_groups)
+        elif self.cache_config.enable_mamba_transfer:
+            raise ValueError("Mamba transfer enabled but no state registered")
 
         radix_client = None
         if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem:
@@ -503,6 +529,7 @@ class TransferManager:
             num_layers_per_pp_stage,
             swa_layer_groups=self.swa_layer_groups,
             radix_client=radix_client,
+            mamba_layer_groups=self.mamba_layer_groups,
         )
 
         # Logical registration identity is separate from the CUDA device ID.
@@ -608,6 +635,20 @@ class TransferManager:
          else None
          )
 
+        mamba_blocks, mamba_layouts = {}, {}
+        for registration_key in sorted(self.all_mamba_gpu_blocks_per_group):
+            worker_key = self.gpu_worker_key_mapping[registration_key]
+            mamba_blocks.setdefault(worker_key, []).append(self.all_mamba_gpu_blocks_per_group[registration_key])
+            mamba_layouts.setdefault(worker_key, []).append(self.all_mamba_gpu_layouts_per_group[registration_key])
+        mamba_cpu_handle = (self.storage_engine.get_storage_handle(DeviceType.CPU, pool_id=PoolId.MAMBA)
+                            if self.mamba_layer_groups is not None else None)
+        mamba_ssd_handle = (
+            self.storage_engine.get_storage_handle(DeviceType.SSD, pool_id=PoolId.MAMBA)
+            if self.storage_engine.has_storage_handle(DeviceType.SSD, pool_id=PoolId.MAMBA) else None)
+        mamba_remote_handle = (
+            self.storage_engine.get_storage_handle(DeviceType.REMOTE, pool_id=PoolId.MAMBA)
+            if self.storage_engine.has_storage_handle(DeviceType.REMOTE, pool_id=PoolId.MAMBA) else None)
+
         self.transfer_engine = TransferEngine(
             gpu_handles=grouped_gpu_handles,
             model_config=self.model_config,
@@ -624,6 +665,12 @@ class TransferManager:
             swa_layer_groups=self.swa_layer_groups,
             swa_gpu_blocks_per_group=swa_grouped_gpu_blocks_per_group,
             swa_gpu_layouts_per_group=swa_grouped_gpu_layouts_per_group,
+            mamba_cpu_handle=mamba_cpu_handle,
+            mamba_ssd_handle=mamba_ssd_handle,
+            mamba_remote_handle=mamba_remote_handle,
+            mamba_layer_groups=self.mamba_layer_groups,
+            mamba_gpu_blocks_per_group=mamba_blocks or None,
+            mamba_gpu_layouts_per_group=mamba_layouts or None,
         )
         flexkv_logger.info(
             f"Initialized TransferEngine successfully, "
@@ -774,6 +821,7 @@ class TransferManagerOnRemote(TransferManager):
                                 slot_mapping = message.get('slot_mapping')
                                 self._handle_set_slot_mapping(
                                     task_id, slot_mapping, message.get('swa_slot_mapping'),
+                                    message.get('mamba_slot_mapping'),
                                 )
                             else:
                                 flexkv_logger.warning(f"Unexpected command message: {message}")
@@ -834,6 +882,7 @@ class TransferManagerOnRemote(TransferManager):
     def _handle_set_slot_mapping(
         self, task_id: int, slot_mapping: np.ndarray,
         swa_slot_mapping: Optional[np.ndarray] = None,
+        mamba_slot_mapping: Optional[np.ndarray] = None,
     ) -> None:
         """Handle set_slot_mapping message from FlexKVConnector.
 
@@ -847,14 +896,14 @@ class TransferManagerOnRemote(TransferManager):
             if task_id in self._pending_graphs:
                 # Graph already arrived, set GPU blocks and prepare for submit
                 graph, task_end_op_id = self._pending_graphs.pop(task_id)
-                graph.set_gpu_blocks(slot_mapping, swa_slot_mapping)
+                graph.set_gpu_blocks(slot_mapping, swa_slot_mapping, mamba_slot_mapping)
                 flexkv_logger.debug(
                     f"[TransferManagerOnRemote] set_slot_mapping: "
                     f"graph for task_id={task_id} submitted (graph arrived first)"
                 )
             else:
                 # Graph not yet arrived, store slot_mapping for later matching
-                self._pending_slot_mappings[task_id] = (slot_mapping, swa_slot_mapping)
+                self._pending_slot_mappings[task_id] = (slot_mapping, swa_slot_mapping, mamba_slot_mapping)
                 flexkv_logger.debug(
                     f"[TransferManagerOnRemote] set_slot_mapping: "
                     f"slot_mapping stored for task_id={task_id}, waiting for graph"
@@ -876,8 +925,8 @@ class TransferManagerOnRemote(TransferManager):
         with self._pending_lock:
             if task_id in self._pending_slot_mappings:
                 # slot_mapping already arrived, set GPU blocks and submit
-                slot_mapping, swa_slot_mapping = self._pending_slot_mappings.pop(task_id)
-                graph.set_gpu_blocks(slot_mapping, swa_slot_mapping)
+                slot_mapping, swa_slot_mapping, mamba_slot_mapping = self._pending_slot_mappings.pop(task_id)
+                graph.set_gpu_blocks(slot_mapping, swa_slot_mapping, mamba_slot_mapping)
                 flexkv_logger.debug(
                     f"[TransferManagerOnRemote] submit: "
                     f"graph for task_id={task_id} submitted (slot_mapping arrived first)"

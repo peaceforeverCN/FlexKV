@@ -138,6 +138,9 @@ def _noop() -> None:
 
 
 def _check_cache_config(cache_config: CacheConfig) -> None:
+    if (getattr(getattr(cache_config, "mamba", None), "enabled", False)
+            or getattr(cache_config, "enable_mamba_transfer", False)):
+        raise NotImplementedError("radix_shmem does not support independent Mamba checkpoints")
     if not cache_config.enable_cpu:
         raise ValueError("radix_shmem needs enable_cpu=True: it backs the CPU tier")
     if cache_config.enable_ssd or cache_config.enable_remote:
@@ -204,8 +207,11 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
             swa_aware: bool = False, prepared_sequence=None,
-            count_only: bool = False, unbound_gpu_slots: bool = False) \
+            count_only: bool = False, unbound_gpu_slots: bool = False,
+            mamba_aware: bool = False) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
+        if mamba_aware:
+            raise NotImplementedError("radix_shmem does not support Mamba-aware GET")
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                     prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
         if req.block_end_idx == 0:
@@ -260,8 +266,10 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
             compact_result: bool = False, unbound_gpu_slots: bool = False,
-            prepared_sequence=None) \
+            prepared_sequence=None, mamba_aware: bool = False) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
+        if mamba_aware:
+            raise NotImplementedError("radix_shmem does not support Mamba-aware PUT")
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                     prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
         assert req.block_start_idx == 0

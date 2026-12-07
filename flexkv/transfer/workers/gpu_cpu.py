@@ -131,6 +131,8 @@ class _Pool:
     """
     pool_id: PoolId
     name: str
+    kv_dim: int = 2
+    num_kv_heads: int = 1
     regions: List[RegionSpec] = field(default_factory=list)
     region_indices: List[int] = field(default_factory=list)
     thread_groups: List[dict] = field(default_factory=list)
@@ -214,6 +216,11 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                  swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
                  swa_gpu_blocks_per_group: Optional[List[List[List[TensorSharedHandle]]]] = None,
                  swa_gpu_layouts_per_group: Optional[List[List[KVCacheLayout]]] = None,
+                 mamba_cpu_blocks: Optional[Union[torch.Tensor, HugePageTensorHandle]] = None,
+                 mamba_cpu_kv_layout: Optional[KVCacheLayout] = None,
+                 mamba_layer_groups: Optional[List[LayerGroupSpec]] = None,
+                 mamba_gpu_blocks_per_group: Optional[List[List[List[TensorSharedHandle]]]] = None,
+                 mamba_gpu_layouts_per_group: Optional[List[List[KVCacheLayout]]] = None,
                  # ---- per-layer completion, as a contract rather than a class -
                  # ``completion=PER_LAYER`` makes this worker also serve
                  # TransferType.LAYERWISE: same pools, same regions, same
@@ -374,6 +381,20 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 # the region descs hold only their raw data_ptr()s.
                 swa_pool.keepalive.append(imported_swa)
             self._pools[PoolId.SWA] = swa_pool
+
+        if mamba_cpu_blocks is not None:
+            if (completion.needs_eventfd or swa_cpu_blocks is not None
+                    or mamba_cpu_kv_layout is None or not mamba_layer_groups
+                    or mamba_gpu_blocks_per_group is None or mamba_gpu_layouts_per_group is None):
+                raise ValueError("Mamba requires complete CPU registration without SWA/layerwise")
+            mamba_cpu_tensor = materialize_worker_tensor(mamba_cpu_blocks)
+            self._register_host_tensor(mamba_cpu_tensor, "tp_mamba_cpu_pool")
+            self.mamba_cpu_tensor = mamba_cpu_tensor
+            self._pools[PoolId.MAMBA] = self._init_tp_multi_group(
+                mamba_gpu_blocks_per_group, mamba_gpu_layouts_per_group,
+                mamba_cpu_kv_layout, mamba_layer_groups, pool_id=PoolId.MAMBA,
+                cpu_tensor=mamba_cpu_tensor, dtype=torch.uint8,
+            )
 
         self._build_region_batch(cpu_kv_layout)
 
@@ -567,7 +588,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # Bytes per KV block (all layers); used by transfer tracing for bw.
             self._bytes_per_block = cpu_chunk_size * num_layers * kv_dim
 
-        pool = _Pool(pool_id=pool_id, name=pool_id.name.lower())
+        pool = _Pool(pool_id=pool_id, name=pool_id.name.lower(),
+                     kv_dim=kv_dim, num_kv_heads=num_kv_heads)
         pool.bytes_per_block = cpu_chunk_size * num_layers * kv_dim
         pool.chunk_layer_bytes = cpu_chunk_size * num_layers
         pool.regions.append(RegionSpec(
@@ -863,8 +885,11 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         dtype = self.dtype if dtype is None else dtype
         # Same host geometry as the non-TP worker: the CPU block layout does
         # not depend on how many GPUs write into it, only tp stride does.
+        kv_dim = cpu_kv_layout.kv_dim if pool_id == PoolId.MAMBA else self.kv_dim
+        # State is head-sharded even when MLA Full KV is shared across ranks.
+        num_kv_heads = max(2, self.num_kv_heads) if pool_id == PoolId.MAMBA else self.num_kv_heads
         host_regions = compile_host_regions(
-            layer_groups, cpu_kv_layout, self.kv_dim, dtype)
+            layer_groups, cpu_kv_layout, kv_dim, dtype)
 
         tpb = cpu_kv_layout.tokens_per_block
         cpu_layout_type = cpu_kv_layout.type
@@ -877,7 +902,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             else None
         )
 
-        pool = _Pool(pool_id=pool_id, name=pool_id.name.lower())
+        pool = _Pool(pool_id=pool_id, name=pool_id.name.lower(),
+                     kv_dim=kv_dim, num_kv_heads=num_kv_heads)
         # pool.keepalive holds the imported CUDA-IPC tensors for the worker's
         # lifetime: TPTransferThreadGroup below stores only their raw
         # data_ptr()s, so if the tensors were dropped PyTorch would release the
@@ -895,6 +921,19 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             for handles_in_one_gpu in group_gpu_blocks_per_gpu:
                 imported_group_blocks.append(self._import_tensor_handles(handles_in_one_gpu))
             pool.keepalive.append(imported_group_blocks)
+            if pool_id == PoolId.MAMBA:
+                if len(imported_group_blocks) != self.num_gpus:
+                    raise ValueError("Mamba group is missing TP rank buffers")
+                for rank, buffers in enumerate(imported_group_blocks):
+                    layout = gpu_layouts_per_group[gi][rank]
+                    if (len(buffers) != g.num_layers or layout.tokens_per_block != 1
+                            or layout.kv_dim != 1 or any(
+                                b.dtype != g.dtype or b.shape[0] != layout.num_block
+                                or b[0].numel() != g.num_kv_heads * g.head_size
+                                or not b[0].is_contiguous() or b.stride(0) != b[0].numel()
+                                or b.data_ptr() % 8 or (b[0].numel() * b.element_size()) % 8
+                                for b in buffers)):
+                        raise ValueError("Mamba imported buffers disagree with state slot geometry")
 
             # Build flat pointer list for this group
             gpu_block_ptrs_flat = [
@@ -911,7 +950,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # recoverable per-layer dim, so its stride is left to the layout.
             group_gpu_layouts = gpu_layouts_per_group[gi]  # one layout per GPU
             gpu_regions = compile_gpu_regions(
-                [g], [group_gpu_layouts], tpb, self.kv_dim, dtype,
+                [g], [group_gpu_layouts], tpb, kv_dim, dtype,
                 tensors_per_group_device=[[
                     (imported_group_blocks[i][0]
                      if len(imported_group_blocks[i]) > 1 else None)
@@ -1002,7 +1041,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     # See the note on the RegionSpec below: this argument selects an
                     # addressing mode for the whole block, and the block is laid out
                     # per rank whatever a single group's head count happens to be.
-                    self.num_kv_heads,
+                    num_kv_heads,
                 )
                 return {
                     'tp_thread_group': tp_thread_group,
@@ -1034,7 +1073,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 gpu_layer_strides=gpu_layer_strides,
                 gpu_chunk_sizes=gpu_chunk_sizes,
                 num_layers=g.num_layers,
-                kv_dim=self.kv_dim,
+                kv_dim=kv_dim,
                 # Pool-wide, not g.num_kv_heads -- this is an *addressing mode*
                 # selector, not a shape. >1 means "each rank owns a private
                 # stretch at rank*cpu_tp_stride"; ==1 means "every rank holds
@@ -1048,7 +1087,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 # measured at TP=2 and TP=4, it corrupts the sidecar under all
                 # three share modes (sharded/all_write/rank0_only) while the
                 # pool-wide value round-trips byte-exact.
-                num_kv_heads=self.num_kv_heads,
+                num_kv_heads=num_kv_heads,
             ))
 
         # Bytes per block across every group of this pool: with layer groups a
@@ -1133,14 +1172,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             raise NotImplementedError(
                 "GPU hot remap does not support multi-group KV layouts"
             )
-        if PoolId.SWA in self._pools:
+        if any(pool_id != PoolId.FULL_KV for pool_id in self._pools):
             # TransferEngine.suspend_gpu_mappings refuses this too, but the
             # worker owns the pointer tables, so it says no on its own rather
             # than trusting a caller to have checked: the SWA pool's device
             # tensors are not in self.gpu_blocks and would keep pointing at
             # freed memory.
             raise NotImplementedError(
-                "GPU hot remap does not support SWA KV pools"
+                "GPU hot remap does not support SWA or Mamba pools"
             )
         if not self.gpu_blocks:
             return 0
@@ -1302,8 +1341,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     use_ce_transfer,
                     0,                 # start_layer_id (always 0 within group)
                     gp['num_layers'],  # all layers in this group
-                    self.kv_dim,
-                    self.num_kv_heads,
+                    pool.kv_dim if pool.pool_id == PoolId.MAMBA else self.kv_dim,
+                    pool.num_kv_heads if pool.pool_id == PoolId.MAMBA else self.num_kv_heads,
                     self.kv_shared_across_ranks_mode,
                     0,                 # designated_rank
                     launch_sync,
@@ -1782,8 +1821,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):
 
             # Same number the per-group loop used to sum here; precomputed on
             # the pool because thread_groups is empty on the region-batch path.
-            transfer_size = (pool.chunk_layer_bytes
-                             * transfer_op.valid_block_num * self.kv_dim)
+            transfer_size = (pool.chunk_layer_bytes * transfer_op.valid_block_num
+                             * (pool.kv_dim if pool.pool_id == PoolId.MAMBA else self.kv_dim))
 
             self._log_transfer_performance(
                 transfer_op,

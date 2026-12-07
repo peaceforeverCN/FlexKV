@@ -45,6 +45,7 @@ class RegisterDPClientRequest:
     model_config: ModelConfig
     client_recv_port: str
     swa_enabled: Optional[bool] = None
+    mamba_enabled: Optional[bool] = None
 
 
 @dataclass
@@ -70,6 +71,9 @@ class RegisterTPClientRequest:
     swa_layer_groups: Optional[List[LayerGroupSpec]] = None
     swa_gpu_layouts: Optional[List[KVCacheLayout]] = None
     swa_handles_per_group: Optional[List[List[TensorSharedHandle]]] = None
+    mamba_layer_groups: Optional[List[LayerGroupSpec]] = None
+    mamba_gpu_layouts: Optional[List[KVCacheLayout]] = None
+    mamba_handles_per_group: Optional[List[List[TensorSharedHandle]]] = None
     gpu_pci_bus_id: Optional[str] = None
     numa_host_id: Optional[str] = None
 
@@ -122,6 +126,7 @@ class PutMatchRequest:
     namespace: Optional[List[str]] = None
     compact_result: bool = False
     prepared_prefix: Any = None
+    mamba_aware: bool = False
 
 
 @dataclass
@@ -137,6 +142,7 @@ class GetMatchRequest:
     swa_aware: bool = False
     prepared_prefix: Any = None
     count_only: bool = False
+    mamba_aware: bool = False
 
 
 
@@ -151,6 +157,7 @@ class LaunchTaskRequest:
     counter_id: int = 0  # Counter set index for triple buffering eventfd notification
     swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None
     confirm_launch: bool = False
+    mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None
 
 
 @dataclass

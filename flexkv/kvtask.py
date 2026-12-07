@@ -85,6 +85,7 @@ class KVTask:
     # SWA GPU slot_mapping (SWA-pool token index space), bound LATE at launch —
     # the SWA counterpart to slot_mapping. None when the request has no SWA ops.
     swa_slot_mapping: Optional[np.ndarray] = None
+    mamba_slot_mapping: Optional[np.ndarray] = None
     created_ns: int = field(default_factory=time.perf_counter_ns)
 
     # True after wait()/try_wait() has produced a response for this task.
@@ -137,6 +138,7 @@ class KVTask:
         self.callback = None
         self.op_callback_dict = {}
         self.swa_slot_mapping = None
+        self.mamba_slot_mapping = None
 
 TASK_STATUS_TO_RESPONSE_STATUS = {
     TaskStatus.COMPLETED: KVResponseStatus.SUCCESS,
@@ -427,10 +429,11 @@ class KVTaskManager:
                         swa_aware: bool = False,
                         prepared_sequence=None,
                         count_only: bool = False,
+                        mamba_aware: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
-        prefetch_task = None if swa_aware else self._inflight_prefetch_task(
+        prefetch_task = None if (swa_aware or mamba_aware) else self._inflight_prefetch_task(
             token_ids, namespace)
         if prefetch_task is not None:
             self._create_inherited_get_task(
@@ -446,6 +449,7 @@ class KVTaskManager:
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
             swa_aware=swa_aware,
+            **({"mamba_aware": True} if mamba_aware else {}),
             **({"count_only": True, "unbound_gpu_slots": is_fake_slot_mapping} if count_only else {}),
             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         if graph is None:
@@ -477,6 +481,7 @@ class KVTaskManager:
                         namespace: Optional[List[str]] = None,
                         compact_result: bool = False,
                         prepared_sequence=None,
+                        mamba_aware: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -489,7 +494,7 @@ class KVTaskManager:
             namespace=namespace,
             compact_result=compact_result,
             unbound_gpu_slots=is_fake_slot_mapping and compact_result,
-            **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
+            **({"mamba_aware": True} if mamba_aware else {}),            **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.PUT,
@@ -938,16 +943,26 @@ class KVTaskManager:
     def set_slot_mappings(self,
                           task_ids: List[int],
                           slot_mappings: List[np.ndarray],
-                          swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None) -> None:
+                          swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
+                          mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None) -> None:
         if swa_slot_mappings is None:
             swa_slot_mappings = [None] * len(task_ids)
-        for task_id, slot_mapping, swa_slot_mapping in zip(task_ids, slot_mappings, swa_slot_mappings):
-            self._set_slot_mapping_impl(task_id, slot_mapping, swa_slot_mapping)
+        if mamba_slot_mappings is None:
+            mamba_slot_mappings = [None] * len(task_ids)
+        if not (len(task_ids) == len(slot_mappings) == len(swa_slot_mappings)
+                == len(mamba_slot_mappings)):
+            raise ValueError("Task and pool slot mapping counts must match")
+        for task_id, slot_mapping, swa_slot_mapping, mamba_slot_mapping in zip(
+            task_ids, slot_mappings, swa_slot_mappings, mamba_slot_mappings,
+        ):
+            self._set_slot_mapping_impl(
+                task_id, slot_mapping, swa_slot_mapping, mamba_slot_mapping)
 
     def _set_slot_mapping_impl(self,
                                task_id: int,
                                slot_mapping: np.ndarray,
-                               swa_slot_mapping: Optional[np.ndarray] = None) -> None:
+                               swa_slot_mapping: Optional[np.ndarray] = None,
+                               mamba_slot_mapping: Optional[np.ndarray] = None) -> None:
         task = self.tasks[task_id]
         if task.status != TaskStatus.UNREADY:
             return
@@ -962,7 +977,18 @@ class KVTaskManager:
         if swa_sm is not None:
             swa_graph_ids = self.cache_engine.slot_mapping_to_block_ids(
                 swa_sm, self.cache_config.tokens_per_block)
-        task.graph.set_gpu_blocks(graph_ids, swa_graph_ids)
+        mamba_sm = (mamba_slot_mapping if mamba_slot_mapping is not None
+                    else getattr(task, "mamba_slot_mapping", None))
+        if mamba_sm is not None:
+            mamba_sm = np.asarray(mamba_sm)
+            if (mamba_sm.ndim != 1 or not np.issubdtype(mamba_sm.dtype, np.integer)
+                    or np.any(mamba_sm < 0)):
+                raise ValueError("Mamba slot mapping must contain non-negative integer slot ids")
+            task.graph.set_gpu_blocks(
+                graph_ids, swa_graph_ids, mamba_gpu_slots=mamba_sm.astype(np.int64, copy=False))
+        else:
+            task.graph.set_gpu_blocks(graph_ids, swa_graph_ids)
+        task.mamba_slot_mapping = mamba_sm
         task.slot_mapping = slot_mapping
         task.status = TaskStatus.READY
 
@@ -1698,7 +1724,8 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False, prepared_prefix=None,
-                  count_only: bool = False) -> Tuple[int, np.ndarray]:
+                  count_only: bool = False,
+                  mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
         With ``swa_aware=True`` the Full-KV transfer is clamped to the reusable
@@ -1731,7 +1758,8 @@ class KVTaskEngine(KVTaskManager):
                                                            namespace=namespace,
                                                            swa_aware=swa_aware,
                                                            prepared_prefix=prepared_prefix,
-                                                           count_only=count_only)
+                                                           count_only=count_only,
+                                                           **({"mamba_aware": True} if mamba_aware else {}))
         # trace get match request
         self.tracer.trace_request(
             request_type="GET_MATCH",
@@ -1754,7 +1782,8 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False, prepared_prefix=None,
-                  count_only: bool = False) -> Tuple[int, np.ndarray]:
+                  count_only: bool = False,
+                  mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
         if token_mask is None and not count_only:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
@@ -1776,6 +1805,7 @@ class KVTaskEngine(KVTaskManager):
                              temp_cache_strategy=temp_cache_strategy,
                              namespace=namespace,
                              swa_aware=swa_aware,
+                             **({"mamba_aware": True} if mamba_aware else {}),
                              **({"count_only": True} if count_only else {}),
                              **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         if count_only and task_id not in self.tasks:
@@ -1800,10 +1830,11 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   compact_result: bool = False,
-                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
+                  prepared_prefix=None, mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
         return self.put_match_batch([dict(
             token_ids=token_ids, token_mask=token_mask, task_id=task_id,
             namespace=namespace, compact_result=compact_result, prepared_prefix=prepared_prefix,
+            **({"mamba_aware": True} if mamba_aware else {}),
         )], dp_client_id=dp_client_id)[0][:2]
 
     @on_runtime
@@ -1827,13 +1858,15 @@ class KVTaskEngine(KVTaskManager):
                 tokens = request["token_ids"]
                 mask = request.get("token_mask")
                 compact = bool(request.get("compact_result", False))
-                slots = (np.broadcast_to(np.int64(0), tokens.shape)
-                         if compact and mask is None else np.zeros_like(tokens))
+                selected_count = len(tokens) if mask is None else int(np.count_nonzero(mask))
+                slots = (np.broadcast_to(np.int64(0), (selected_count,))
+                         if compact else np.zeros(selected_count, dtype=np.int64))
                 result = self._put_match_impl(
                     tokens, slots, is_fake_slot_mapping=True,
                     token_mask=mask, dp_client_id=dp_client_id,
                     task_id=task_id, namespace=request.get("namespace"),
                     compact_result=compact,
+                    **({"mamba_aware": True} if request.get("mamba_aware", False) else {}),
                     **({"prepared_prefix": request["prepared_prefix"]} if request.get("prepared_prefix") is not None else {}),
                 )
                 graph = self.tasks[result[0]].graph
@@ -1867,7 +1900,7 @@ class KVTaskEngine(KVTaskManager):
                         task_id: int = -1,
                         namespace: Optional[List[str]] = None,
                         compact_result: bool = False,
-                        prepared_prefix=None) -> Tuple[int, np.ndarray]:
+                        prepared_prefix=None, mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
         prepared_sequence = None
         if prepared_prefix is not None:
             prepared_sequence = prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
@@ -1886,6 +1919,7 @@ class KVTaskEngine(KVTaskManager):
                              is_fake_slot_mapping=is_fake_slot_mapping,
                              namespace=namespace,
                              compact_result=compact_result,
+                             **({"mamba_aware": True} if mamba_aware else {}),
                              **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self._process_empty_graph(task_id)
         nvtx.pop_range()
@@ -2008,11 +2042,15 @@ class KVTaskEngine(KVTaskManager):
                     as_batch: bool = False,
                     batch_id: int = -1,
                     layerwise_transfer: bool = False,
-                    counter_id: int = 0) -> List[int]:
+                    counter_id: int = 0,
+                    mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None) -> List[int]:
         assert isinstance(slot_mappings[0], np.ndarray)
         # trace launch tasks
         self.tracer.trace_launch_tasks(task_ids, slot_mappings, as_batch)
-        self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
+        self.set_slot_mappings(
+            task_ids, slot_mappings, swa_slot_mappings,
+            **({"mamba_slot_mappings": mamba_slot_mappings}
+               if mamba_slot_mappings is not None else {}))
 
         # Batch optimization: collect all transfer graphs first
         nvtx_range = nvtx.start_range(message=f"KVTaskEngine.launch_tasks batch={len(task_ids)}", color="blue")

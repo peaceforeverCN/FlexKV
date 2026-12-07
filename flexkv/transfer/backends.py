@@ -58,6 +58,7 @@ import torch
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.numa import query_page_nodes, touch_pages
+from flexkv.common.pool import PoolId
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import TransferType
 from flexkv.transfer.geometry import EdgeGeometry, HostSide
@@ -1078,6 +1079,15 @@ class MooncakeStoreBackend(StorageBackend):
                     "SWA mooncake transfer requires len(swa_block_hashes) == "
                     f"len(cpu_block_ids): got {len(hashes)} vs "
                     f"{len(cpu_block_ids)}")
+            raw = [str(h) for h in hashes]
+        elif self.pool_kind == PoolKind.MAMBA:
+            hashes = op.mooncake_store_block_hashes
+            if (op.pool_id != PoolId.MAMBA
+                    or op.mooncake_store_swa_block_hashes is not None
+                    or hashes is None or len(hashes) != len(cpu_block_ids)):
+                raise ValueError("Mamba Mooncake transfer requires one checkpoint hash per Mamba slot")
+            if any(int(b) < 0 for b in cpu_block_ids):
+                raise ValueError("Mamba Mooncake transfer requires nonnegative CPU slots")
             raw = [str(h) for h in hashes]
         else:
             hashes = op.mooncake_store_block_hashes
