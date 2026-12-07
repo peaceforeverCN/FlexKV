@@ -91,7 +91,8 @@ def environment():
     torch = types.SimpleNamespace(Tensor=Tensor, Size=Size, dtype=np.dtype,
                                   uint8=np.dtype("uint8"), int64=np.dtype("int64"),
                                   float16=np.dtype("float16"), bfloat16=np.dtype("float16"),
-                                  float32=np.dtype("float32"))
+                                  float32=np.dtype("float32"),
+                                  float8_e4m3fn=np.dtype("uint8"))
     env.update(torch=torch, flexkv_logger=MagicMock(), logger=MagicMock(),
                TransferWorkerBase=object, _SGLANG_REQ_ID_UNSET=object(),
                _INT64=np.dtype("int64"), as_immutable_int64_tokens=lambda x: np.asarray(x, dtype=np.int64),
@@ -119,7 +120,7 @@ def environment():
     load("flexkv/transfer/workers/gpu_cpu.py", env, {"_Pool", "GPUCPUTransferWorker", "_validate_multi_group_chunk_layout"})
     load("flexkv/transfer/worker_op.py", env, {"WorkerTransferOp"})
     load("flexkv/integration/sglang/connector.py", env, {"FlexKVConnector", "_PendingRetrieve",
-        "_CacheOpContext", "_StoreAdmission", "_status_value", "_is_terminal_status"})
+        "_CacheOpContext", "_StoreAdmission", "_IndexerBufferGroup", "_status_value", "_is_terminal_status"})
     return env
 
 
@@ -875,9 +876,10 @@ class MambaConnectorTests(unittest.TestCase):
         return c, kv
 
     def test_hybrid_pool_unwraps_full_without_losing_mamba_owner(self):
-        path = ROOT.parent / "sglang-internal/python/sglang/srt/mem_cache/memory_pool.py"
-        if not path.is_file():
-            self.skipTest("sibling sglang-internal required for real HybridLinearKVPool AST")
+        path = next((p for name in ("sglang-internal", "sglang-internal.test")
+                     if (p := ROOT.parent / name / "python/sglang/srt/mem_cache/memory_pool.py").is_file()), None)
+        if path is None:
+            self.skipTest("sibling SGLang source required for real HybridLinearKVPool AST")
         env = dict(E, KVCache=object, GB=1024 ** 3, contextmanager=contextmanager)
         load(str(path), env, {"HybridLinearKVPool"})
         for kv_dim in (1, 2):
@@ -910,6 +912,114 @@ class MambaConnectorTests(unittest.TestCase):
                 self.assertEqual(layout.num_layer, spec.num_layers)
                 self.assertEqual(registration["handles_per_group"][0], kv)
                 self.assertEqual(len(kv), spec.num_layers * layout.kv_dim)
+
+    def dsa_registration_connector(self, rank, tp_size, dtype):
+        c, _ = self.registration_connector()
+        c.model_config = replace(c.model_config, tp_size=tp_size, num_layers=6)
+        c.rank_info = replace(c.rank_info, model_config=c.model_config, num_layers_per_pp_stage=6)
+        c._attention_layer_ids = [0, 2, 5]
+        c.page_size = c.cache_config.tokens_per_block = 256
+        c.cache_config._user_cpu_cache_gb = 2 / 1024
+        c._mamba_state_groups[0]["layer_ids"] = [1, 3]
+        for layer, tensor in enumerate(c._mamba_state_groups[0]["buffers"]):
+            tensor.device.index = rank
+            tensor.data[1].fill(rank * 10 + layer + 1)
+        kv = [Tensor(np.full((3 * 256, 1, 512), i + 1, dtype=dtype), rank) for i in range(3)]
+        index = [Tensor(np.full((pages, 8448), i + 11, dtype=np.uint8), rank)
+                 for i, pages in enumerate((3, 0, 3))]
+        c._kvcache = types.SimpleNamespace(use_dsa=True, full_kv_pool=types.SimpleNamespace(
+            kv_buffer=kv, index_k_with_scale_buffer=index, index_kpool=4,
+            page_size=256, skip_topk_layers=[False, True, False]))
+        return c, kv, index
+
+    def test_dsa_and_state_joint_registration_and_descriptor_roundtrip(self):
+        for tp_size in (1, 2):
+            for dtype in (np.dtype("float16"), np.dtype("uint8")):
+                with self.subTest(tp_size=tp_size, dtype=dtype):
+                    registrations = []
+                    for rank in range(tp_size):
+                        c, kv, index = self.dsa_registration_connector(rank, tp_size, dtype)
+                        resolved, group = c._resolve_kv_buffers(c._kvcache)
+                        c._configure_mamba_registration(resolved, group)
+                        c._register_standard_to_server(resolved, group)
+                        reg = c.tp_client.register_to_server.call_args.kwargs
+                        self.assertEqual(reg["handles_per_group"], [kv, [index[0], index[2]]])
+                        self.assertEqual(reg["kv_caches"], kv + [index[0], index[2]])
+                        self.assertEqual(reg["gpu_layouts"][0].num_layer, 3)
+                        self.assertEqual([g.layer_indices for g in reg["layer_groups"]], [[0, 2, 5], [0, 5]])
+                        self.assertEqual(reg["layer_groups"][0].dtype, dtype)
+                        self.assertEqual(reg["layer_groups"][1].compress_ratio, 256)
+                        self.assertEqual(reg["gpu_layouts"][1].tokens_per_block, 1)
+                        self.assertEqual(reg["mamba_layer_groups"][0].layer_indices, [1, 3])
+                        registrations.append(reg)
+
+                    worker = E["GPUCPUTransferWorker"].__new__(E["GPUCPUTransferWorker"])
+                    worker.num_gpus = worker.tp_group_size = tp_size
+                    worker._num_original_layers = 6
+                    worker.num_kv_heads = worker.kv_dim = 1
+                    worker._import_tensor_handles = lambda handles: handles
+                    for is_state in (False, True):
+                        prefix = "mamba_" if is_state else ""
+                        specs = registrations[0][prefix + "layer_groups"]
+                        layouts = list(zip(*(r[prefix + "gpu_layouts"] for r in registrations)))
+                        handles = list(zip(*(r[prefix + "handles_per_group"] for r in registrations)))
+                        block_bytes = (c.cache_config.mamba.snapshot_bytes if is_state else
+                                       tp_size * (3 * 256 * 512 * dtype.itemsize + 2 * 8448))
+                        host_layout = E["KVCacheLayout"](
+                            type=E["KVCacheLayoutType"].BLOCKFIRST, num_layer=6, num_block=2,
+                            tokens_per_block=1 if is_state else 256, num_head=1, head_size=1,
+                            kv_dim=1, num_kv_heads=2 if is_state else 1,
+                            layer_groups=specs, tp_size=tp_size)
+                        self.assertEqual(host_layout.get_block_stride(), block_bytes)
+                        host = Tensor(np.zeros(host_layout.kv_shape, dtype=np.uint8))
+                        pool = worker._init_tp_multi_group(handles, layouts, host_layout, specs,
+                            pool_id=PoolId.MAMBA if is_state else PoolId.FULL_KV,
+                            cpu_tensor=host, dtype=dtype)
+                        for region in pool.regions:
+                            region.validate(tp_size)
+                            self.assertEqual(region.num_kv_heads > 1, is_state)
+                            copies = []
+                            for rank in range(tp_size):
+                                for layer in range(region.num_layers):
+                                    ptr = region.gpu_block_ptrs_flat[rank * region.num_layers + layer]
+                                    src = ptr + region.gpu_block_strides[rank]
+                                    dst = ptr + 2 * region.gpu_block_strides[rank]
+                                    size = region.gpu_chunk_sizes[rank]
+                                    cpu = region.cpu_ptr + region.cpu_block_stride + layer * region.cpu_layer_stride
+                                    # Native shared D2H shards each chunk; Mamba uses a separate
+                                    # TP slice and both directions transfer the whole slot.
+                                    offset = rank * (region.cpu_tp_stride if is_state else size // tp_size)
+                                    if is_state:
+                                        cpu += offset
+                                        ctypes.memmove(cpu, src, size)
+                                    else:
+                                        ctypes.memmove(cpu + offset, src + offset, size // tp_size)
+                                    copies.append((dst, cpu, size, ctypes.string_at(src, size)))
+                            for dst, cpu, size, expected in copies:
+                                ctypes.memset(dst, 0, size)
+                                ctypes.memmove(dst, cpu, size)
+                                self.assertEqual(ctypes.string_at(dst, size), expected)
+                        self.assertTrue(np.any(host.data[1]))
+                        self.assertFalse(np.any(host.data[0]))
+
+    def test_dsa_rejects_missing_short_unaligned_and_cold_indexer(self):
+        c, kv, index = self.dsa_registration_connector(0, 2, np.dtype("uint8"))
+        pool = c._kvcache.full_kv_pool
+        for bad, error in (([], "live Index-K"),
+                           ([Tensor(np.zeros((2, 8448), dtype=np.uint8)) for _ in range(3)],
+                            "aligned uint8 Index-K"),
+                           ([Tensor(np.zeros((3, 8440), dtype=np.uint8)) for _ in range(3)],
+                            "aligned shards")):
+            with self.subTest(error=error), self.assertRaisesRegex((ValueError, RuntimeError), error):
+                pool.index_k_with_scale_buffer = bad
+                resolved, group = c._resolve_kv_buffers(c._kvcache)
+                c._configure_mamba_registration(resolved, group)
+        pool.index_k_with_scale_buffer = index
+        resolved, group = c._resolve_kv_buffers(c._kvcache)
+        c.cache_config.enable_ssd = True
+        with self.assertRaisesRegex(ValueError, "only the CPU cache tier"):
+            c._configure_mamba_registration(resolved, group)
+        c.tp_client.register_to_server.assert_not_called()
 
     def test_full_registration_rejects_ambiguous_heads_rows_and_kv_order(self):
         c, kv = self.registration_connector(kv_dim=2)
