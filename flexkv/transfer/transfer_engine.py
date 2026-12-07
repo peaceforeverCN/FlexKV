@@ -155,8 +155,11 @@ class TransferEngine:
         self.model_config: ModelConfig = model_config
         self.cache_config: CacheConfig = cache_config
 
-        first_handles = next(iter(gpu_handles.values()))
-        self._num_layers_for_local_pp_stage = first_handles[0].kv_layout.num_layer
+        if model_config.has_pp_stage_layout:
+            self._num_layers_for_local_pp_stage = model_config.num_layers
+        else:
+            first_handles = next(iter(gpu_handles.values()))
+            self._num_layers_for_local_pp_stage = first_handles[0].kv_layout.num_layer
 
         # Use spawn context for CUDA compatibility
         self.mp_ctx = mp.get_context('spawn')
@@ -191,9 +194,21 @@ class TransferEngine:
                 or mamba_gpu_blocks_per_group is not None or mamba_gpu_layouts_per_group is not None) and not self._has_mamba:
             raise ValueError("Mamba transfer requires its own registered CPU storage")
         if self._has_mamba:
+            mamba_has_pp = (
+                cache_config.mamba is not None
+                and cache_config.mamba.has_pp_stage_layout
+            )
+            expected_mamba_worker_keys = (
+                {
+                    wk for wk in gpu_handles
+                    if cache_config.mamba.pp_stage_layer_groups(wk.pp_rank)
+                }
+                if mamba_has_pp
+                else set(gpu_handles)
+            )
             if (not mamba_layer_groups or not mamba_gpu_blocks_per_group or not mamba_gpu_layouts_per_group
-                    or set(mamba_gpu_blocks_per_group) != set(gpu_handles)
-                    or set(mamba_gpu_layouts_per_group) != set(gpu_handles)
+                    or set(mamba_gpu_blocks_per_group) != expected_mamba_worker_keys
+                    or set(mamba_gpu_layouts_per_group) != expected_mamba_worker_keys
                     or swa_cpu_handle is not None or cache_config.enable_gds
                     or cache_config.enable_nixl or cache_config.enable_p2p_cpu
                     or cache_config.enable_p2p_ssd or cache_config.enable_3rd_remote
@@ -317,6 +332,25 @@ class TransferEngine:
         if per_device_blocks[0] is None or per_device_layouts[0] is None:
             return {}
 
+        if pool_id is PoolId.FULL_KV and self.model_config.has_pp_stage_layout:
+            layer_groups = self.model_config.pp_stage_layer_groups(worker_key.pp_rank)
+        elif (
+            pool_id is PoolId.SWA
+            and self.cache_config.swa is not None
+            and self.cache_config.swa.has_pp_stage_layout
+        ):
+            layer_groups = self.cache_config.swa.pp_stage_layer_groups(worker_key.pp_rank)
+            if not layer_groups:
+                return {}
+        elif (
+            pool_id is PoolId.MAMBA
+            and self.cache_config.mamba is not None
+            and self.cache_config.mamba.has_pp_stage_layout
+        ):
+            layer_groups = self.cache_config.mamba.pp_stage_layer_groups(worker_key.pp_rank)
+            if not layer_groups:
+                return {}
+
         num_groups = len(layer_groups)
         num_devices = len(per_device_blocks)
         return dict(
@@ -333,6 +367,12 @@ class TransferEngine:
 
     def _get_mamba_kwargs(self, worker_key: WorkerKey) -> dict:
         if not getattr(self, "_has_mamba", False):
+            return {}
+        if (
+            self.cache_config.mamba is not None
+            and self.cache_config.mamba.has_pp_stage_layout
+            and not self.cache_config.mamba.pp_stage_layer_groups(worker_key.pp_rank)
+        ):
             return {}
         mg = self._get_multi_group_kwargs(worker_key, pool_id=PoolId.MAMBA)
         if not mg:
@@ -426,8 +466,57 @@ class TransferEngine:
             layerwise_eventfd_socket=layerwise_eventfd_socket,
             **self._get_multi_group_kwargs(worker_key),
             **self._get_swa_kwargs(worker_key),
+            **self._get_pp_stage_kwargs(worker_key),
             **self._get_mamba_kwargs(worker_key),
         )
+
+    def _get_pp_stage_kwargs(self, worker_key: WorkerKey) -> dict:
+        from flexkv.transfer.template import compile_stage_host_regions
+
+        kwargs: dict = {}
+        if self.model_config.has_pp_stage_layout:
+            assert self._cpu_handle is not None
+            kwargs["stage_num_layers"] = int(
+                self.model_config.pp_stage_num_layers[worker_key.pp_rank]
+            )
+            kwargs["stage_host_regions"] = compile_stage_host_regions(
+                self.model_config.layer_groups,
+                self.model_config.pp_stage_group_slice(worker_key.pp_rank),
+                self._cpu_handle.kv_layout,
+                self.model_config.kv_dim,
+                self.model_config.dtype,
+            )
+        if (
+            self._has_swa
+            and self._swa_cpu_handle is not None
+            and self.cache_config.swa is not None
+            and self.cache_config.swa.has_pp_stage_layout
+            and worker_key in self._swa_gpu_handles
+        ):
+            kwargs["swa_stage_host_regions"] = compile_stage_host_regions(
+                self.cache_config.swa.layer_groups,
+                self.cache_config.swa.pp_stage_group_slice(worker_key.pp_rank),
+                self._swa_cpu_handle.kv_layout,
+                1,
+                self._swa_gpu_handles[worker_key][0].dtype,
+                allow_empty=True,
+            )
+        if (
+            getattr(self, "_has_mamba", False)
+            and self._mamba_cpu_handle is not None
+            and self.cache_config.mamba is not None
+            and self.cache_config.mamba.has_pp_stage_layout
+            and self.cache_config.mamba.pp_stage_layer_groups(worker_key.pp_rank)
+        ):
+            kwargs["mamba_stage_host_regions"] = compile_stage_host_regions(
+                self.cache_config.mamba.layer_groups,
+                self.cache_config.mamba.pp_stage_group_slice(worker_key.pp_rank),
+                self._mamba_cpu_handle.kv_layout,
+                1,
+                torch.uint8,
+                allow_empty=True,
+            )
+        return kwargs
 
     def _create_gds_worker(
         self, worker_key: WorkerKey, gpu_handles: list, ssd_handle: Any,
@@ -505,14 +594,34 @@ class TransferEngine:
                 for worker_key, gpu_handles in self.gpu_handle_groups.items()
             }
             for _pool in _gpu_cpu_pools:
-                self._register_worker(_pool, TransferType.H2D, self.h2d_workers)
+                workers_for_pool = self.h2d_workers
+                if (
+                    _pool is PoolId.MAMBA
+                    and self.cache_config.mamba is not None
+                    and self.cache_config.mamba.has_pp_stage_layout
+                ):
+                    workers_for_pool = {
+                        wk: w for wk, w in self.h2d_workers.items()
+                        if self.cache_config.mamba.pp_stage_layer_groups(wk.pp_rank)
+                    }
+                self._register_worker(_pool, TransferType.H2D, workers_for_pool)
 
         self.d2h_workers: Dict[WorkerKey, WorkerHandle] = {
             worker_key: self._create_gpu_cpu_worker(worker_key, gpu_handles)
             for worker_key, gpu_handles in self.gpu_handle_groups.items()
         }
         for _pool in _gpu_cpu_pools:
-            self._register_worker(_pool, TransferType.D2H, self.d2h_workers)
+            workers_for_pool = self.d2h_workers
+            if (
+                _pool is PoolId.MAMBA
+                and self.cache_config.mamba is not None
+                and self.cache_config.mamba.has_pp_stage_layout
+            ):
+                workers_for_pool = {
+                    wk: w for wk, w in self.d2h_workers.items()
+                    if self.cache_config.mamba.pp_stage_layer_groups(wk.pp_rank)
+                }
+            self._register_worker(_pool, TransferType.D2H, workers_for_pool)
 
         if self._ssd_handle is not None and self._cpu_handle is not None:
             # GPU register may copy a Recsys identity group onto model_config.
@@ -1188,9 +1297,10 @@ class TransferEngine:
                                     # its duration is the max, not whichever
                                     # replica happened to be dequeued last.
                                     self._accumulate_timing(parent_op, timing)
-                                    parent_op.native_bw_bps = max(
-                                        parent_op.native_bw_bps, native_bw_bps
-                                    )
+                                    if hasattr(parent_op, "native_bw_bps"):
+                                        parent_op.native_bw_bps = max(
+                                            parent_op.native_bw_bps, native_bw_bps
+                                        )
                                     parent_op.pending_count -= 1
                                     if parent_op.pending_count == 0:
                                         self._finalize_or_discard(parent_op, finished_ops)
@@ -1202,7 +1312,8 @@ class TransferEngine:
                                     self._merge_block_results(op, block_results)
                                     timing = self._emit_xfer_trace(op_id, metrics)
                                     self._accumulate_timing(op, timing)
-                                    op.native_bw_bps += native_bw_bps
+                                    if hasattr(op, "native_bw_bps"):
+                                        op.native_bw_bps += native_bw_bps
                                     op.pending_count -= 1
                                     if op.pending_count == 0:
                                         self._finalize_or_discard(op, finished_ops)
@@ -1460,7 +1571,7 @@ class TransferEngine:
             wait_ms=timing[0] if timing is not None else 0.0,
             xfer_ms=timing[1] if timing is not None else 0.0,
             e2e_ms=timing[2] if timing is not None else 0.0,
-            native_bw_bps=op.native_bw_bps,
+            native_bw_bps=getattr(op, "native_bw_bps", 0.0),
         ))
         finished_ops.append(op)
         del self.op_id_to_op[op.op_id]
@@ -1592,18 +1703,35 @@ class TransferEngine:
             # PP fan-out: each stage holds its own slice of the layers, so a
             # single submit to one sibling would silently drop the others'.
             sibling_keys = self._match_pp_siblings(worker, op.dp_client_id)
+            if op.target_pp_rank is not None:
+                sibling_keys = [
+                    wk for wk in sibling_keys if wk.pp_rank == op.target_pp_rank
+                ]
             if not sibling_keys:
                 raise ValueError(
                     f"No {label} worker found matching "
-                    f"dp_client_id={op.dp_client_id}; "
+                    f"dp_client_id={op.dp_client_id} target_pp_rank={op.target_pp_rank}; "
                     f"available worker keys={list(worker.keys())}"
                 )
             for wk in sibling_keys:
+                src_ids = op.src_block_ids.copy()
+                dst_ids = op.dst_block_ids.copy()
+                if op.pp_gpu_block_ids is not None:
+                    if wk.pp_rank not in op.pp_gpu_block_ids:
+                        raise ValueError(
+                            f"Missing per-PP GPU block ids for {label} "
+                            f"pp_rank={wk.pp_rank}; available={sorted(op.pp_gpu_block_ids.keys())}"
+                        )
+                    stage_gpu_ids = op.pp_gpu_block_ids[wk.pp_rank]
+                    if op.transfer_type == TransferType.D2H:
+                        src_ids = stage_gpu_ids.copy()
+                    elif op.transfer_type == TransferType.H2D:
+                        dst_ids = stage_gpu_ids.copy()
                 replica = TransferOp(
                     graph_id=op.graph_id,
                     transfer_type=op.transfer_type,
-                    src_block_ids=op.src_block_ids.copy(),
-                    dst_block_ids=op.dst_block_ids.copy(),
+                    src_block_ids=src_ids,
+                    dst_block_ids=dst_ids,
                     dp_client_id=op.dp_client_id,
                     # pool_id, not is_swa: the replica must address the same
                     # slot-id space as its parent, and a bool could only carry

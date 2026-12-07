@@ -257,6 +257,16 @@ class TransferOp:
     # Filled by the scheduler as partial-capable worker completions arrive.
     block_results: Optional[Tuple[bool, ...]] = field(default=None, init=False)
     native_bw_bps: float = field(default=0.0, init=False)
+    # Optional per-PP-stage GPU block/slot IDs (pp_rank -> 1D int64 ndarray).
+    # When populated on a single-node PP fan-out op, TransferEngine substitutes
+    # each worker's GPU-side IDs by worker_key.pp_rank while keeping the shared
+    # host-side block/slot IDs and host region partitioning unchanged.
+    pp_gpu_block_ids: Optional[Dict[int, np.ndarray]] = None
+    # When set on a single-node PP op, TransferEngine dispatches ONLY to the
+    # sibling worker whose worker_key.pp_rank == target_pp_rank (used for
+    # per-stage on-demand H2D so each PP stage writes strictly to its own
+    # allocated GPU slots without blocking or waiting on other PP stages).
+    target_pp_rank: Optional[int] = None
 
     def __post_init__(self, is_swa: Optional[bool] = None) -> None:
         if is_swa is not None:
@@ -472,7 +482,9 @@ class TransferOpGraph:
     def set_gpu_blocks(self,
                        gpu_blocks: np.ndarray,
                        swa_gpu_blocks: Optional[np.ndarray] = None,
-                       mamba_gpu_slots: Optional[np.ndarray] = None) -> None:
+                       mamba_gpu_slots: Optional[np.ndarray] = None,
+                       pp_gpu_blocks: Optional[Dict[int, np.ndarray]] = None,
+                       pp_mamba_gpu_slots: Optional[Dict[int, np.ndarray]] = None) -> None:
         mamba_ops = [self._op_map[i] for i in self._gpu_transfer_op_id
                      if self._op_map[i].pool_id == PoolId.MAMBA]
         if mamba_ops:
@@ -485,6 +497,14 @@ class TransferOpGraph:
                          else op.src_block_ids.size for op in mamba_ops)
             if mamba_gpu_slots.size != needed:
                 raise ValueError(f"Expected {needed} Mamba GPU slots, got {mamba_gpu_slots.size}")
+            if pp_mamba_gpu_slots is not None:
+                for pp_rank, stage_slots in pp_mamba_gpu_slots.items():
+                    if (stage_slots.ndim != 1 or stage_slots.dtype != _INT64
+                            or np.any(stage_slots < 0) or stage_slots.size != needed):
+                        raise ValueError(
+                            f"Invalid Mamba GPU slots for pp_rank={pp_rank}: "
+                            f"expected {needed} non-negative int64 ids"
+                        )
         mamba_offset = 0
         swa_offset = 0
         swa_base = 0
@@ -514,6 +534,13 @@ class TransferOpGraph:
                     raise ValueError("Mamba transfers only support CPU H2D/D2H")
                 count = op.dst_block_ids.size if transfer_type == TransferType.H2D else op.src_block_ids.size
                 target_gpu_blocks = mamba_gpu_slots[mamba_offset:mamba_offset + count]
+                if pp_mamba_gpu_slots is not None:
+                    op.pp_gpu_block_ids = {
+                        int(pp_rank): stage_slots[mamba_offset:mamba_offset + count]
+                        for pp_rank, stage_slots in pp_mamba_gpu_slots.items()
+                    }
+                else:
+                    op.pp_gpu_block_ids = None
                 mamba_offset += count
             elif getattr(op, "is_swa", False):
                 count = op.dst_block_ids.size if transfer_type.name.endswith("2D") \
@@ -560,6 +587,30 @@ class TransferOpGraph:
                     op.src_block_ids = target_gpu_blocks[:size]
             assert op.src_block_ids.size == op.dst_block_ids.size, \
                 f"src_block_ids.size={op.src_block_ids.size}, dst_block_ids.size={op.dst_block_ids.size}"
+            if op.pool_id == PoolId.FULL_KV:
+                if pp_gpu_blocks is not None:
+                    stage_slices: Dict[int, np.ndarray] = {}
+                    for pp_rank, stage_blocks in pp_gpu_blocks.items():
+                        if offset is not None:
+                            if offset + size > stage_blocks.size:
+                                raise ValueError(
+                                    f"gpu_bind_offset out of range for op {op_id} pp_rank={pp_rank}: "
+                                    f"offset={offset} size={size} available={stage_blocks.size}"
+                                )
+                            sliced = stage_blocks[offset:offset + size]
+                        elif transfer_type in (TransferType.DISK2D, TransferType.D2DISK):
+                            sliced = stage_blocks[-size:]
+                        else:
+                            sliced = stage_blocks[:size]
+                        if sliced.size != size:
+                            raise ValueError(
+                                f"pp_rank={pp_rank} FULL GPU block count mismatch for op {op_id}: "
+                                f"expected {size}, got {sliced.size}"
+                            )
+                        stage_slices[int(pp_rank)] = sliced
+                    op.pp_gpu_block_ids = stage_slices
+                else:
+                    op.pp_gpu_block_ids = None
 
     def clear_gpu_blocks(self) -> None:
         """Clear GPU block_ids from the graph.

@@ -851,6 +851,9 @@ class MooncakeStoreCacheEngine:
         self.total_layers = int(
             getattr(cache_config, "mooncake_store_total_layers", 0) or 0
         )
+        self.layout_version = str(
+            getattr(cache_config, "mooncake_store_layout_version", "") or ""
+        )
         swa_cfg = getattr(cache_config, "swa", None)
         self._swa_enabled = swa_cfg is not None and getattr(swa_cfg, "enabled", False)
         mamba_cfg = getattr(cache_config, "mamba", None)
@@ -888,6 +891,7 @@ class MooncakeStoreCacheEngine:
             node_layer_start=self.node_layer_start,
             node_layer_end=self.node_layer_end,
             total_layers=self.total_layers,
+            layout_version=self.layout_version or None,
         )
 
     def _longest_kv_prefix(self, exists: List[int], n_blocks: int) -> int:

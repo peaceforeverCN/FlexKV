@@ -929,6 +929,8 @@ class MooncakeStoreBackend(StorageBackend):
             getattr(cache_config, 'mooncake_store_node_layer_end', 0) or 0)
         self.total_layers = int(
             getattr(cache_config, 'mooncake_store_total_layers', 0) or 0)
+        self.layout_version = str(
+            getattr(cache_config, 'mooncake_store_layout_version', '') or '')
 
     def attach(
         self, worker: "TransferWorkerBase", geometry: EdgeGeometry
@@ -1104,6 +1106,7 @@ class MooncakeStoreBackend(StorageBackend):
                 node_layer_start=self.node_layer_start,
                 node_layer_end=self.node_layer_end,
                 total_layers=self.total_layers,
+                layout_version=self.layout_version or None,
             )
             for h in raw[:len(ptrs)]
         ]

@@ -200,6 +200,13 @@ class ModelConfig:
     # and token_size_in_bytes/num_cpu_blocks are computed by summing across groups.
     layer_groups: Optional[List[LayerGroupSpec]] = None
 
+    # Single-node PP stage layout: when several PP stages share one node's
+    # FlexKV, ``layer_groups`` is the concatenation of every local stage's
+    # groups in pp_rank order, and these tuples record how many groups /
+    # original layers each stage owns.
+    pp_stage_group_counts: Optional[Tuple[int, ...]] = None
+    pp_stage_num_layers: Optional[Tuple[int, ...]] = None
+
     local_dp_size: Optional[int] = None
 
     # ------------------------------------------------------------------
@@ -255,8 +262,68 @@ class ModelConfig:
 
         # ---- LayerGroup invariants ----
         self._validate_layer_groups()
+        self._validate_pp_stage_layout()
 
         object.__setattr__(self, '_frozen', True)
+
+    def _validate_pp_stage_layout(self) -> None:
+        if self.pp_stage_group_counts is None and self.pp_stage_num_layers is None:
+            return
+        if self.pp_stage_group_counts is None or self.pp_stage_num_layers is None:
+            raise ValueError(
+                "[ModelConfig] pp_stage_group_counts and pp_stage_num_layers "
+                "must be set together"
+            )
+        if self.pp_size <= 1 or self.nnodes != 1:
+            raise ValueError(
+                "[ModelConfig] pp_stage layout requires pp_size > 1 and nnodes == 1, "
+                f"got pp_size={self.pp_size}, nnodes={self.nnodes}"
+            )
+        if len(self.pp_stage_group_counts) != self.pp_size:
+            raise ValueError(
+                f"[ModelConfig] len(pp_stage_group_counts)={len(self.pp_stage_group_counts)} "
+                f"!= pp_size={self.pp_size}"
+            )
+        if len(self.pp_stage_num_layers) != self.pp_size:
+            raise ValueError(
+                f"[ModelConfig] len(pp_stage_num_layers)={len(self.pp_stage_num_layers)} "
+                f"!= pp_size={self.pp_size}"
+            )
+        if not self.layer_groups:
+            raise ValueError(
+                "[ModelConfig] pp_stage_group_counts requires non-empty layer_groups"
+            )
+        if sum(self.pp_stage_group_counts) != len(self.layer_groups):
+            raise ValueError(
+                f"[ModelConfig] sum(pp_stage_group_counts)={sum(self.pp_stage_group_counts)} "
+                f"!= len(layer_groups)={len(self.layer_groups)}"
+            )
+        if sum(self.pp_stage_num_layers) != self.num_layers:
+            raise ValueError(
+                f"[ModelConfig] sum(pp_stage_num_layers)={sum(self.pp_stage_num_layers)} "
+                f"!= num_layers={self.num_layers}"
+            )
+
+    @property
+    def has_pp_stage_layout(self) -> bool:
+        return self.pp_stage_group_counts is not None
+
+    def pp_stage_group_slice(self, pp_rank: int) -> slice:
+        if self.pp_stage_group_counts is None:
+            raise ValueError("pp_stage_group_slice() needs a PP stage layout")
+        start = sum(self.pp_stage_group_counts[:pp_rank])
+        end = start + self.pp_stage_group_counts[pp_rank]
+        return slice(start, end)
+
+    def pp_stage_layer_groups(self, pp_rank: int) -> List[LayerGroupSpec]:
+        if self.layer_groups is None:
+            raise ValueError("pp_stage_layer_groups() needs layer_groups")
+        return list(self.layer_groups[self.pp_stage_group_slice(pp_rank)])
+
+    def pp_stage_num_layers_of(self, pp_rank: int) -> int:
+        if self.pp_stage_num_layers is None:
+            raise ValueError("pp_stage_num_layers_of() needs a PP stage layout")
+        return int(self.pp_stage_num_layers[pp_rank])
 
     def _validate_layer_groups(self) -> None:
         """Validate ``layer_groups`` against ``num_layers``.
@@ -661,6 +728,23 @@ class SWAPoolConfig:
     evict_ratio: float = 0.1           # Fraction of pool to evict when full
     pin_memory: bool = True            # Use pinned memory for async DMA
     layer_groups: Optional[List['LayerGroupSpec']] = None
+    pp_stage_group_counts: Optional[Tuple[int, ...]] = None
+
+    @property
+    def has_pp_stage_layout(self) -> bool:
+        return self.pp_stage_group_counts is not None
+
+    def pp_stage_group_slice(self, pp_rank: int) -> slice:
+        if self.pp_stage_group_counts is None:
+            raise ValueError("SWAPoolConfig.pp_stage_group_slice() needs a PP stage layout")
+        start = sum(self.pp_stage_group_counts[:pp_rank])
+        end = start + self.pp_stage_group_counts[pp_rank]
+        return slice(start, end)
+
+    def pp_stage_layer_groups(self, pp_rank: int) -> List['LayerGroupSpec']:
+        if self.layer_groups is None:
+            raise ValueError("SWAPoolConfig.pp_stage_layer_groups() needs layer_groups")
+        return list(self.layer_groups[self.pp_stage_group_slice(pp_rank)])
 
     def for_ssd_tier(self) -> "SWAPoolConfig":
         """Derive the SSD-tier SWA config (same slot geometry, num_ssd_slots slots).
@@ -702,6 +786,7 @@ class MambaPoolConfig:
     pin_memory: bool = True
     evict_ratio: float = 0.1
     layer_groups: Optional[List[LayerGroupSpec]] = None
+    pp_stage_group_counts: Optional[Tuple[int, ...]] = None
     num_ssd_slots: int = 0  # Zero derives the CPU state share of the SSD budget.
     num_remote_slots: int = 0  # PCFS only; Mooncake capacity is cluster-managed.
     # Preserve auto (zero) requests and the block_num REMOTE byte budget across
@@ -717,6 +802,22 @@ class MambaPoolConfig:
             raise ValueError("Mamba checkpoints must be rank_sharded")
         if not 0 < self.evict_ratio <= 1:
             raise ValueError("mamba.evict_ratio must be in (0, 1]")
+
+    @property
+    def has_pp_stage_layout(self) -> bool:
+        return self.pp_stage_group_counts is not None
+
+    def pp_stage_group_slice(self, pp_rank: int) -> slice:
+        if self.pp_stage_group_counts is None:
+            raise ValueError("MambaPoolConfig.pp_stage_group_slice() needs a PP stage layout")
+        start = sum(self.pp_stage_group_counts[:pp_rank])
+        end = start + self.pp_stage_group_counts[pp_rank]
+        return slice(start, end)
+
+    def pp_stage_layer_groups(self, pp_rank: int) -> List[LayerGroupSpec]:
+        if self.layer_groups is None:
+            raise ValueError("MambaPoolConfig.pp_stage_layer_groups() needs layer_groups")
+        return list(self.layer_groups[self.pp_stage_group_slice(pp_rank)])
 
     def for_cache_tier(self, device_type) -> Optional["MambaPoolConfig"]:
         """Independent tier config; num_cpu_slots is the cache pool's capacity.
@@ -818,6 +919,7 @@ class CacheConfig:
     mooncake_store_node_layer_start: int = 0
     mooncake_store_node_layer_end: int = 0
     mooncake_store_total_layers: int = 0
+    mooncake_store_layout_version: str = ""
 
     # Stored for deferred recomputation when layer_groups become known
     _user_cpu_cache_gb: float = 0
@@ -1085,6 +1187,7 @@ class UserConfig:
     mooncake_store_node_layer_start: int = 0
     mooncake_store_node_layer_end: int = 0
     mooncake_store_total_layers: int = 0
+    mooncake_store_layout_version: str = ""
 
     # distributed zmq configs
     local_zmq_ip: Optional[str] = None
@@ -1271,8 +1374,12 @@ def block_size_in_bytes_for_cache(
     return rank_info.token_size_in_bytes_per_pp_stage * cache_config.tokens_per_block
 
 
-def configure_mamba_pool(model_config: ModelConfig, cache_config: CacheConfig,
-                         layer_groups: List[LayerGroupSpec]) -> None:
+def configure_mamba_pool(
+    model_config: ModelConfig,
+    cache_config: CacheConfig,
+    layer_groups: List[LayerGroupSpec],
+    pp_stage_group_counts: Optional[Tuple[int, ...]] = None,
+) -> None:
     """Resolve independent state capacity from registered, actual tensor shapes.
 
     Mamba groups use tpb=1 and kv_dim=1; Full groups are deliberately untouched.
@@ -1285,8 +1392,19 @@ def configure_mamba_pool(model_config: ModelConfig, cache_config: CacheConfig,
             or cache_config.enable_3rd_remote or cache_config.enable_kv_sharing
             or (cache_config.swa is not None and cache_config.swa.enabled)):
         raise ValueError("Mamba requires CPU staging without SWA/GDS/P2P/3rd_remote sharing")
-    if model_config.pp_size != 1 or model_config.cp_size != 1 or model_config.nnodes != 1:
-        raise ValueError("Mamba currently requires PP=CP=nnodes=1")
+    if model_config.cp_size != 1 or model_config.nnodes != 1:
+        raise ValueError("Mamba currently requires CP=nnodes=1")
+    if pp_stage_group_counts is not None:
+        counts_tuple = tuple(int(c) for c in pp_stage_group_counts)
+        if (len(counts_tuple) != model_config.pp_size
+                or any(c < 0 for c in counts_tuple)
+                or sum(counts_tuple) != len(layer_groups)):
+            raise ValueError(
+                f"Invalid Mamba pp_stage_group_counts={counts_tuple} for "
+                f"pp_size={model_config.pp_size}, len(layer_groups)={len(layer_groups)}"
+            )
+    else:
+        counts_tuple = None
     if (model_config.num_kv_heads == 1 and model_config.tp_size > 1
             and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"):
         raise ValueError("Mamba + MLA TP all_write is unsupported; use sharded or rank0_only")
@@ -1393,12 +1511,19 @@ def configure_mamba_pool(model_config: ModelConfig, cache_config: CacheConfig,
     cfg.num_cpu_slots, cfg.num_ssd_slots, cfg.num_remote_slots = slots, ssd_slots, remote_slots
     cfg.snapshot_bytes = snapshot_bytes
     cfg.layer_groups = layer_groups
+    if counts_tuple is not None:
+        cfg.pp_stage_group_counts = counts_tuple
     cache_config.mamba = cfg
     cache_config.enable_mamba_transfer = True
     cache_config.num_cpu_blocks = full_blocks
     cache_config.num_ssd_blocks = ssd_blocks
     cache_config.num_remote_blocks = remote_blocks
     cache_config.remote_cache_path = remote_paths
+    if not getattr(cache_config, "_mooncake_layout_version_explicit", False):
+        from flexkv.external.mooncake_store_keys import build_layout_fingerprint
+        cache_config.mooncake_store_layout_version = build_layout_fingerprint(
+            model_config, cache_config
+        )
 
 
 def recompute_cache_block_counts(
@@ -1416,7 +1541,12 @@ def recompute_cache_block_counts(
                     cache_config.num_remote_blocks, cache_config.mamba.num_cpu_slots,
                     cache_config.mamba.num_ssd_slots, cache_config.mamba.num_remote_slots)
         old_counts = counts()
-        configure_mamba_pool(model_config, cache_config, cache_config.mamba.layer_groups)
+        configure_mamba_pool(
+            model_config,
+            cache_config,
+            cache_config.mamba.layer_groups,
+            pp_stage_group_counts=cache_config.mamba.pp_stage_group_counts,
+        )
         return old_counts != counts()
     if model_config.layer_groups is None:
         return False
@@ -1558,6 +1688,16 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     if int(rank_info.model_config.nnodes) == 1:
         cache_config.mooncake_store_node_layer_start = 0
         cache_config.mooncake_store_node_layer_end = int(rank_info.model_config.num_layers)
+    explicit_lv = str(getattr(user_config, "mooncake_store_layout_version", "") or "")
+    if explicit_lv:
+        cache_config.mooncake_store_layout_version = explicit_lv
+        cache_config._mooncake_layout_version_explicit = True
+    else:
+        from flexkv.external.mooncake_store_keys import build_layout_fingerprint
+        cache_config.mooncake_store_layout_version = build_layout_fingerprint(
+            rank_info.model_config, cache_config
+        )
+        cache_config._mooncake_layout_version_explicit = False
     # Update derived flags after setting p2p and remote configs
     cache_config.enable_kv_sharing = (cache_config.enable_p2p_cpu or
                                       cache_config.enable_p2p_ssd or

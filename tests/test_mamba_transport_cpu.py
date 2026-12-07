@@ -392,10 +392,10 @@ class MambaColdCapacityTests(unittest.TestCase):
             m, c, groups = self.configure()
             setattr(c, attr, True)
             with self.assertRaises(ValueError): E["configure_mamba_pool"](m, c, groups)
-        for attr in ("pp_size", "cp_size", "nnodes"):
+        for attr in ("cp_size", "nnodes"):
             m, c, groups = self.configure()
             setattr(m, attr, 2)
-            with self.assertRaisesRegex(ValueError, "PP=CP=nnodes"):
+            with self.assertRaisesRegex(ValueError, "CP=nnodes"):
                 E["configure_mamba_pool"](m, c, groups)
         m, c, groups = self.configure()
         c.swa = types.SimpleNamespace(enabled=True)
@@ -983,8 +983,8 @@ class MambaConnectorTests(unittest.TestCase):
     def test_store_tp_slot_mismatch_rejected_before_reservation(self):
         c = connector()
         c._sync_ctx.needs_sync = True
-        c._sync_ctx.all_reduce_min = lambda value: value
-        c._sync_ctx.all_reduce_minmax_values = lambda values: ([13], [14])
+        c._sync_ctx.all_reduce_min = lambda value, **_: value
+        c._sync_ctx.all_reduce_minmax_values = lambda values, **_: ([13], [14])
         with self.assertRaisesRegex(ValueError, "differs"):
             c.submit_store_kv_batch([dict(rid="store", token_ids=[1, 2, 3, 4],
                 kv_indices=Tensor(np.arange(4, dtype=np.int64)), state_slot=13)])

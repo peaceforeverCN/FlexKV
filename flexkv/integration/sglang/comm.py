@@ -364,6 +364,9 @@ class FlexKVComm:
         self.needs_sync = (
             self.pp_size > 1 or self.attn_tp_size > 1 or self.attn_cp_size > 1
         )
+        self.needs_sync_without_pp = (
+            self.attn_tp_size > 1 or self.attn_cp_size > 1
+        )
 
         self._world_cpu_group = self._resolve_world_cpu_group()
         self._lookup_channel = None
@@ -443,6 +446,7 @@ class FlexKVComm:
         channel: FlexKVScatterChannel,
         blocking: bool = False,
         check_tag: int = 0,
+        skip_pp: bool = False,
     ) -> Any:
         """Hierarchical fan-out: sync_leader → PP stage leaders →
         CP leaders → TP ranks. Returns the leader's payload on every rank.
@@ -467,7 +471,7 @@ class FlexKVComm:
                 return result
             self._lookup_channel = None
             logger.warning("[FlexKV] shm lookup runtime fallback to Gloo")
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             data = self._scatter_group(
                 data,
                 self._pp_stage_leader_ranks,
@@ -537,7 +541,36 @@ class FlexKVComm:
             blocking=False,
         )
 
-    def all_reduce_min(self, value: int) -> int:
+    def all_gather_pp(self, data: Any) -> List[Any]:
+        """Gather one object from each PP stage leader, returned in pp_rank order
+        on every rank of the replica. Startup-only."""
+        if self.pp_size <= 1:
+            return [data]
+        gathered: List[Any] = [None] * self.pp_size
+        if self.is_pp_stage_leader:
+            if self.pp_cpu_group is not None:
+                dist.all_gather_object(gathered, data, group=self.pp_cpu_group)
+            else:
+                gathered[self.pp_rank] = data
+        if self._cp_leader_ranks:
+            gathered = self._scatter_group(
+                gathered,
+                self._cp_leader_ranks,
+                self.is_cp_leader,
+                self._TAG_CP + 90,
+                blocking=True,
+            )
+        if self._tp_group_ranks:
+            gathered = self._scatter_group(
+                gathered,
+                self._tp_group_ranks,
+                self.is_tp_leader,
+                self._TAG_TP + 90,
+                blocking=True,
+            )
+        return gathered
+
+    def all_reduce_min(self, value: int, *, skip_pp: bool = False) -> int:
         """Hierarchical all_reduce(MIN) across TP, CP, PP.
 
         Used to align FlexKV block-count limits across all ranks that
@@ -550,33 +583,35 @@ class FlexKVComm:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
         if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             self._pp_all_reduce_min_p2p(tensor)
-        if self.pp_size > 1:
+        if not skip_pp and self.pp_size > 1:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         return int(tensor.item())
 
-    def all_reduce_minmax_values(self, values: Sequence[int]) -> Tuple[List[int], List[int]]:
-        """Reduce MIN and MAX in one collective, including PP stage leaders."""
+    def all_reduce_minmax_values(
+        self, values: Sequence[int], *, skip_pp: bool = False
+    ) -> Tuple[List[int], List[int]]:
+        """Reduce MIN and MAX in one collective, optionally skipping PP."""
         tensor = torch.tensor([list(values), [-v for v in values]], dtype=torch.int64)
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
         if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             self._pp_all_reduce_min_p2p(tensor)
-        if self.pp_size > 1:
+        if not skip_pp and self.pp_size > 1:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         return tensor[0].tolist(), (-tensor[1]).tolist()
 
-    def barrier(self) -> None:
+    def barrier(self, *, skip_pp: bool = False) -> None:
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.barrier(group=self.attn_tp_cpu_group)
         if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.barrier(group=self.attn_cp_cpu_group)
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             self._pp_barrier_p2p()
-        if self.pp_size > 1:
+        if not skip_pp and self.pp_size > 1:
             dummy = torch.tensor([0], dtype=torch.int64)
             self._bcast_to_stage_members(dummy, self._TAG_PP_BARRIER_BCAST)
 
@@ -1017,20 +1052,22 @@ class FlexKVLayerLoadingEvent:
                     break
 
     def reset_for_new_transfer(self) -> None:
-        """Drain any leftover signals from prior transfers, then arm.
-
-        Without this drain, a previous transfer that wrote N eventfd
-        signals but only had N-K reads (e.g. because the attention
-        backend skipped a layer's ``get_key_buffer`` call) leaves K
-        pending. The next transfer's first ``wait(layer)`` returns
-        immediately reading one of those stale signals, even though
-        the FlexKV worker hasn't actually finished that layer's H2D
-        yet — and forward proceeds with wrong KV data.
-        """
+        """Drain any leftover signals from prior transfers, then arm."""
         self._drain()
         self._finished = False
         self._wait_started = False
         self.wait_remaining = [0] * self._num_layers
+
+    def arm_for_new_transfer(self) -> None:
+        """Arm without draining — safe for PP followers that register after
+        pp0 has already launched the fan-out H2D."""
+        self._finished = False
+        self._wait_started = False
+        self.wait_remaining = [0] * self._num_layers
+
+    def drain_leftovers(self) -> None:
+        """Drain any unconsumed layer signals when releasing a finished slot."""
+        self._drain()
 
     def add_transfer(self) -> None:
         """Add one load to the current prefill batch.
@@ -1351,7 +1388,7 @@ class FlexKVLayerDoneCounter:
             raise RuntimeError(f"Task {task_id} is already registered")
         event = self.events[counter_id]
         if event._finished:
-            event.reset_for_new_transfer()
+            event.arm_for_new_transfer()
             if self.pipelined:
                 # Followers never call update_producer -- the leader picks the
                 # slot and broadcasts it -- so this is where they adopt it as
