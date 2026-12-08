@@ -241,6 +241,7 @@ class KVTask:
     prefetch_has_swa_remote: bool = False
     prefetch_namespace: Optional[List[str]] = None
     prefetch_swa_aware: bool = False
+    prefetch_mamba_aware: bool = False
     prefetch_job: Optional[Any] = None
     prefetch_local_hit_blocks: int = 0
     prefetch_planned_hit_blocks: int = 0
@@ -693,7 +694,8 @@ class KVTaskManager:
             op_callback_dict=op_callback_dict,
             prefetch_has_swa_remote=prefetch_has_swa_remote,
             prefetch_namespace=namespace,
-            prefetch_swa_aware=swa_aware)
+            prefetch_swa_aware=swa_aware,
+            prefetch_mamba_aware=mamba_aware)
         job = getattr(callback, "prefetch_job", None)
         if job is not None:
             task = self.tasks[task_id]
@@ -773,7 +775,12 @@ class KVTaskManager:
             # do not rely on TransferOp.block_results on task.graph — engines
             # may mutate a submitted deepcopy).
             if is_remote_load:
-                if is_swa_op:
+                if task.prefetch_mamba_aware:
+                    # Both the Full prefix and its endpoint state must arrive.
+                    # The planner finalizes the mask after publishing the pair.
+                    if missing_results or failed_blocks or completed_op.failed:
+                        task.transfer_failed = True
+                elif is_swa_op:
                     # Joint prefetch: SWA partial/missing MUST NOT fail the task.
                     # Commit-time joint guard uses the bitmap with Full's mask.
                     if task.task_type == TaskType.PREFETCH:

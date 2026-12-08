@@ -390,7 +390,7 @@ class MambaColdCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cluster-managed"):
             E["configure_mamba_pool"](m, c, groups)
 
-    def test_layerwise_allows_local_cpu_and_ssd_but_rejects_remote(self):
+    def test_layerwise_allows_local_tiers_and_mooncake_but_rejects_pcfs(self):
         with patch.object(E["GLOBAL_CONFIG_FROM_ENV"], "enable_layerwise_transfer", True):
             for ssd in (False, True):
                 with self.subTest(ssd=ssd):
@@ -405,6 +405,11 @@ class MambaColdCapacityTests(unittest.TestCase):
                 with self.subTest(mooncake=mooncake):
                     m, c, groups = self.configure()
                     c.use_mooncake_store_backend = mooncake
+                    if mooncake:
+                        c.remote_file_size = c.remote_cache_path = None
+                        E["configure_mamba_pool"](m, c, groups)
+                        self.assertTrue(c.enable_mamba_transfer)
+                        continue
                     with self.assertRaisesRegex(ValueError, "layerwise.*remote|remote.*layerwise"):
                         E["configure_mamba_pool"](m, c, groups)
                     self.assertFalse(c.enable_mamba_transfer)

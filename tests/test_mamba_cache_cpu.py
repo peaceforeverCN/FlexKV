@@ -8,6 +8,7 @@ and transport polling are replaced. These tests are not native/CUDA or
 byte-transfer validation; see test_mamba_cache_native.py.
 """
 import ast
+import copy
 import hashlib
 import heapq
 import itertools
@@ -102,7 +103,7 @@ def _environment():
     _load("flexkv/cache/cache_engine.py", env, {"CacheStrategy"})
     env["DEFAULT_CACHE_STRATEGY"] = env["CacheStrategy"]()
     _load("flexkv/cache/cache_engine.py", env, {
-        "_synchronized_cache_tree", "TransferPlanHandle", "RequestWindow",
+        "_synchronized_cache_tree", "TransferPlanHandle", "RequestWindow", "resolve_get_cache_strategy",
         "DeferredCacheInsert", "DeferredPublishResult", "DeferredRelease",
         "DeferredTierCommit", "PutTransferPlan", "GetTransferPlan",
         "CacheEngine", "GlobalCacheEngine"})

@@ -51,6 +51,25 @@ class ManagerProtocolTest(unittest.TestCase):
         self.manager.kv_task_engine = self.receiver
         self.tokens = np.arange(2)
 
+    def test_prefetch_preserves_mamba_flag_through_client_and_server(self):
+        manager = methods("flexkv/kvmanager.py", "KVManager", ["prefetch_async"])()
+        client = methods("flexkv/server/client.py", "KVDPClient", ["prefetch_async"],
+                         PrefetchRequest=SimpleNamespace)()
+        server = methods("flexkv/server/server.py", "KVServer", ["_handle_prefetch_request"])()
+        server.kv_task_engine = Mock()
+        client.dp_client_id = manager.dp_client_id = 0
+        client._get_task_id = lambda: 7
+        client.send_to_server = SimpleNamespace(send_pyobj=server._handle_prefetch_request)
+        manager.dp_client = client
+        manager.kv_task_engine = server.kv_task_engine
+        for mode in (False, True):
+            manager.server_client_mode = mode
+            for enabled in (False, True):
+                manager.prefetch_async(self.tokens, namespace=["salt"], mamba_aware=enabled)
+                kwargs = server.kv_task_engine.prefetch_async.call_args.kwargs
+                self.assertIs(kwargs.get("mamba_aware", False), enabled)
+                self.assertEqual(kwargs["namespace"], ["salt"])
+
     def test_get_preserves_mamba_flag_in_both_modes(self):
         for server in (False, True):
             self.manager.server_client_mode = server

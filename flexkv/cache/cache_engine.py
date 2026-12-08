@@ -1300,7 +1300,7 @@ class GlobalCacheEngine(MambaPlannerMixin):
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                     prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
         if mamba_aware:
-            self._require_mamba_transfer(temp_cache_strategy, swa_aware)
+            self._require_mamba_transfer(temp_cache_strategy, swa_aware, is_get=True)
             if token_mask is not None:
                 selected = np.flatnonzero(token_mask)
                 if len(selected):
@@ -1312,8 +1312,9 @@ class GlobalCacheEngine(MambaPlannerMixin):
                     start, end = begin // self.tokens_per_block, stop // self.tokens_per_block
                     req = RequestWindow(start, end, req.gpu_block_ids[:end - start],
                                         req.sequence_meta)
-            temp_cache_strategy = resolve_get_cache_strategy(
-                self.use_mooncake_store_backend, temp_cache_strategy)
+            if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
+                temp_cache_strategy = resolve_get_cache_strategy(
+                    self.use_mooncake_store_backend, temp_cache_strategy)
             return self._get_mamba(req, len(token_ids), dp_client_id, count_only,
                                    strategy=temp_cache_strategy)
         if req.block_end_idx == 0:

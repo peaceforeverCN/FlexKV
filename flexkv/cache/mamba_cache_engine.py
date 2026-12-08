@@ -244,13 +244,17 @@ class MambaPlannerMixin:
                 and cfg.enable_remote and not cfg.use_mooncake_store_backend):
             raise NotImplementedError("Mamba layerwise remote restore is not implemented")
 
-    def _require_mamba_transfer(self, strategy, swa_aware=False):
+    def _require_mamba_transfer(self, strategy, swa_aware=False, *, is_get=False):
         self._validate_mamba_config()
         if swa_aware:
             raise NotImplementedError("Joint SWA+Mamba matching is not implemented")
         if (not getattr(self.cache_config, "enable_mamba_transfer", False)
                 or not getattr(self.cpu_cache_engine, "mamba_enabled", False)):
             raise ValueError("Mamba-aware requests require enabled CPU Mamba transfer")
+        if strategy.ignore_gpu and not (
+                is_get and GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
+                and self.use_mooncake_store_backend):
+            raise NotImplementedError("Mamba prefetch without GPU restore is not implemented")
 
     def _mamba_sequence(self, req, end=None):
         # Never min()/clamp a deeper checkpoint to a requested interior point.
@@ -336,6 +340,8 @@ class MambaPlannerMixin:
         sequence = self._mamba_sequence(req)
         source = None
         for device, engine in self._mamba_tiers(strategy):
+            if ignore_gpu and device == DeviceType.SSD:
+                continue
             match = engine.match(sequence)
             end = int(match.mamba_hit_blocks)
             if end <= req.block_start_idx:
@@ -385,29 +391,26 @@ class MambaPlannerMixin:
                     hashes=sequence.block_hashes[:end] if mooncake else None)
                 remote_slot = np.array([0 if mooncake else node.mamba_host_slot], dtype=np.int64)
                 if ignore_gpu:
-                    state_op = TransferOp(
-                        graph_id=graph.graph_id,
-                        transfer_type=transfer,
-                        src_block_ids=remote_slot,
-                        dst_block_ids=np.array([slot], dtype=np.int64),
+                    state_read = sidecar.build_swa_op(
+                        graph, transfer, remote_slot, np.array([slot], dtype=np.int64),
                         dp_client_id=dp_client_id,
-                        pool_id=PoolId.MAMBA,
-                        mooncake_store_block_hashes=(
-                            np.asarray(sequence.block_hashes[end - 1:end], dtype=np.int64)
-                            if mooncake else None
-                        ),
-                    )
-                    graph.add_transfer_op(state_op)
-                    state_read = state_op.op_id
+                        mooncake_tail_hashes=sequence.block_hashes[end - 1:end])
                     reads = [full_read, state_read]
                     stage["writers"] = set(reads)
                     graph, end_id = add_virtual_op_for_multiple_finished_ops(
                         graph, reads, dp_client_id)
                     callbacks = resources.callbacks(graph)
-                    handle = TransferPlanHandle(resources.finish, resources.finish)
                     mask = self._mamba_mask(token_count,
                                             req.block_start_idx * self.tokens_per_block,
                                             end * self.tokens_per_block, count_only)
+
+                    def finish_prefetch():
+                        # A discarded or duplicate insertion adds no usable L3 tokens.
+                        if not stage["mounted"] and not count_only:
+                            mask.fill(False)
+                        resources.finish()
+
+                    handle = TransferPlanHandle(finish_prefetch, resources.finish)
                     return graph, mask, handle, callbacks, end_id
                 before = set(graph._op_map)
                 state_id = sidecar.build_get_chain(

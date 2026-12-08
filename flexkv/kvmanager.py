@@ -523,7 +523,8 @@ class KVManager:
             token_ids = token_ids.numpy()
         if self.server_client_mode:
             task_id = self.dp_client.prefetch_async(
-                token_ids, namespace=namespace, swa_aware=swa_aware)
+                token_ids, namespace=namespace, swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}))
         else:
             task_id = self.kv_task_engine.prefetch_async(
                 token_ids,

@@ -46,7 +46,7 @@ class MooncakeTier:
 
 def tier_planner(ssd=True, remote=True, mooncake=False, slots=4, blocks=32):
     value = planner(slots, blocks)
-    value.use_mooncake_store_backend = mooncake
+    value.cache_config.use_mooncake_store_backend = value.use_mooncake_store_backend = mooncake
     for device, name, enabled in ((D.SSD, "ssd", ssd), (D.REMOTE, "remote", remote)):
         setattr(value.cache_config, "enable_" + name, enabled)
         if not enabled:
@@ -455,6 +455,59 @@ class MambaL3PlannerTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             value.get(1, tokens, None, tokens, 0, strategy, mamba_aware=True)
         self.assert_balanced(value)
+
+    def test_mooncake_without_layerwise_keeps_gpu_restore(self):
+        value = tier_planner(ssd=False, mooncake=True)
+        tokens = np.arange(8, dtype=np.int64)
+        seed(value.remote_cache_engine, tokens)
+        with patch.object(ENV["GLOBAL_CONFIG_FROM_ENV"], "enable_layerwise_transfer", False):
+            gpu_restore = get(value, tokens)
+            self.assertCountEqual([op.pool_id for op in select(gpu_restore, T.REMOTE2H)], [P.FULL_KV, P.MAMBA])
+            self.assertCountEqual([op.pool_id for op in select(gpu_restore, T.H2D)], [P.FULL_KV, P.MAMBA])
+            gpu_restore[2].abort()
+            with self.assertRaisesRegex(NotImplementedError, "without GPU restore"):
+                value.get(1, tokens, None, tokens, 0, ENV["CacheStrategy"](ignore_gpu=True),
+                          mamba_aware=True)
+        self.assert_balanced(value)
+
+    def test_layerwise_mooncake_prefetch_completes_both_pools_before_reporting(self):
+        _load("flexkv/common/transfer.py", ENV, {"invoke_op_callback"})
+        tokens = np.arange(8, dtype=np.int64)
+        for state_first in (True, False):
+            for failed_pool in (None, P.FULL_KV, P.MAMBA):
+                with self.subTest(state_first=state_first, failed_pool=failed_pool), patch.object(
+                        ENV["GLOBAL_CONFIG_FROM_ENV"], "enable_layerwise_transfer", True):
+                    value = tier_planner(ssd=False, mooncake=True)
+                    seed(value.remote_cache_engine, tokens)
+                    self.assertFalse(select(get(value, tokens)))
+                    engine = cpu_spec.MambaTaskIntegrationTests.task_engine(value)
+                    engine._gen_prefetch_key = lambda tokens, namespace: 1
+                    engine._runtime = object()
+                    engine.shutdown = lambda: None
+                    engine.create_prefetch_task(1, tokens, dp_client_id=0, mamba_aware=True)
+                    task = engine.tasks[1]
+                    ops = [op for op in task.graph._op_map.values() if op.transfer_type != T.VIRTUAL]
+                    self.assertEqual([op.transfer_type for op in ops], [T.REMOTE2H] * 2)
+                    self.assertCountEqual([op.pool_id for op in ops], [P.FULL_KV, P.MAMBA])
+                    completions = []
+                    by_pool = {op.pool_id: op for op in ops}
+                    for pool in ((P.MAMBA, P.FULL_KV) if state_first else (P.FULL_KV, P.MAMBA)):
+                        op = by_pool[pool]
+                        results = [True] * len(op.src_block_ids)
+                        if op.pool_id == failed_pool:
+                            results[-1] = False
+                        completions.append(ENV["CompletedOp"](
+                            graph_id=task.graph.graph_id, op_id=op.op_id,
+                            transfer_type=T.REMOTE2H.value, block_results=tuple(results)))
+                    completions.append(ENV["CompletedOp"](graph_id=task.graph.graph_id, op_id=-1))
+                    engine._get_completed_ops = lambda timeout: completions
+                    with patch.dict(ENV, get_global_collector=lambda: None):
+                        ENV["KVTaskEngine"]._update_tasks(engine)
+                    expected = len(tokens) if failed_pool is None else 0
+                    self.assertEqual(task.return_mask.sum(), expected)
+                    self.assertEqual(task.status, ENV["TaskStatus"].COMPLETED if expected else ENV["TaskStatus"].FAILED)
+                    self.assertEqual(value.cpu_cache_engine.match(seq(tokens)).mamba_hit_blocks * TPB, expected)
+                    self.assert_balanced(value)
 
     def test_get_partial_tail_only_and_noncontiguous_mask(self):
         value = tier_planner()

@@ -3155,6 +3155,11 @@ class FlexKVConnector:
     # Public API — prefetch
     # ------------------------------------------------------------------
 
+    @property
+    def _mamba_l3_prefetch(self) -> bool:
+        return (self.has_mamba and self.enable_layerwise
+                and self.cache_config.use_mooncake_store_backend)
+
     def prefetch_async(
         self,
         rid: str,
@@ -3182,7 +3187,7 @@ class FlexKVConnector:
                     token_ids=np.asarray(token_ids, dtype=np.int64),
                     namespace=namespace,
                     swa_aware=self._swa_kv_pool is not None,
-                    mamba_aware=self.has_mamba,
+                    **({"mamba_aware": True} if self._mamba_l3_prefetch else {}),
                 )
                 # KVManager currently returns
                 # ``(task_id, actual_prefetch_tokens)`` even though older
@@ -3760,6 +3765,8 @@ class FlexKVConnector:
                         kwargs["prepared_prefix"] = prefix
                 else:
                     kwargs["swa_aware"] = self._swa_kv_pool is not None
+                    if self._mamba_l3_prefetch:
+                        kwargs["mamba_aware"] = True
                 action = "legacy_start"
                 if self._chunked_prefetch:
                     action = "start_report" if getattr(self, "_admission_observation", False) else "start"
