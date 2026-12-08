@@ -149,6 +149,28 @@ def _connector(manager, *, leader=True, scatter=None):
     return connector
 
 
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("layerwise", [False, True])
+@pytest.mark.parametrize("mooncake", [False, True])
+def test_mamba_prefetch_routing(queued, layerwise, mooncake):
+    manager = _Manager(chunked=False)
+    connector = _connector(manager)
+    connector._queued_prefetch = queued
+    connector.enable_layerwise = layerwise
+    connector.cache_config = SimpleNamespace(use_mooncake_store_backend=mooncake)
+    connector._mamba_state_groups = [object()]
+    connector._swa_kv_pool = None
+    connector._ongoing_prefetches = {}
+    connector._prefetch_contexts = {}
+    connector._prefetch_planned_tokens = {}
+    manager.prefetch_async = Mock(return_value=17)
+    connector.prefetch_async("r", np.arange(4))
+    call = manager.prefetch_control_async.call_args if queued else manager.prefetch_async.call_args
+    if queued:
+        assert call.args == ("legacy_start",)
+    assert call.kwargs.get("mamba_aware", False) is mooncake
+
+
 def _prepare(connector, rid="r", *, tokens=None, namespace=None):
     tokens = array("q", [1, 2, 3, 4]) if tokens is None else tokens
     connector.prefetch_async(

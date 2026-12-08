@@ -498,8 +498,8 @@ class MambaMooncakeTests(unittest.TestCase):
 class MambaPlannerProtocolIntegrationTests(unittest.TestCase):
     def test_production_mooncake_probe_roundtrip_through_batched_planner(self):
         from unittest.mock import patch
-        from test_mamba_cache_cpu import ENV as C, _load, get, put, seq
-        from test_mamba_cache_l3_cpu import tier_planner
+        from test_mamba_cache_cpu import ENV as C, _load, put, seq
+        from test_mamba_cache_l3_cpu import prefetch, tier_planner
 
         # Retain this loader's production enums/classes throughout the graph.
         _load("flexkv/common/transfer.py", C, {
@@ -547,7 +547,7 @@ class MambaPlannerProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(remote.match(sequence).mamba_hit_blocks, 4)
             self.assertEqual(len(remote.mooncake_store_client.values), 5)
             value.cpu_cache_engine.reset()
-            plan = get(value, tokens, namespace=namespace)
+            plan = prefetch(value, tokens, namespace=namespace)
             self.assertEqual(int(plan[1].sum()), 8)
             execute(plan, batch=True)
             match = value.cpu_cache_engine.match(sequence)

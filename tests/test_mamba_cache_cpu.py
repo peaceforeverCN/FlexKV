@@ -8,6 +8,7 @@ and transport polling are replaced. These tests are not native/CUDA or
 byte-transfer validation; see test_mamba_cache_native.py.
 """
 import ast
+import copy
 import hashlib
 import heapq
 import itertools
@@ -102,7 +103,7 @@ def _environment():
     _load("flexkv/cache/cache_engine.py", env, {"CacheStrategy"})
     env["DEFAULT_CACHE_STRATEGY"] = env["CacheStrategy"]()
     _load("flexkv/cache/cache_engine.py", env, {
-        "_synchronized_cache_tree", "TransferPlanHandle", "RequestWindow",
+        "_synchronized_cache_tree", "TransferPlanHandle", "RequestWindow", "resolve_get_cache_strategy",
         "DeferredCacheInsert", "DeferredPublishResult", "DeferredRelease",
         "DeferredTierCommit", "PutTransferPlan", "GetTransferPlan",
         "CacheEngine", "GlobalCacheEngine"})
@@ -135,6 +136,7 @@ def planner(slots=4, blocks=32):
     value.cache_engines = {ENV["DeviceType"].CPU: engine}
     value._cache_tree_lock = threading.RLock()
     value.tokens_per_block = TPB
+    value.use_mooncake_store_backend = False
     value._metrics_collector = None
     value.index_accel = False
     value.ssd_cache_engine = value.remote_cache_engine = None

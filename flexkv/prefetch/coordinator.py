@@ -498,10 +498,10 @@ class PrefetchCoordinator:
                 if block_size > 0 and block_bytes > 0:
                     committed_bytes = min(chunk.nbytes, (end - chunk.begin) // block_size * block_bytes)
                     if end == chunk.end:
-                        swa = getattr(chunk, "swa_completion", None)
-                        outcomes = getattr(swa, "block_results", None)
-                        if (getattr(chunk, "swa_op_id", None) is None
-                                or (outcomes and all(outcomes))):
+                        checkpoint = getattr(chunk, "checkpoint_completion", None)
+                        outcomes = getattr(checkpoint, "block_results", None)
+                        if (getattr(chunk, "checkpoint_op_id", None) is None
+                                or (outcomes == (True,) and not getattr(checkpoint, "failed", False))):
                             committed_bytes = chunk.nbytes
                 else:
                     committed_bytes = chunk.nbytes * (end - chunk.begin) // (chunk.end - chunk.begin)

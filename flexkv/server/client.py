@@ -237,6 +237,7 @@ class KVDPClient:
         token_ids: np.ndarray,
         namespace: Optional[List[str]] = None,
         swa_aware: bool = False,
+        mamba_aware: bool = False,
     ) -> int:
         req = PrefetchRequest(
             dp_client_id=self.dp_client_id,
@@ -244,6 +245,7 @@ class KVDPClient:
             task_id=self._get_task_id(),
             namespace=namespace,
             swa_aware=swa_aware,
+            mamba_aware=mamba_aware,
         )
         self.send_to_server.send_pyobj(req)
         return req.task_id
@@ -319,10 +321,12 @@ class KVDPClient:
         )
 
     def get_match_with_prefetch_async(self, token_ids, handle, token_mask=None, namespace=None,
-                                      swa_aware=False, prepared_prefix=None, count_only=False):
+                                      swa_aware=False, prepared_prefix=None, count_only=False,
+                                      mamba_aware=False):
         return self.control_async(
             "get_match_with_prefetch", token_ids=token_ids, handle=handle,
             token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
+            **({"mamba_aware": True} if mamba_aware else {}),
             task_id=self._get_task_id(),
             **({"count_only": True} if count_only else {}),
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),

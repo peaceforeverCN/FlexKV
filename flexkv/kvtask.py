@@ -241,6 +241,7 @@ class KVTask:
     prefetch_has_swa_remote: bool = False
     prefetch_namespace: Optional[List[str]] = None
     prefetch_swa_aware: bool = False
+    prefetch_mamba_aware: bool = False
     prefetch_job: Optional[Any] = None
     prefetch_local_hit_blocks: int = 0
     prefetch_planned_hit_blocks: int = 0
@@ -655,6 +656,7 @@ class KVTaskManager:
                             dp_client_id: int,
                             namespace: Optional[List[str]] = None,
                             swa_aware: bool = False,
+                            mamba_aware: bool = False,
                             ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -671,7 +673,8 @@ class KVTaskManager:
             dp_client_id=dp_client_id,
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
-            swa_aware=swa_aware)
+            swa_aware=swa_aware,
+            mamba_aware=mamba_aware)
         prefetch_has_swa_remote = any(
             op.transfer_type == TransferType.REMOTE2H and getattr(op, "is_swa", False)
             for op in graph._op_map.values()
@@ -691,7 +694,8 @@ class KVTaskManager:
             op_callback_dict=op_callback_dict,
             prefetch_has_swa_remote=prefetch_has_swa_remote,
             prefetch_namespace=namespace,
-            prefetch_swa_aware=swa_aware)
+            prefetch_swa_aware=swa_aware,
+            prefetch_mamba_aware=mamba_aware)
         job = getattr(callback, "prefetch_job", None)
         if job is not None:
             task = self.tasks[task_id]
@@ -771,7 +775,12 @@ class KVTaskManager:
             # do not rely on TransferOp.block_results on task.graph — engines
             # may mutate a submitted deepcopy).
             if is_remote_load:
-                if is_swa_op:
+                if task.prefetch_mamba_aware:
+                    # Both the Full prefix and its endpoint state must arrive.
+                    # The planner finalizes the mask after publishing the pair.
+                    if missing_results or failed_blocks or completed_op.failed:
+                        task.transfer_failed = True
+                elif is_swa_op:
                     # Joint prefetch: SWA partial/missing MUST NOT fail the task.
                     # Commit-time joint guard uses the bitmap with Full's mask.
                     if task.task_type == TaskType.PREFETCH:
@@ -1511,7 +1520,7 @@ class KVTaskEngine(KVTaskManager):
             raise RuntimeError("chunked prefetch is not enabled")
         return PrefetchCapabilities(
             partial_swa_checkpoints=True, admission_observation=True,
-            storage_metrics_observation=True,
+            storage_metrics_observation=True, partial_mamba_checkpoints=True,
         )
 
     def _canonical_prepared_prefix(self, prefix, client_id):
@@ -1882,7 +1891,7 @@ class KVTaskEngine(KVTaskManager):
     @on_runtime(inline=True)
     def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
                                swa_aware=False, dp_client_id=0, task_id=-1, prepared_prefix=None,
-                               count_only=False):
+                               count_only=False, mamba_aware=False):
         """Seal speculative reads and pin a real GET; caller retires the source lease."""
         session = self._prefetch.sessions.get(handle)
         snapshot = None
@@ -1900,6 +1909,7 @@ class KVTaskEngine(KVTaskManager):
         task_id, mask = self.get_match(
             token_ids=token_ids, token_mask=token_mask, cpu_only=True, namespace=namespace,
             swa_aware=swa_aware, dp_client_id=dp_client_id, task_id=task_id,
+            **({"mamba_aware": True} if mamba_aware else {}),
             **({"count_only": True} if count_only else {}),
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
@@ -2147,7 +2157,8 @@ class KVTaskEngine(KVTaskManager):
                        dp_client_id: int = 0,
                        task_id: int = -1,
                        namespace: Optional[List[str]] = None,
-                       swa_aware: bool = False) -> int:
+                       swa_aware: bool = False,
+                       mamba_aware: bool = False) -> int:
         """Launch a prefetch task; return its task_id.
 
         The launch call is fire-and-forget: it publishes the plan and hands the
@@ -2165,7 +2176,8 @@ class KVTaskEngine(KVTaskManager):
             task_id = self._gen_task_id()
         nvtx.push_range(f"prefetch match: task_id={task_id}", color=get_nvtx_default_color())
         self.create_prefetch_task(
-            task_id, token_ids, dp_client_id=dp_client_id, namespace=namespace, swa_aware=swa_aware
+            task_id, token_ids, dp_client_id=dp_client_id, namespace=namespace,
+            swa_aware=swa_aware, mamba_aware=mamba_aware,
         )
         self._process_empty_graph(task_id)
         nvtx.pop_range()

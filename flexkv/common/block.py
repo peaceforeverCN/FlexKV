@@ -201,15 +201,15 @@ class PreparedPrefix:
         self._sequence.block_hashes = sequence.block_hashes.copy()
         self._sequence._has_hashes = True
 
-    def remote_observation(self, swa_aware):
+    def remote_observation(self, pool_id):
         with self._hash_lock:
-            return self._remote_observations.get(swa_aware)
+            return self._remote_observations.get(pool_id)
 
-    def record_remote_observation(self, swa_aware, value):
+    def record_remote_observation(self, pool_id, value):
         with self._hash_lock:
-            previous = self._remote_observations.get(swa_aware)
+            previous = self._remote_observations.get(pool_id)
             if previous is None or value[0] >= previous[0]:
-                self._remote_observations[swa_aware] = value
+                self._remote_observations[pool_id] = value
 
     def sequence(self):
         with self._hash_lock:

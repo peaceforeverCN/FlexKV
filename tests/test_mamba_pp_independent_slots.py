@@ -1295,6 +1295,7 @@ def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
             parent_task_id=42,
             pp_rank=0,
             slot_mapping=np.zeros(256, dtype=np.int64),
+            mamba_slot_mapping=np.array([0], dtype=np.int64),
         )
 
     # Only parent task (42) remains; the failed staging_task_id must NOT leak in engine.tasks
@@ -1374,3 +1375,89 @@ def test_wait_pp_stage_load_requeries_on_timeout_and_recovers_success():
     assert sent[0].wait_task_ids == [stage_tid]
     assert sent[1].wait_task_ids == [stage_tid]
     assert res[stage_tid].status == KVResponseStatus.SUCCESS
+
+
+def test_configure_mamba_pool_allows_layerwise_mooncake_remote(monkeypatch):
+    """Mooncake L3 is prefetch-only (ignore_gpu=True), so it coexists with layerwise=True; non-Mooncake remote stays rejected."""
+    from flexkv.common.config import (
+        GLOBAL_CONFIG_FROM_ENV,
+        KVCacheLayoutType,
+        configure_mamba_pool,
+    )
+
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", True)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "cpu_layout_type", KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "remote_layout_type", KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
+    groups = [
+        LayerGroupSpec(
+            num_layers=8, num_kv_heads=1, head_size=128,
+            layer_indices=list(range(8)), dtype=torch.bfloat16,
+        )
+    ]
+
+    # Non-Mooncake remote + layerwise still rejected
+    m1 = ModelConfig(
+        num_layers=12, num_kv_heads=1, head_size=528, kv_dim=1,
+        dtype=torch.float8_e4m3fn, tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    c1 = CacheConfig(enable_cpu=True, enable_remote=True, tokens_per_block=256, num_cpu_blocks=1000)
+    with pytest.raises(ValueError, match="Mamba layerwise remote restore is not supported"):
+        configure_mamba_pool(m1, c1, groups)
+
+    # Mooncake L3 + layerwise is allowed (L3 runs via ignore_gpu=True async prefetch)
+    m4 = ModelConfig(
+        num_layers=12, num_kv_heads=1, head_size=528, kv_dim=1,
+        dtype=torch.float8_e4m3fn, tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+        layer_groups=[
+            LayerGroupSpec(
+                num_layers=4, num_kv_heads=1, head_size=528,
+                layer_indices=[8, 9, 10, 11], dtype=torch.float8_e4m3fn,
+            )
+        ],
+    )
+    c4 = CacheConfig(
+        enable_cpu=True, enable_remote=True, use_mooncake_store_backend=True,
+        mooncake_store_config_path="/tmp/dummy_mooncake.json",
+        tokens_per_block=256, num_cpu_blocks=1000,
+    )
+    c4._user_cpu_cache_gb = 10.0
+    configure_mamba_pool(m4, c4, groups, pp_stage_group_counts=[1, 0, 0, 0])
+    assert c4.mamba is not None and c4.mamba.enabled is True
+
+
+def test_layerwise_pp_stage_load_rejects_remote2h(monkeypatch):
+    from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
+    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", True)
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.model_config = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=2, dp_size=1, nnodes=1,
+    )
+    engine.cache_config = CacheConfig(enable_cpu=True, enable_remote=True, tokens_per_block=64, num_cpu_blocks=16)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    parent_graph = TransferOpGraph.create_empty_graph()
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([10], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+        mooncake_store_block_hashes=np.array([555], dtype=np.int64),
+    ))
+    engine.tasks[15] = KVTask(
+        task_id=15, task_type=TaskType.GET, task_end_op_id=-1,
+        task_end_op_finished=False, status=TaskStatus.UNREADY,
+        token_ids=np.zeros(64, dtype=np.int64),
+        slot_mapping=np.arange(64, dtype=np.int64),
+        token_mask=None, graph=parent_graph,
+        return_mask=np.ones(64, dtype=np.bool_),
+        callback=lambda: None, op_callback_dict={},
+    )
+    with pytest.raises(ValueError, match="Mamba layerwise remote restore is not supported"):
+        engine.launch_pp_stage_load(
+            15, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64),
+            mamba_slot_mapping=np.array([1]), layerwise_transfer=True, counter_id=0,
+        )

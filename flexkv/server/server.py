@@ -552,6 +552,7 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             swa_aware=req.swa_aware,
+            **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
         )
 
     def _handle_control(self, req):

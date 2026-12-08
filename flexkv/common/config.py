@@ -1408,7 +1408,9 @@ def configure_mamba_pool(
     if (model_config.num_kv_heads == 1 and model_config.tp_size > 1
             and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"):
         raise ValueError("Mamba + MLA TP all_write is unsupported; use sharded or rank0_only")
-    if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer and cache_config.enable_remote:
+    if (GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
+            and cache_config.enable_remote
+            and not cache_config.use_mooncake_store_backend):
         raise ValueError("Mamba layerwise remote restore is not supported; use CPU/SSD staging")
     if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem:
         raise ValueError("Mamba radixshmem storage is not supported")
@@ -1707,8 +1709,8 @@ def update_default_config_from_user_config(rank_info: RankInfo,
 
     if cache_config.use_mooncake_store_backend:
         flexkv_logger.info(
-            "Mooncake store: non-Mamba Full/SWA REMOTE2H is prefetch-only; "
-            "non-Mamba compute GET will force ignore_remote"
+            "Mooncake store: Full KV and sidecar REMOTE2H is prefetch-only; "
+            "compute GET will force ignore_remote"
         )
 
     if cache_config.num_ssd_blocks % len(cache_config.ssd_cache_dir) != 0:

@@ -48,11 +48,14 @@ class PrefetchOptions:
     swa_aware: bool = False
     min_load_tokens: int = 0
     bootstrap_query: bool = False
+    mamba_aware: bool = False
 
     def validate(self) -> None:
         from .policy import get_policy
 
         get_policy(self.policy)
+        if self.mamba_aware and self.swa_aware:
+            raise ValueError("Joint SWA+Mamba prefetch is not supported")
         if not isinstance(self.bootstrap_query, bool):
             raise ValueError("bootstrap_query must be a boolean")
         for name in ("chunk_max_blocks", "max_inflight_chunks"):
@@ -132,3 +135,4 @@ class PrefetchCapabilities:
     partial_swa_checkpoints: bool = False
     admission_observation: bool = False
     storage_metrics_observation: bool = False
+    partial_mamba_checkpoints: bool = False

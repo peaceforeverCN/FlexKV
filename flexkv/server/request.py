@@ -115,6 +115,7 @@ class PrefetchRequest:
     namespace: Optional[List[str]] = None
     # Joint Full+SWA prefetch (mooncake): plan SWA REMOTE2H alongside Full.
     swa_aware: bool = False
+    mamba_aware: bool = False
 
 
 @dataclass

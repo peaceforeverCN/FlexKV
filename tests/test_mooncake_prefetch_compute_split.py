@@ -12,7 +12,7 @@ from flexkv.cache.cache_engine import (
     GlobalCacheEngine,
     resolve_get_cache_strategy,
 )
-from flexkv.common.config import assert_mooncake_prefetch_ready
+from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV, assert_mooncake_prefetch_ready
 from flexkv.common.transfer import TransferOpGraph
 
 
@@ -60,8 +60,10 @@ def test_resolve_get_cache_strategy(mooncake, strategy, expect_ignore_remote):
     assert resolved.ignore_ssd is strategy.ignore_ssd
 
 
-def test_mooncake_compute_get_routes_to_local_not_global():
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_mooncake_compute_get_routes_to_local_not_global(layerwise, monkeypatch):
     """GPU-bound GET with mooncake must not enter _get_impl_global."""
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", layerwise)
     engine = _bare_engine(mooncake=True)
     local_calls = []
     global_calls = []
@@ -99,8 +101,10 @@ def test_mooncake_compute_get_routes_to_local_not_global():
     assert return_mask.shape == token_mask.shape
 
 
-def test_mooncake_prefetch_get_still_allows_global():
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_mooncake_prefetch_get_still_allows_global(layerwise, monkeypatch):
     """Prefetch (ignore_gpu) under mooncake may still use _get_impl_global."""
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", layerwise)
     engine = _bare_engine(mooncake=True)
 
     local_calls = []

@@ -213,7 +213,9 @@ class TransferEngine:
                     or cache_config.enable_nixl or cache_config.enable_p2p_cpu
                     or cache_config.enable_p2p_ssd or cache_config.enable_3rd_remote):
                 raise ValueError("Mamba requires complete registration without SWA/GDS/P2P")
-            if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer and cache_config.enable_remote:
+            if (GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
+                    and cache_config.enable_remote
+                    and not cache_config.use_mooncake_store_backend):
                 raise ValueError("Mamba layerwise remote restore is not supported")
             if cache_config.enable_ssd and mamba_ssd_handle is None:
                 raise ValueError("Mamba SSD tier requires its own storage handle")
