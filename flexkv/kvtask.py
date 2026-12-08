@@ -1738,6 +1738,41 @@ class KVTaskEngine(KVTaskManager):
         self._launch_task(task_id)
         return task_id, return_mask
 
+    _PP_STAGE_TERMINAL_TTL_S = 120.0
+    _PP_STAGE_TERMINAL_MAX_ENTRIES = 4096
+
+    def _record_pp_stage_terminal(self, task_id: int, status: KVResponseStatus) -> None:
+        if task_id < (1 << 29):
+            return
+        cache = getattr(self, "_pp_stage_terminal_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._pp_stage_terminal_cache = cache
+        now = time.monotonic()
+        cache[task_id] = (now, status)
+        cache.move_to_end(task_id)
+        cutoff = now - self._PP_STAGE_TERMINAL_TTL_S
+        while cache and (
+            len(cache) > self._PP_STAGE_TERMINAL_MAX_ENTRIES
+            or next(iter(cache.values()))[0] < cutoff
+        ):
+            cache.popitem(last=False)
+
+    def _lookup_pp_stage_terminal(self, task_id: int) -> Optional[KVResponseStatus]:
+        if task_id < (1 << 29):
+            return None
+        cache = getattr(self, "_pp_stage_terminal_cache", None)
+        if not cache:
+            return None
+        now = time.monotonic()
+        cutoff = now - self._PP_STAGE_TERMINAL_TTL_S
+        while cache and next(iter(cache.values()))[0] < cutoff:
+            cache.popitem(last=False)
+        entry = cache.get(task_id)
+        if entry is None:
+            return None
+        return entry[1]
+
     def _wait_impl(self,
                    task_ids: List[int],
                    timeout: float = 20.0,
@@ -1754,6 +1789,14 @@ class KVTaskEngine(KVTaskManager):
             nvtx_range = nvtx.start_range(message=f"KVTask.wait[{task_id}]", color="red")
             while True:
                 if task_id not in self.tasks:
+                    cached_status = self._lookup_pp_stage_terminal(task_id)
+                    if cached_status is not None:
+                        return_responses[task_id] = KVResponse(
+                            status=cached_status,
+                            task_id=task_id,
+                            return_mask=None
+                        )
+                        break
                     flexkv_logger.error(f"task_id {task_id} not submitted into flexKV")
                     return_responses[task_id] = KVResponse(
                         status=KVResponseStatus.NOTFOUND,
@@ -1771,13 +1814,15 @@ class KVTaskEngine(KVTaskManager):
                     break
                 elif self.check_completed(task_id, completely=completely):
                     task = self.tasks[task_id]
+                    resp_status = convert_to_response_status(task.status)
                     return_responses[task_id] = KVResponse(
-                        status=convert_to_response_status(task.status),
+                        status=resp_status,
                         task_id=task_id,
                         return_mask=task.response_mask()
                     )
                     task.request_returned = True
                     if task.is_completed():
+                        self._record_pp_stage_terminal(task_id, resp_status)
                         self._release_task(task_id)
                     break
                 elif only_return_finished:
