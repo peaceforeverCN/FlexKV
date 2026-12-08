@@ -342,10 +342,13 @@ class MambaPlannerMixin:
         ignore_gpu = bool(getattr(strategy, "ignore_gpu", False))
         sequence = self._mamba_sequence(req)
         source = None
+        cpu_match = None
         for device, engine in self._mamba_tiers(strategy):
             if ignore_gpu and device == DeviceType.SSD:
                 continue
             match = engine.match(sequence)
+            if device == DeviceType.CPU:
+                cpu_match = match
             end = int(match.mamba_hit_blocks)
             if end <= req.block_start_idx:
                 continue
@@ -381,30 +384,44 @@ class MambaPlannerMixin:
                     graph, np.array([-1], dtype=np.int64),
                     np.array([slot], dtype=np.int64), dp_client_id=dp_client_id)
             else:
+                cpu = self.cpu_cache_engine
+                start = 0
+                protected = None
+                if ignore_gpu and cpu_match is not None:
+                    # Preserve the resident Full prefix across allocation and
+                    # DMA. The checkpoint can advance beyond the local state.
+                    start = min(end, int(cpu_match.num_matched_blocks))
+                    if start > 0:
+                        protected = cpu_match.last_node
+                        resources.pin(cpu, protected)
                 stage = self._mamba_reserve(
-                    resources, self.cpu_cache_engine, sequence, 0, end, dp_client_id)
+                    resources, cpu, sequence, start, end, dp_client_id,
+                    protected=protected)
                 if stage is None:
                     resources.finish()
                     return self._mamba_empty(token_count, count_only, get=True)
                 blocks, slot = stage["pending"].physical_blocks, stage["slot"]
                 transfer = (TransferType.DISK2H if device == DeviceType.SSD
                             else TransferType.REMOTE2H)
-                full_read = self._mamba_full_op(
-                    graph, transfer, match.physical_blocks[:end], blocks, dp_client_id,
-                    hashes=sequence.block_hashes[:end] if mooncake else None)
+                reads = []
+                if start < end:
+                    reads.append(self._mamba_full_op(
+                        graph, transfer, match.physical_blocks[start:end], blocks,
+                        dp_client_id,
+                        hashes=sequence.block_hashes[start:end] if mooncake else None))
                 remote_slot = np.array([0 if mooncake else node.mamba_host_slot], dtype=np.int64)
                 if ignore_gpu:
                     state_read = sidecar.build_swa_op(
                         graph, transfer, remote_slot, np.array([slot], dtype=np.int64),
                         dp_client_id=dp_client_id,
                         mooncake_tail_hashes=sequence.block_hashes[end - 1:end])
-                    reads = [full_read, state_read]
+                    reads.append(state_read)
                     stage["writers"] = set(reads)
                     graph, end_id = add_virtual_op_for_multiple_finished_ops(
                         graph, reads, dp_client_id)
                     callbacks = resources.callbacks(graph)
                     mask = self._mamba_mask(token_count,
-                                            req.block_start_idx * self.tokens_per_block,
+                                            max(start, req.block_start_idx) * self.tokens_per_block,
                                             end * self.tokens_per_block, count_only)
 
                     def finish_prefetch():
@@ -425,7 +442,7 @@ class MambaPlannerMixin:
                     mooncake_tail_hashes=list(sequence.block_hashes[end - 1:end]) if mooncake else None)
                 state_read = next(i for i in graph._op_map
                                   if i not in before and i != state_id)
-                reads = [full_read, state_read]
+                reads.append(state_read)
                 stage["writers"] = set(reads)
             full_id = self._mamba_full_op(
                 graph, TransferType.H2D, blocks[req.block_start_idx:end],

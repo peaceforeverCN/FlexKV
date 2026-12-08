@@ -466,6 +466,61 @@ class MambaL3PlannerTests(unittest.TestCase):
                     execute(restore)
                 self.assert_balanced(value)
 
+    def test_mooncake_prefetch_stages_only_the_suffix_with_one_free_page(self):
+        tokens = np.arange(4 * TPB, dtype=np.int64)
+        for state_read_fails in (False, True):
+            with self.subTest(state_read_fails=state_read_fails):
+                value = tier_planner(ssd=False, mooncake=True, blocks=4)
+                cpu = value.cpu_cache_engine
+                seed(cpu, tokens[:3 * TPB])
+                seed(value.remote_cache_engine, tokens)
+                prefix = cpu.match(seq(tokens))
+                node = prefix.last_mamba_node
+                cpu.lock_node(node)
+                try:
+                    self.assertEqual(cpu.mempool.num_free_blocks, 1)
+                    plan = prefetch(value, tokens)
+                    ops = select(plan, T.REMOTE2H)
+                    self.assertCountEqual([op.pool_id for op in ops], [P.FULL_KV, P.MAMBA])
+                    full, = select(plan, T.REMOTE2H, P.FULL_KV)
+                    state, = select(plan, T.REMOTE2H, P.MAMBA)
+                    self.assertEqual(full.src_block_ids.tolist(), [3])
+                    self.assertEqual(len(full.dst_block_ids), 1)
+                    np.testing.assert_array_equal(full.mooncake_store_block_hashes,
+                                                  seq(tokens).block_hashes[3:])
+                    self.assertEqual(node.lock_cnt, 2)
+                    execute(plan, fail={state.op_id} if state_read_fails else set())
+                    self.assertEqual(node.lock_cnt, 1)
+                finally:
+                    cpu.unlock(node)
+
+                match = cpu.match(seq(tokens))
+                self.assertEqual(match.mamba_hit_blocks, 3 if state_read_fails else 4)
+                np.testing.assert_array_equal(match.physical_blocks[:3], prefix.physical_blocks)
+                self.assertEqual(plan[1].tolist(), [False] * (3 * TPB) + [not state_read_fails] * TPB)
+                self.assert_balanced(value)
+
+    def test_mooncake_prefetch_reads_only_mamba_when_full_kv_is_resident(self):
+        value = tier_planner(ssd=False, mooncake=True, blocks=4)
+        tokens = np.arange(4 * TPB, dtype=np.int64)
+        cpu = value.cpu_cache_engine
+        seed(cpu, tokens, checkpoint=False)
+        seed(value.remote_cache_engine, tokens)
+        resident = cpu.match(seq(tokens))
+        self.assertEqual(cpu.mempool.num_free_blocks, 0)
+
+        plan = prefetch(value, tokens)
+        state, = select(plan)
+        self.assertEqual((state.transfer_type, state.pool_id), (T.REMOTE2H, P.MAMBA))
+        self.assertEqual(resident.last_node.lock_cnt, 1)
+        execute(plan)
+
+        match = cpu.match(seq(tokens))
+        self.assertEqual(match.mamba_hit_blocks, 4)
+        np.testing.assert_array_equal(match.physical_blocks, resident.physical_blocks)
+        self.assertFalse(plan[1].any())  # No Full KV tokens were pulled from L3.
+        self.assert_balanced(value)
+
     def test_mooncake_prefetch_task_requires_both_pools(self):
         _load("flexkv/common/transfer.py", ENV, {"invoke_op_callback"})
         tokens = np.arange(8, dtype=np.int64)
