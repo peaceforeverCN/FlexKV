@@ -1520,7 +1520,7 @@ class KVTaskEngine(KVTaskManager):
             raise RuntimeError("chunked prefetch is not enabled")
         return PrefetchCapabilities(
             partial_swa_checkpoints=True, admission_observation=True,
-            storage_metrics_observation=True,
+            storage_metrics_observation=True, partial_mamba_checkpoints=True,
         )
 
     def _canonical_prepared_prefix(self, prefix, client_id):
@@ -1846,7 +1846,7 @@ class KVTaskEngine(KVTaskManager):
     @on_runtime(inline=True)
     def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
                                swa_aware=False, dp_client_id=0, task_id=-1, prepared_prefix=None,
-                               count_only=False):
+                               count_only=False, mamba_aware=False):
         """Seal speculative reads and pin a real GET; caller retires the source lease."""
         session = self._prefetch.sessions.get(handle)
         snapshot = None
@@ -1864,6 +1864,7 @@ class KVTaskEngine(KVTaskManager):
         task_id, mask = self.get_match(
             token_ids=token_ids, token_mask=token_mask, cpu_only=True, namespace=namespace,
             swa_aware=swa_aware, dp_client_id=dp_client_id, task_id=task_id,
+            **({"mamba_aware": True} if mamba_aware else {}),
             **({"count_only": True} if count_only else {}),
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )

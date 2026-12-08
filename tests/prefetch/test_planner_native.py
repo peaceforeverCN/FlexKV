@@ -16,7 +16,8 @@ pytest.importorskip("flexkv.c_ext")
 from flexkv.cache.cache_engine import CacheEngine, CacheEngineAccel, GlobalCacheEngine
 from flexkv.common.block import SequenceMeta
 from flexkv.common.config import CacheConfig, ModelConfig, LayerGroupSpec
-from flexkv.common.transfer import CompletedOp, DeviceType
+from flexkv.common.pool import PoolId
+from flexkv.common.transfer import CompletedOp, DeviceType, TransferType
 from flexkv.prefetch.coordinator import PrefetchCoordinator
 from flexkv.prefetch.planner import MooncakeChunkPlanner
 from flexkv.prefetch.types import PrefetchOptions
@@ -572,51 +573,64 @@ def test_compressed_group_reservations_use_exact_block_bytes(env):
         planner.shutdown()
 
 
-@pytest.fixture
-def swa_env(env):
+def _configure_checkpoint_env(env, pool):
     from flexkv.cache.swa_cache_engine import SWAOpConstructor
-    from flexkv.common.config import SWAPoolConfig
+    from flexkv.common.config import MambaPoolConfig, SWAPoolConfig
 
-    if not isinstance(env.cpu, CacheEngineAccel):
-        pytest.skip("SWA node-mounted snapshots require the C++ radix engine")
-    config = SWAPoolConfig(
-        enabled=True,
-        num_slots=8,
-        num_swa_layers=1,
-        bytes_per_token_per_layer=16,
-        pin_memory=False,
-    )
-    env.cpu.init_swa(config)
-    env.engine.cache_config.swa = config
-    env.engine.cache_config.enable_swa_transfer = True
-    env.engine.cache_engine.cache_config = env.engine.cache_config
-    env.engine.cache_engine.swa_op_constructor = SWAOpConstructor(
-        env.engine.cache_engine
-    )
-    env.planner.swa_slot_bytes = 64
-    env.engine.cache_engine.remote_cache_engine._build_pool_key = (
-        lambda h, kind: f"{kind.name}:{h}"
-    )
+    config = env.engine.cache_config
+    cache = env.engine.cache_engine
+    cache.cache_config = config
+    if pool == PoolId.MAMBA:
+        config.mamba = MambaPoolConfig(enabled=True, num_cpu_slots=8, snapshot_bytes=64)
+        config.enable_mamba_transfer = True
+        env.cpu.init_mamba(config.mamba)
+        env.checkpoint_pool = env.cpu.mamba_pool
+        env.checkpoint_options = {"mamba_aware": True}
+    else:
+        if not isinstance(env.cpu, CacheEngineAccel):
+            pytest.skip("SWA node-mounted snapshots require the C++ radix engine")
+        config.swa = SWAPoolConfig(
+            enabled=True, num_slots=8, num_swa_layers=1,
+            bytes_per_token_per_layer=16, pin_memory=False,
+        )
+        config.enable_swa_transfer = True
+        env.cpu.init_swa(config.swa)
+        cache.swa_op_constructor = SWAOpConstructor(cache)
+        env.planner.swa_slot_bytes = 64
+        env.checkpoint_pool = env.cpu.swa_pool
+        env.checkpoint_options = {"swa_aware": True}
+    cache.remote_cache_engine._build_pool_key = lambda h, kind: f"{kind.name}:{h}"
     seq = SequenceMeta(env.tokens, 4)
-    env.checkpoints = {str(seq.block_hashes[i]) for i in (3, 7)}
+    env.checkpoints = {f"{pool.name}:{seq.block_hashes[i]}" for i in (3, 7)}
     env.planner._query_client = NS(
         batch_exists_impl=lambda keys: [
-            int(key.startswith("KV:") or key.split(":")[1] in env.checkpoints)
+            int(key.startswith("KV:") or key in env.checkpoints)
             for key in keys
         ]
     )
     return env
 
 
-def finish_swa(
+@pytest.fixture
+def swa_env(env):
+    return _configure_checkpoint_env(env, PoolId.SWA)
+
+
+@pytest.fixture(params=[PoolId.SWA, PoolId.MAMBA], ids=["swa", "mamba"])
+def checkpoint_env(env, request):
+    env.pool_id = request.param
+    return _configure_checkpoint_env(env, request.param)
+
+
+def finish_checkpoint(
     env, graph, *, full=None, snapshot=True, failed=False, omit_snapshot=False
 ):
     for op in graph._op_map.values():
-        if op.is_swa and omit_snapshot:
+        if op.pool_id != PoolId.FULL_KV and omit_snapshot:
             continue
         bitmap = (
             (snapshot,)
-            if op.is_swa
+            if op.pool_id != PoolId.FULL_KV
             else full if full is not None else (True,) * len(op.dst_block_ids)
         )
         env.c.on_completion(
@@ -627,16 +641,25 @@ def finish_swa(
     env.c.on_completion(CompletedOp(graph.graph_id, -1, failed=failed))
 
 
-def test_swa_requires_exact_resident_checkpoint(swa_env):
-    env = swa_env
-    h = start(env, swa_aware=True)
+def test_checkpoint_requires_exact_resident_checkpoint(checkpoint_env):
+    env = checkpoint_env
+    h = start(env, **env.checkpoint_options)
     env.c.tick()
-    assert env.c.sessions[h].target == 32  # Full KV exists to 40; last SWA is at 32.
-    finish_swa(env, env.sent[0])
+    assert env.c.sessions[h].target == 32  # Full KV exists to 40.
+    first, second = env.c.sessions[h].chunks.values()
+    assert first.nbytes == 2 * env.planner.block_bytes
+    assert second.nbytes == 2 * env.planner.block_bytes + 64
+    assert [op.pool_id for op in first.graph._op_map.values()] == [PoolId.FULL_KV]
+    checkpoint = next(op for op in second.graph._op_map.values() if op.pool_id == env.pool_id)
+    assert checkpoint.transfer_type == TransferType.REMOTE2H
+    if env.pool_id == PoolId.MAMBA:
+        np.testing.assert_array_equal(checkpoint.mooncake_store_block_hashes,
+                                      SequenceMeta(env.tokens, 4).block_hashes[3:4])
+    finish_checkpoint(env, env.sent[0])
     env.c.tick()
     assert env.c.sessions[h].committed == 8
     assert env.c.snapshot(h).loaded_tokens == 0
-    finish_swa(env, env.sent[1])
+    finish_checkpoint(env, env.sent[1])
     env.c.tick()
     assert env.c.snapshot(h).loaded_tokens == 16
     while not env.c.snapshot(h).terminal:
@@ -645,99 +668,164 @@ def test_swa_requires_exact_resident_checkpoint(swa_env):
                 graph.graph_id in env.c.graphs
                 and not env.c.sessions[h].chunks[graph.graph_id].done
             ):
-                finish_swa(env, graph)
+                finish_checkpoint(env, graph)
         env.c.tick()
     assert env.c.snapshot(h).loaded_tokens == 32
-    assert env.cpu.match(SequenceMeta(env.tokens, 4)).swa_hit_blocks == 8
-    assert env.cpu.swa_pool.num_free == 6
+    match = env.cpu.match(SequenceMeta(env.tokens, 4))
+    assert env.planner._checkpoint_match(match, env.pool_id)[0] == 8
+    assert env.checkpoint_pool.num_free == 6
 
 
 @pytest.mark.parametrize(
     "snapshot,omit,failed",
     [(False, False, False), (True, True, False), (True, False, True)],
 )
-def test_swa_failed_snapshot_keeps_previous_checkpoint(swa_env, snapshot, omit, failed):
-    env = swa_env
-    h = start(env, swa_aware=True)
+def test_checkpoint_failed_snapshot_keeps_previous_checkpoint(checkpoint_env, snapshot, omit, failed):
+    env = checkpoint_env
+    h = start(env, **env.checkpoint_options)
     env.c.tick()
-    finish_swa(env, env.sent[0])
-    finish_swa(env, env.sent[1])
+    finish_checkpoint(env, env.sent[0])
+    finish_checkpoint(env, env.sent[1])
     env.c.tick()
     env.c.tick()
     env.c.stop(h, "demand")
     for graph in list(env.sent)[2:]:
-        finish_swa(env, graph, snapshot=snapshot, omit_snapshot=omit, failed=failed)
+        finish_checkpoint(env, graph, snapshot=snapshot, omit_snapshot=omit, failed=failed)
     env.c.tick()
     s = env.c.snapshot(h)
     assert s.terminal and s.loaded_tokens == 16
     assert s.l3_loaded_spans == ((0, 16),)
-    assert env.cpu.swa_pool.num_free == 7
+    assert env.checkpoint_pool.num_free == 7
 
 
-def test_swa_stop_between_checkpoints_drains_full_but_reports_zero(swa_env):
-    env = swa_env
+def test_checkpoint_stop_between_checkpoints_drains_full_but_reports_zero(checkpoint_env):
+    env = checkpoint_env
     h = env.c.start(
         env.tokens,
-        PrefetchOptions(swa_aware=True, chunk_max_blocks=2, max_inflight_chunks=1),
+        PrefetchOptions(chunk_max_blocks=2, max_inflight_chunks=1, **env.checkpoint_options),
     )
     env.c.sessions[h].context.future.result(timeout=2)
     env.c.tick()
     env.c.stop(h, "demand")
     assert not env.c.snapshot(h).terminal
-    finish_swa(env, env.sent[0])
+    finish_checkpoint(env, env.sent[0])
     env.c.tick()
     assert env.c.snapshot(h).terminal and env.c.snapshot(h).loaded_tokens == 0
     assert env.cpu.mempool.num_used_blocks == 2
-    assert env.cpu.swa_pool.num_free == 8
+    assert env.checkpoint_pool.num_free == 8
 
 
-def test_swa_abort_releases_snapshot_pins_after_drain(swa_env):
-    env = swa_env
-    h = start(env, swa_aware=True)
+def test_checkpoint_abort_releases_snapshot_pins_after_drain(checkpoint_env):
+    env = checkpoint_env
+    h = start(env, **env.checkpoint_options)
     env.c.tick()
     env.c.release(h)
     for graph in env.sent:
-        finish_swa(env, graph)
+        finish_checkpoint(env, graph)
     env.c.tick()
     assert env.c.snapshot(h).terminal
     assert env.planner.pinned_bytes == 0
     # Abort may retain completed cache data, but it must be evictable after drain.
-    env.cpu._evict_swa_slots(8)
-    assert env.cpu.swa_pool.num_free == 8
+    if env.pool_id == PoolId.MAMBA:
+        env.cpu._evict_mamba_slots(8)
+    else:
+        env.cpu._evict_swa_slots(8)
+    assert env.checkpoint_pool.num_free == 8
 
 
-def test_swa_reset_discards_all_inflight_staging(swa_env):
-    env = swa_env
-    h = start(env, swa_aware=True)
+def test_checkpoint_reset_discards_all_inflight_staging(checkpoint_env):
+    env = checkpoint_env
+    h = start(env, **env.checkpoint_options)
     env.c.tick()
     env.c.stop_all("reset")
     for graph in env.sent:
-        finish_swa(env, graph)
+        finish_checkpoint(env, graph)
     env.c.tick()
     assert env.c.snapshot(h).terminal
-    assert env.cpu.swa_pool.num_free == 8
+    assert env.checkpoint_pool.num_free == 8
     assert env.cpu.mempool.num_used_blocks == 0
     assert env.planner.pinned_bytes == 0
 
 
 @pytest.mark.parametrize("bitmap", [(), (True, True)])
-def test_swa_malformed_completion_cannot_publish_checkpoint(swa_env, bitmap):
-    env = swa_env
-    h = start(env, swa_aware=True)
+def test_checkpoint_malformed_completion_cannot_publish_checkpoint(checkpoint_env, bitmap):
+    env = checkpoint_env
+    h = start(env, **env.checkpoint_options)
     env.c.tick()
     env.c.stop(h, "demand")
-    finish_swa(env, env.sent[0])
-    finish_swa(env, env.sent[1], snapshot=False)
-    swa_op = next(op for op in env.sent[1]._op_map.values() if op.is_swa)
+    finish_checkpoint(env, env.sent[0])
+    finish_checkpoint(env, env.sent[1], snapshot=False)
+    checkpoint_op = next(op for op in env.sent[1]._op_map.values() if op.pool_id == env.pool_id)
     env.c.on_completion(
         CompletedOp(
-            swa_op.graph_id, swa_op.op_id, num_blocks=len(bitmap), block_results=bitmap
+            checkpoint_op.graph_id, checkpoint_op.op_id, num_blocks=len(bitmap), block_results=bitmap
         )
     )
     env.c.tick()
     assert env.c.snapshot(h).terminal
     assert env.c.snapshot(h).loaded_tokens == 0
-    assert env.cpu.swa_pool.num_free == 8
+    assert env.checkpoint_pool.num_free == 8
+
+
+def test_mamba_prefetch_hands_the_checkpoint_pin_to_compute_get(env):
+    from flexkv.kvtask import KVTaskEngine
+
+    _configure_checkpoint_env(env, PoolId.MAMBA)
+    h = start(env, mamba_aware=True)
+    env.c.tick()
+    finish_checkpoint(env, env.sent[0])
+    finish_checkpoint(env, env.sent[1])
+    env.c.tick()
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine._runtime = None
+    engine.shutdown = lambda: None
+    engine._prefetch = env.c
+    engine.cache_engine, engine.cache_config = env.engine.cache_engine, env.engine.cache_config
+    engine.cache_config.enable_cpu = True
+    engine.cache_engine.use_mooncake_store_backend = True
+    engine.cache_engine.tokens_per_block = 4
+    engine.tasks, engine.graph_to_task = {}, {}
+    engine._update_tasks = lambda timeout: None
+    engine.tracer = NS(trace_request=lambda **kwargs: None)
+
+    tid, count, spans = engine.get_match_with_prefetch(
+        env.tokens, h, task_id=7, count_only=True, mamba_aware=True,
+    )
+    assert tid == 7 and count == 16 and spans == ((0, 16),)
+    task = engine.tasks[tid]
+    ops = [op for op in task.graph._op_map.values() if op.transfer_type != TransferType.VIRTUAL]
+    assert [op.transfer_type for op in ops] == [TransferType.H2D] * 2
+    assert {op.pool_id for op in ops} == {PoolId.FULL_KV, PoolId.MAMBA}
+
+    node = env.cpu.match(SequenceMeta(env.tokens, 4)).last_mamba_node
+    assert node.mamba_lock_ref == 2
+    env.c.release(h)
+    assert node.mamba_lock_ref == 2  # An already submitted read still owns the lease.
+    for graph in env.sent[2:]:
+        finish_checkpoint(env, graph)
+    env.c.tick()
+    assert node.mamba_lock_ref == 1
+    assert env.cpu._evict_mamba_slots(8) == 0
+    task.callback.abort()
+    assert node.mamba_lock_ref == 0
+
+
+def test_prepared_full_kv_observation_does_not_stand_in_for_mamba_query(env):
+    from flexkv.common.block import PreparedPrefix
+
+    _configure_checkpoint_env(env, PoolId.MAMBA)
+    prefix = PreparedPrefix(env.tokens, 4)
+    prefix.record_remote_observation(False, (10, 0, 10, ()))
+    context = env.planner.begin(
+        env.tokens, None, 0, PrefetchOptions(mamba_aware=True), prepared_prefix=prefix,
+    )
+    try:
+        assert context.future.result(timeout=2)[1] == 8
+        assert prefix.remote_observation(PoolId.MAMBA) == (10, 0, 8, (16, 32))
+        assert prefix.remote_observation(False) == (10, 0, 10, ())
+    finally:
+        env.planner.release(context)
 
 
 def test_transient_pin_admission_retries_instead_of_terminal_miss(env, monkeypatch):
@@ -941,7 +1029,7 @@ def test_confirmed_swa_metadata_does_not_report_durable_checkpoint(swa_env):
     env.c.tick()
     assert len(env.sent) == 1 and env.c.snapshot(handle).loaded_tokens == 0
     env.c.stop(handle)
-    finish_swa(env, env.sent[0])
+    finish_checkpoint(env, env.sent[0])
     env.c.tick()
     assert env.c.snapshot(handle).terminal and env.c.snapshot(handle).loaded_tokens == 0
     assert env.cpu.match(sequence).swa_hit_blocks == 0

@@ -863,8 +863,8 @@ def test_storage_partial_bytes_do_not_prorate_fixed_swa_snapshot():
             chunk.nbytes = 42
             chunk.completion = NS(native_bw_bps=8e9)
             if swa_results is not None:
-                chunk.swa_op_id = 999
-                chunk.swa_completion = NS(block_results=swa_results)
+                chunk.checkpoint_op_id = 999
+                chunk.checkpoint_completion = NS(block_results=swa_results)
             return chunk
 
         b.reserve = reserve_with_snapshot

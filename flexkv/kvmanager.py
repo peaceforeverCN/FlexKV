@@ -322,7 +322,8 @@ class KVManager:
         return task_id, mask
 
     def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
-                               swa_aware=False, prepared_prefix=None, count_only=False):
+                               swa_aware=False, prepared_prefix=None, count_only=False,
+                               mamba_aware=False):
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
         if isinstance(token_mask, torch.Tensor):
@@ -331,14 +332,16 @@ class KVManager:
         if self.server_client_mode:
             return self.dp_client.get_match_with_prefetch_async(
                 token_ids, handle, token_mask=token_mask, namespace=namespace, swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}),
                 **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             ).result(timeout=30)
         return self.kv_task_engine.get_match_with_prefetch(
             token_ids=token_ids, handle=handle, token_mask=token_mask, namespace=namespace,
             swa_aware=swa_aware, dp_client_id=self.dp_client_id,
+            **({"mamba_aware": True} if mamba_aware else {}),
             **({"count_only": True} if count_only else {}),
-                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
 
     def get_match_async(self,

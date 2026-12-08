@@ -66,6 +66,14 @@ class MambaCacheEngineMixin:
     def mamba_enabled(self):
         return getattr(self, "mamba_pool", None) is not None
 
+    def _pin_mamba_node(self, node):
+        self.lock_node(node)
+        try:
+            node.inc_mamba_lock_ref()
+        except Exception:
+            self.unlock(node)
+            raise
+
     def _alloc_mamba_slot(self, protected_node=None):
         if not self.mamba_enabled:
             return -1
@@ -128,13 +136,10 @@ class _MambaPlanResources:
     def pin(self, engine, node, state=False):
         if node is None:
             return
-        engine.lock_node(node)
-        try:
-            if state:
-                node.inc_mamba_lock_ref()
-        except Exception:
-            engine.unlock(node)
-            raise
+        if state:
+            engine._pin_mamba_node(node)
+        else:
+            engine.lock_node(node)
         self.pins.append((engine, node, state))
 
     def stage(self, engine, sequence, start, end, blocks, slot):

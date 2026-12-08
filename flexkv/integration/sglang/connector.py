@@ -675,6 +675,8 @@ class FlexKVConnector:
                         raise RuntimeError("server lacks chunked prefetch stop/drain support")
                     if self._swa_kv_pool is not None and not caps.partial_swa_checkpoints:
                         raise RuntimeError("server lacks SWA checkpoint prefetch support")
+                    if self.has_mamba and not getattr(caps, "partial_mamba_checkpoints", False):
+                        raise RuntimeError("server lacks Mamba checkpoint prefetch support")
                 except Exception as exc:
                     status["error"] = str(exc)
             if self._sync_ctx.needs_sync:
@@ -3759,6 +3761,7 @@ class FlexKVConnector:
                         swa_aware=self._swa_kv_pool is not None,
                         min_load_tokens=min_load_tokens,
                         bootstrap_query=bootstrap_query,
+                        mamba_aware=self._mamba_l3_prefetch,
                     )
                     if prefix is not None:
                         kwargs["prepared_prefix"] = prefix
@@ -5435,8 +5438,6 @@ class FlexKVConnector:
             raise ValueError("Mamba external server registration requires layout negotiation (not supported)")
         if self.model_config.tp_size > 1 and not self._sync_ctx.needs_sync:
             raise ValueError("Mamba TP registration requires collective slot agreement")
-        if self._chunked_prefetch:
-            raise ValueError("Mamba chunked prefetch is not supported")
         ids = self._attention_layer_ids
         if (not ids or len(set(ids)) != len(ids)
                 or len(kv_caches) != len(ids) * self.model_config.kv_dim

@@ -18,7 +18,9 @@ from flexkv.cache.cache_engine import (
     DeferredPublishResult,
     MooncakeLoadResult,
 )
+from flexkv.cache.swa_cache_engine import SWAOpConstructor
 from flexkv.common.block import SequenceMeta, as_immutable_int64_tokens
+from flexkv.common.pool import PoolId
 from flexkv.common.transfer import DeviceType, TransferOp, TransferOpGraph, TransferType
 from flexkv.prefetch.types import (
     PrefetchCapacityExhausted,
@@ -34,8 +36,9 @@ class PrefetchContext:
     future: Optional[Future] = None
     sequence: Optional[SequenceMeta] = None
     node: Any = None
-    swa_node: Any = None
-    swa_aware: bool = False
+    checkpoint_node: Any = None
+    checkpoint_pool: PoolId = PoolId.FULL_KV
+    checkpoint_slot_bytes: int = 0
     query_start_block: int = 0
     prepared_prefix: Any = None
     min_load_tokens: int = 0
@@ -67,8 +70,9 @@ class PrefetchChunk:
     failed: bool = False
     completion: Any = None
     resolved: bool = False
-    swa_op_id: Optional[int] = None
-    swa_completion: Any = None
+    checkpoint_op_id: Optional[int] = None
+    checkpoint_completion: Any = None
+    mamba_slot: int = -1
 
 
 class MooncakeChunkPlanner:
@@ -91,6 +95,7 @@ class MooncakeChunkPlanner:
         self.block_size = budget.tokens_per_block
         self.block_bytes = budget.block_bytes
         self.swa_slot_bytes = budget.swa_slot_bytes
+        self.mamba_op_constructor = SWAOpConstructor(self.cache, pool_id=PoolId.MAMBA)
         self.max_pinned_bytes = min(max_pinned_bytes, budget.byte_limit)
         self.pinned_bytes = 0
         self.executor = ThreadPoolExecutor(
@@ -110,8 +115,16 @@ class MooncakeChunkPlanner:
         from flexkv.common.block import PreparedPrefix
 
         options.validate()
-        minimum = self.block_bytes + (self.swa_slot_bytes if options.swa_aware else 0)
-        if self.max_pinned_bytes < minimum:
+        checkpoint_pool = PoolId.from_is_swa(options.swa_aware)
+        slot_bytes = self.swa_slot_bytes if options.swa_aware else 0
+        if options.mamba_aware:
+            if not self.mamba_op_constructor.enabled:
+                raise ValueError("Mamba prefetch requires enabled Mamba storage and transfer")
+            slot_bytes = self.engine.cache_config.mamba.snapshot_bytes
+            if not slot_bytes or slot_bytes <= 0:
+                raise ValueError("Mamba prefetch requires registered checkpoint geometry")
+            checkpoint_pool = PoolId.MAMBA
+        if self.max_pinned_bytes < self.block_bytes + slot_bytes:
             raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")
         if options.swa_aware and not self.cache.swa_op_constructor.enabled:
             raise ValueError("SWA prefetch requires enabled SWA storage and transfer")
@@ -129,7 +142,8 @@ class MooncakeChunkPlanner:
             as_immutable_int64_tokens(tokens),
             list(namespace) if namespace else None,
             client_id,
-            swa_aware=options.swa_aware,
+            checkpoint_pool=checkpoint_pool,
+            checkpoint_slot_bytes=slot_bytes,
             prepared_prefix=prepared_prefix,
             min_load_tokens=options.min_load_tokens,
             bootstrap_query=options.bootstrap_query,
@@ -239,7 +253,7 @@ class MooncakeChunkPlanner:
             context.prepared_prefix = prepared_prefix
             if prepared_prefix is not None and context.remote_observation is not None:
                 prepared_prefix.record_remote_observation(
-                    context.swa_aware, context.remote_observation
+                    context.checkpoint_pool, context.remote_observation
                 )
             context.adopted = True
         return context
@@ -254,7 +268,7 @@ class MooncakeChunkPlanner:
             context.remote_observation = observation
             prefix = context.prepared_prefix
             if prefix is not None:
-                prefix.record_remote_observation(context.swa_aware, observation)
+                prefix.record_remote_observation(context.checkpoint_pool, observation)
 
     def _publish_query(self, context, sequence, confirmed_blocks, checkpoints):
         with context.query_lock:
@@ -276,7 +290,15 @@ class MooncakeChunkPlanner:
                 return None
             return context.confirmed_blocks * self.block_size
 
-    def _resume_block(self, sequence: SequenceMeta, swa_aware: bool) -> int:
+    @staticmethod
+    def _checkpoint_match(local, pool_id):
+        if pool_id == PoolId.MAMBA:
+            return int(local.mamba_hit_blocks), local.last_mamba_node
+        if pool_id == PoolId.SWA:
+            return int(local.swa_hit_blocks), local.last_swa_node
+        return int(local.num_matched_blocks), None
+
+    def _resume_block(self, sequence: SequenceMeta, pool_id: PoolId) -> int:
         """The CPU-resident prefix this prefetch can extend, in blocks.
 
         Must stay the same expression as ``resolve``: it decides where the
@@ -284,10 +306,8 @@ class MooncakeChunkPlanner:
         """
         with self.cache._cache_tree_lock:
             local = self.cache.cpu_cache_engine.match(sequence)
-            ready = int(local.num_matched_blocks)
-            if swa_aware:
-                ready = min(ready, int(local.swa_hit_blocks))
-        return ready
+            checkpoint, _ = self._checkpoint_match(local, pool_id)
+            return min(int(local.num_matched_blocks), checkpoint)
 
     def _query(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
         started = time.monotonic()
@@ -344,11 +364,11 @@ class MooncakeChunkPlanner:
         start_block = (
             0
             if context.bootstrap_query
-            else self._resume_block(sequence, context.swa_aware)
+            else self._resume_block(sequence, context.checkpoint_pool)
         )
         context.query_start_block = start_block
         observation = (
-            prefix.remote_observation(context.swa_aware) if prefix is not None else None
+            prefix.remote_observation(context.checkpoint_pool) if prefix is not None else None
         )
         if observation is not None:
             covered, observed_start, observed_end, observed_checkpoints = observation
@@ -361,7 +381,7 @@ class MooncakeChunkPlanner:
                     end for end in observed_checkpoints if end <= len(context.tokens)
                 )
                 matched = max(start_block, min(sequence.num_blocks, observed_end))
-                if context.swa_aware:
+                if context.checkpoint_pool != PoolId.FULL_KV:
                     matched = max(
                         start_block,
                         max(
@@ -376,16 +396,20 @@ class MooncakeChunkPlanner:
                 return sequence, matched
         matched = start_block
         checkpoints = []
+        checkpoint_kind = {
+            PoolId.SWA: PoolKind.SWA,
+            PoolId.MAMBA: PoolKind.MAMBA,
+        }.get(context.checkpoint_pool)
         for begin in range(start_block, sequence.num_blocks, 256):
             if context.cancel_query.is_set():
                 break
             hashes = sequence.block_hashes[begin : begin + 256]
             keys = [remote._build_pool_key(str(h), PoolKind.KV) for h in hashes]
-            if context.swa_aware:
-                swa_keys = [
-                    remote._build_pool_key(str(h), PoolKind.SWA) for h in hashes
+            if checkpoint_kind is not None:
+                checkpoint_keys = [
+                    remote._build_pool_key(str(h), checkpoint_kind) for h in hashes
                 ]
-                exists = client.batch_exists_impl(keys + swa_keys)
+                exists = client.batch_exists_impl(keys + checkpoint_keys)
                 if len(exists) != 2 * len(keys):
                     raise RuntimeError("invalid Mooncake checkpoint metadata result")
                 count = next(
@@ -403,7 +427,7 @@ class MooncakeChunkPlanner:
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
             usable = matched
-            if context.swa_aware:
+            if context.checkpoint_pool != PoolId.FULL_KV:
                 usable = (
                     checkpoints[len(checkpoints) - 1] // self.block_size
                     if checkpoints else start_block
@@ -412,10 +436,8 @@ class MooncakeChunkPlanner:
             if count != len(keys):
                 break
         context.checkpoints = tuple(checkpoints)
-        if context.swa_aware:
-            # Only a Full+SWA boundary can resume an SWA request, so the plan
-            # ends at the last checkpoint. Absent one, nothing beyond the
-            # resume boundary is usable.
+        if context.checkpoint_pool != PoolId.FULL_KV:
+            # The plan can only extend to an exact checkpoint boundary.
             matched = (
                 checkpoints[len(checkpoints) - 1] // self.block_size
                 if checkpoints
@@ -439,10 +461,8 @@ class MooncakeChunkPlanner:
             local = self.cache.cpu_cache_engine.match(context.sequence)
             # Insert-after keeps inflight staging outside the tree: every
             # matched block has completed its transfer and is safe to reuse.
-            ready = int(local.num_matched_blocks)
-            start = (
-                min(ready, int(local.swa_hit_blocks)) if context.swa_aware else ready
-            )
+            checkpoint, _ = self._checkpoint_match(local, context.checkpoint_pool)
+            start = min(int(local.num_matched_blocks), checkpoint)
             if start < queried_from:
                 context.query_invalidated = True
                 self.cancel_query(context)
@@ -456,6 +476,26 @@ class MooncakeChunkPlanner:
                 return None
         return start, target
 
+    def _match_prefix(self, context, end):
+        prefix = copy(context.sequence)
+        prefix.token_ids = prefix.token_ids[:end]
+        prefix.block_hashes = prefix.block_hashes[: end // self.block_size]
+        return self.cache.cpu_cache_engine.match(prefix)
+
+    @staticmethod
+    def _unlock_checkpoint(cpu, context):
+        node = context.checkpoint_node
+        if node is None:
+            return
+        if context.checkpoint_pool == PoolId.MAMBA:
+            node.dec_mamba_lock_ref()
+            cpu.unlock(node)
+            cpu._drain_unmounted_mamba_slots()
+        else:
+            node.dec_swa_lock_ref()
+            cpu.unlock(node)
+        context.checkpoint_node = None
+
     def _pin_prefix(
         self,
         context: PrefetchContext,
@@ -465,10 +505,7 @@ class MooncakeChunkPlanner:
         initial: bool = False,
     ) -> bool:
         cpu = self.cache.cpu_cache_engine
-        prefix = copy(context.sequence)
-        prefix.token_ids = prefix.token_ids[:end]
-        prefix.block_hashes = prefix.block_hashes[: end // self.block_size]
-        local = cpu.match(prefix)
+        local = self._match_prefix(context, end)
         if int(local.num_matched_blocks) * self.block_size != end:
             raise RuntimeError("prefetch published prefix is not resident")
         node = local.last_node
@@ -479,9 +516,9 @@ class MooncakeChunkPlanner:
         while ancestor is not None:
             blocks += ancestor.size()
             ancestor = ancestor.parent
-        swa_node = local.last_swa_node if context.swa_aware else None
+        checkpoint, checkpoint_node = self._checkpoint_match(local, context.checkpoint_pool)
         amount = blocks * self.block_bytes + (
-            self.swa_slot_bytes if swa_node is not None else 0
+            context.checkpoint_slot_bytes if checkpoint_node is not None else 0
         )
         delta = amount - context.pinned_bytes
         reserved = self.engine._prefetch.reserved_bytes - reserved_to_release
@@ -493,19 +530,23 @@ class MooncakeChunkPlanner:
             return False
         if node is not None:
             cpu.lock_node(node)
-        # Full-KV locks and snapshot locks are independent: SWA has its own LRU.
-        if swa_node is not None:
-            cpu._pin_swa_node(swa_node)
+        # Acquire the new snapshot pin before releasing the previous lease.
+        try:
+            if checkpoint_node is not None:
+                if context.checkpoint_pool == PoolId.MAMBA:
+                    cpu._pin_mamba_node(checkpoint_node)
+                else:
+                    cpu._pin_swa_node(checkpoint_node)
+        except Exception:
+            if node is not None:
+                cpu.unlock(node)
+            raise
         if context.node is not None:
             cpu.unlock(context.node)
-        if context.swa_node is not None:
-            context.swa_node.dec_swa_lock_ref()
-            cpu.index.unlock(context.swa_node)
+        self._unlock_checkpoint(cpu, context)
         context.node = node
-        context.swa_node = swa_node
-        context.reusable_end = (
-            int(local.swa_hit_blocks) * self.block_size if context.swa_aware else end
-        )
+        context.checkpoint_node = checkpoint_node
+        context.reusable_end = checkpoint * self.block_size
         self.pinned_bytes += delta
         context.pinned_bytes = amount
         return True
@@ -521,7 +562,7 @@ class MooncakeChunkPlanner:
         )
         available_bytes = min(available_bytes, remaining_pin)
         # Leave room for a complete SWA/state snapshot in a checkpoint chunk.
-        snapshot_bytes = self.swa_slot_bytes if context.swa_aware else 0
+        snapshot_bytes = context.checkpoint_slot_bytes
         available_bytes -= snapshot_bytes
         blocks = min(
             options.chunk_max_blocks,
@@ -531,11 +572,12 @@ class MooncakeChunkPlanner:
         if blocks <= 0:
             return None
         end = begin + blocks * self.block_size
-        checkpoints = [point for point in context.checkpoints if begin < point <= end]
+        known_checkpoints = context.checkpoints
+        checkpoints = [point for point in known_checkpoints if begin < point <= end]
         if checkpoints:
             end = checkpoints[len(checkpoints) - 1]
             blocks = (end - begin) // self.block_size
-        needs_snapshot = context.swa_aware and end in context.checkpoints
+        needs_snapshot = end in known_checkpoints
         with self.cache._cache_tree_lock:
             cpu = self.cache.cpu_cache_engine
             try:
@@ -547,13 +589,15 @@ class MooncakeChunkPlanner:
                 )
             except RuntimeError:
                 return None
-            swa_slot = -1
-            if needs_snapshot:
-                swa_slot = cpu._alloc_swa_slot(protected_node=context.node)
-                if swa_slot < 0:
-                    cpu.recycle(physical)
-                    return None
+            slot = -1
+            is_mamba = context.checkpoint_pool == PoolId.MAMBA
             try:
+                if needs_snapshot:
+                    allocate = cpu._alloc_mamba_slot if is_mamba else cpu._alloc_swa_slot
+                    slot = allocate(protected_node=context.node)
+                    if slot < 0:
+                        cpu.recycle(physical)
+                        return None
                 graph = TransferOpGraph()
                 start_block, end_block = (
                     begin // self.block_size,
@@ -580,24 +624,28 @@ class MooncakeChunkPlanner:
                     load_result=MooncakeLoadResult(),
                     publish_result=DeferredPublishResult(),
                 )
-                swa_op_id = None
+                checkpoint_op_id = None
                 if needs_snapshot:
-                    swa_op_id = self.cache.swa_op_constructor.build_swa_op(
+                    constructor = (
+                        self.mamba_op_constructor if is_mamba else self.cache.swa_op_constructor
+                    )
+                    checkpoint_op_id = constructor.build_swa_op(
                         graph,
                         TransferType.REMOTE2H,
                         src_slot_ids=np.array([0], dtype=np.int64),
-                        dst_slot_ids=np.array([swa_slot], dtype=np.int64),
+                        dst_slot_ids=np.array([slot], dtype=np.int64),
                         dp_client_id=context.client_id,
-                        mooncake_tail_hashes=[
-                            str(context.sequence.block_hashes[end_block - 1])
-                        ],
+                        mooncake_tail_hashes=context.sequence.block_hashes[end_block - 1:end_block],
                     )
-                    pending = replace(
-                        pending,
-                        swa_slot=swa_slot,
-                        swa_anchor_block=end_block - 1,
-                        swa_load_result=MooncakeLoadResult(),
-                    )
+                    if checkpoint_op_id is None:
+                        raise RuntimeError("prefetch checkpoint transfer is unavailable")
+                    if not is_mamba:
+                        pending = replace(
+                            pending,
+                            swa_slot=slot,
+                            swa_anchor_block=end_block - 1,
+                            swa_load_result=MooncakeLoadResult(),
+                        )
                 return PrefetchChunk(
                     begin,
                     end,
@@ -605,12 +653,14 @@ class MooncakeChunkPlanner:
                     graph,
                     pending,
                     op.op_id,
-                    swa_op_id=swa_op_id,
+                    checkpoint_op_id=checkpoint_op_id,
+                    mamba_slot=slot if is_mamba else -1,
                 )
             except BaseException:
                 cpu.recycle(physical)
-                if swa_slot >= 0:
-                    cpu._free_swa_slot(swa_slot)
+                if slot >= 0:
+                    free_slot = cpu._free_mamba_slot if is_mamba else cpu._free_swa_slot
+                    free_slot(slot)
                 raise
 
     def submit_batch(self, chunks):
@@ -625,8 +675,8 @@ class MooncakeChunkPlanner:
             chunk.failed = completion.failed
         elif completion.op_id == chunk.op_id:
             chunk.completion = completion
-        elif completion.op_id == chunk.swa_op_id:
-            chunk.swa_completion = completion
+        elif completion.op_id == chunk.checkpoint_op_id:
+            chunk.checkpoint_completion = completion
 
     def commit(self, context, chunk):
         if chunk.resolved:
@@ -638,26 +688,52 @@ class MooncakeChunkPlanner:
             self.discard(context, chunk)
             return chunk.begin
         chunk.pending.load_result.record(completion)
-        swa_completion = chunk.swa_completion
-        # One peer op restores exactly one snapshot slot.
+        checkpoint = chunk.checkpoint_completion
         if (
-            swa_completion is not None
-            and swa_completion.block_results is not None
-            and len(swa_completion.block_results) == 1
+            chunk.pending.swa_load_result is not None
+            and checkpoint is not None
+            and checkpoint.block_results is not None
+            and len(checkpoint.block_results) == 1
         ):
-            chunk.pending.swa_load_result.record(swa_completion)
+            chunk.pending.swa_load_result.record(checkpoint)
         with self.cache._cache_tree_lock:
-            self.cache._commit_deferred_insert(chunk.pending)
-            chunk.resolved = True
-            result = chunk.pending.publish_result
-            published = 0 if result.failed else (result.published_remote_blocks or 0)
-            end = chunk.begin + published * self.block_size
+            try:
+                node = self.cache._commit_deferred_insert(chunk.pending)
+                chunk.resolved = True
+                result = chunk.pending.publish_result
+                published = 0 if result.failed else (result.published_remote_blocks or 0)
+                end = chunk.begin + published * self.block_size
+                if (chunk.mamba_slot >= 0 and end == chunk.end and checkpoint is not None
+                        and not checkpoint.failed and checkpoint.block_results == (True,)):
+                    self._mount_mamba_checkpoint(context, chunk, node)
+            finally:
+                self._free_staged_mamba(chunk)
             if not self._pin_prefix(context, end, reserved_to_release=chunk.nbytes):
                 # Concurrent publication may extend the node we would lock.
                 # The new bytes stay cached, but only the existing lease is
                 # guaranteed for this result; never overrun the pin budget.
                 return chunk.begin
             return end
+
+    def _mount_mamba_checkpoint(self, context, chunk, node):
+        cpu = self.cache.cpu_cache_engine
+        if node is None:
+            # An overlapping writer may have covered this chunk inside a
+            # longer resident node. Split at the exact checkpoint boundary.
+            local = self._match_prefix(context, chunk.end)
+            if int(local.num_matched_blocks) != chunk.pending.requested_end_block:
+                return
+            node = self.cache._matched_boundary_node(local, chunk.pending.requested_end_block)
+            if node is None:
+                node = cpu.split_node_at_match(local)
+        if node is not None and not node.has_mamba():
+            cpu.index.set_mamba(node, chunk.mamba_slot)
+            chunk.mamba_slot = -1
+
+    def _free_staged_mamba(self, chunk):
+        if chunk.mamba_slot >= 0:
+            self.cache.cpu_cache_engine._free_mamba_slot(chunk.mamba_slot)
+            chunk.mamba_slot = -1
 
     def discard(self, context, chunk):
         if chunk.resolved:
@@ -666,12 +742,15 @@ class MooncakeChunkPlanner:
             self.cache.cpu_cache_engine.recycle(chunk.pending.physical_blocks)
             if chunk.pending.swa_slot >= 0:
                 self.cache.cpu_cache_engine._free_swa_slot(chunk.pending.swa_slot)
+            self._free_staged_mamba(chunk)
             chunk.resolved = True
 
     @staticmethod
     def result_end(context: PrefetchContext, committed: int) -> int:
-        """Only a resident Full+SWA boundary can resume an SWA request."""
-        return min(committed, context.reusable_end) if context.swa_aware else committed
+        """Only a resident checkpoint can extend a stateful request."""
+        if context.checkpoint_pool != PoolId.FULL_KV:
+            return min(committed, context.reusable_end)
+        return committed
 
     def release(self, context: PrefetchContext) -> None:
         if context.released:
@@ -684,10 +763,7 @@ class MooncakeChunkPlanner:
             if context.node is not None:
                 self.cache.cpu_cache_engine.unlock(context.node)
                 context.node = None
-            if context.swa_node is not None:
-                context.swa_node.dec_swa_lock_ref()
-                self.cache.cpu_cache_engine.index.unlock(context.swa_node)
-                context.swa_node = None
+            self._unlock_checkpoint(self.cache.cpu_cache_engine, context)
             self.pinned_bytes -= context.pinned_bytes
             context.pinned_bytes = 0
         self._forget_context(context)
