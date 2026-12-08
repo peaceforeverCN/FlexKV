@@ -118,9 +118,9 @@ class MambaTierGraphTests(unittest.TestCase):
         self.assertEqual(free[0].pool_id, PoolId.MAMBA)
 
     def test_rejects_invalid_l3_shapes_without_mutating_inputs(self):
-        for mode in ("mixed", "swa", "dp", "end", "running", "trigger", "dependency", "layerwise"):
+        for mode in ("mixed", "swa", "dp", "end", "running", "trigger", "dependency", "layerwise_remote"):
             with self.subTest(mode=mode):
-                g, end, gpu, tier = tier_graph()
+                g, end, gpu, tier = tier_graph(remote=mode == "layerwise_remote")
                 opts = {}
                 if mode == "mixed":
                     make_op(g, PoolId.FULL_KV, TT.D2H)
@@ -167,6 +167,178 @@ class MambaTierGraphTests(unittest.TestCase):
         self.assertEqual(count, 45)
 
 
+class MambaLayerwiseGraphTests(unittest.TestCase):
+    def test_message_defaults_positional_compatibility_and_worker_ids(self):
+        cls = E["LayerwiseTransferOp"]
+        ids = lambda *items: np.array(items, dtype=np.int64)
+        # All historical positional arguments retain their original positions.
+        op = cls(7, ids(1, 2), ids(31, 32), None, None, 4, 2, 3, 5)
+        self.assertEqual((op.dp_client_id, op.counter_id, op.layer_id,
+                          op.layer_granularity, op.target_pp_rank), (4, 2, 3, 5, None))
+        for name in ("mamba_src_block_ids_h2d", "mamba_dst_block_ids_h2d"):
+            self.assertEqual(getattr(op, name).dtype, np.dtype(np.int64))
+            self.assertEqual(getattr(op, name).size, 0)
+        op = cls(7, ids(1, 2), ids(31, 32), None, None, 4, 2, 3, 5,
+                 ids(8), ids(91), 1)
+        env = E.copy()
+        load("flexkv/transfer/worker_op.py", env, {"WorkerLayerwiseTransferOp"})
+        worker_op = env["WorkerLayerwiseTransferOp"](op)
+        self.assertEqual(op.target_pp_rank, 1)
+        for name in ("src_block_ids_h2d", "dst_block_ids_h2d",
+                     "mamba_src_block_ids_h2d", "mamba_dst_block_ids_h2d"):
+            self.assertIs(getattr(worker_op, name), getattr(op, name))
+        self.assertEqual(worker_op.swa_src_block_ids_h2d.size, 0)
+        self.assertEqual((worker_op.counter_id, worker_op.layer_id,
+                          worker_op.layer_granularity), (2, 3, 5))
+        with self.assertRaisesRegex(ValueError, "SWA \\+ Mamba"):
+            cls(7, ids(), ids(), ids(1), ids(2),
+                mamba_src_block_ids_h2d=ids(3), mamba_dst_block_ids_h2d=ids(4))
+        with self.assertRaises(AssertionError):
+            cls(7, ids(), ids(), mamba_src_block_ids_h2d=ids(1))
+        with self.assertRaises(AssertionError):
+            cls(7, ids(), ids(), mamba_src_block_ids_h2d=np.array([1], dtype=np.int32),
+                mamba_dst_block_ids_h2d=ids(2))
+
+    def test_cpu_fusion_keeps_independent_ids_stage_and_source_callbacks(self):
+        graphs, ends, callbacks, seen = [], [], {}, []
+        for i in range(2):
+            graph = E["TransferOpGraph"]()
+            full = make_op(graph, PoolId.FULL_KV, TT.H2D,
+                           src=(10 + i * 2, 11 + i * 2), dst=(40 + i * 2, 41 + i * 2))
+            state = make_op(graph, PoolId.MAMBA, TT.H2D,
+                            src=(90 + i,), dst=(70 + i,))
+            full.target_pp_rank = state.target_pp_rank = 1
+            graph, end = E["add_virtual_op_for_multiple_finished_ops"](
+                graph, [full.op_id, state.op_id], 0)
+            for op in graph._op_map.values():
+                callbacks[op.op_id] = E["CompletionAwareCallback"](
+                    lambda result, old=op.op_id: seen.append((old, result)))
+            graphs.append(graph)
+            ends.append(end)
+        merged, end, cbs = E["merge_to_batch_graph"](
+            20, graphs, ends, callbacks, layerwise_transfer=True, counter_id=2)
+        self.assertEqual(merged.num_ops, 1)
+        op = merged._op_map[end]
+        self.assertIsInstance(op, E["LayerwiseTransferOp"])
+        self.assertEqual((op.target_pp_rank, op.counter_id), (1, 2))
+        self.assertEqual(op.src_block_ids_h2d.tolist(), [10, 11, 12, 13])
+        self.assertEqual(op.dst_block_ids_h2d.tolist(), [40, 41, 42, 43])
+        self.assertEqual(op.mamba_src_block_ids_h2d.tolist(), [90, 91])
+        self.assertEqual(op.mamba_dst_block_ids_h2d.tolist(), [70, 71])
+        self.assertEqual(op.swa_src_block_ids_h2d.size, 0)
+        self.assertEqual(set(cbs), {end})
+        for failed in (False, True):
+            seen.clear()
+            result = E["CompletedOp"](merged.graph_id, end, failed=failed)
+            cbs[end](result)
+            self.assertEqual({old for old, _ in seen}, set(callbacks))
+            self.assertEqual(len(seen), len(callbacks))
+            self.assertTrue(all(actual is result for _, actual in seen))
+
+    def test_state_only_stage_local_get_keeps_full_and_swa_empty(self):
+        graph = E["TransferOpGraph"]()
+        state = make_op(graph, PoolId.MAMBA, TT.H2D, src=(9,), dst=(51,))
+        state.target_pp_rank = 2
+        # An already bound stage may retain its mapping for diagnostics, but
+        # fusion must use the stage-local IDs rather than another stage's IDs.
+        state.pp_gpu_block_ids = {1: np.array([31], dtype=np.int64),
+                                  2: state.dst_block_ids}
+        merged, end, _ = E["merge_to_batch_graph"](
+            24, [graph], [state.op_id], {}, layerwise_transfer=True)
+        op = merged._op_map[end]
+        self.assertEqual(op.target_pp_rank, 2)
+        self.assertEqual(op.src_block_ids_h2d.size, 0)
+        self.assertEqual(op.swa_src_block_ids_h2d.size, 0)
+        self.assertEqual(op.mamba_src_block_ids_h2d.tolist(), [9])
+        self.assertEqual(op.mamba_dst_block_ids_h2d.tolist(), [51])
+
+    def test_ssd_callbacks_keep_pool_results_at_cpu_ready(self):
+        graphs, ends, callbacks, seen = [], [], {}, []
+        for _ in range(2):
+            graph, end, gpu, tier = tier_graph()
+            for op in graph._op_map.values():
+                callbacks[op.op_id] = E["CompletionAwareCallback"](
+                    lambda result, old=op.op_id: seen.append((old, result)))
+            graphs.append(graph)
+            ends.append(end)
+        merged, end, cbs = E["merge_to_batch_graph"](
+            21, graphs, ends, callbacks, layerwise_transfer=True)
+        fused = merged._op_map[end]
+        reads = [op for op in merged._op_map.values() if op.transfer_type == TT.DISK2H]
+        self.assertEqual(len(reads), 2)
+        self.assertEqual({op.pool_id for op in reads}, {PoolId.FULL_KV, PoolId.MAMBA})
+        self.assertEqual(fused.predecessors, {op.op_id for op in reads})
+        self.assertEqual(set(merged.take_ready_ops()), fused.predecessors)
+        expected = {}
+        for read in reads:
+            result = E["CompletedOp"](merged.graph_id, read.op_id, num_blocks=2,
+                                      block_results=(True, False))
+            cbs[read.op_id](result)
+            for i, graph in enumerate(graphs):
+                old = next(op for op in graph._op_map.values()
+                           if op.pool_id == read.pool_id and op.transfer_type == TT.DISK2H)
+                expected[old.op_id] = (i == 0,)
+            merged.mark_completed(read.op_id)
+        self.assertEqual({old: result.block_results for old, result in seen}, expected)
+        self.assertEqual(set(merged.take_ready_ops()), {end})
+        self.assertNotIn(end, {old for old, _ in seen})
+        failure = E["CompletedOp"](merged.graph_id, end, failed=True)
+        cbs[end](failure)
+        self.assertEqual({old for old, _ in seen}, set(callbacks))
+        self.assertTrue(all(result is failure for old, result in seen if old not in expected))
+
+    def test_ssd_spans_share_state_dependency_and_one_completion_sink(self):
+        graph, old_end, gpu, tier = tier_graph()
+        tier[0].layer_id, tier[0].layer_granularity = 0, 2
+        extra = make_op(graph, PoolId.FULL_KV, TT.DISK2H)
+        extra.layer_id, extra.layer_granularity = 2, 1
+        graph.add_dependency(gpu[0].op_id, extra.op_id)
+        seen = []
+        callbacks = {op.op_id: (lambda old=op.op_id: seen.append(old))
+                     for op in (gpu[0], gpu[1], graph._op_map[old_end])}
+        merged, end, cbs = E["merge_to_batch_graph"](
+            22, [graph], [old_end], callbacks, layerwise_transfer=True)
+        layers = [op for op in merged._op_map.values() if op.transfer_type == TT.LAYERWISE]
+        self.assertEqual({(op.layer_id, op.layer_granularity) for op in layers}, {(0, 2), (2, 1)})
+        self.assertEqual(merged._op_map[end].predecessors, {op.op_id for op in layers})
+        self.assertEqual(set(cbs), {end})
+        for op in layers:
+            reads = [merged._op_map[p] for p in op.predecessors]
+            self.assertEqual({p.pool_id for p in reads}, {PoolId.FULL_KV, PoolId.MAMBA})
+            self.assertEqual(len(reads), 2)
+            full = next(p for p in reads if p.pool_id == PoolId.FULL_KV)
+            self.assertEqual((full.layer_id, full.layer_granularity),
+                             (op.layer_id, op.layer_granularity))
+        cbs[end]()
+        self.assertEqual(set(seen), set(callbacks))
+
+    def test_rejects_unsupported_layerwise_batches_without_mutation(self):
+        for mode in ("remote", "full_remote", "swa", "dp", "mixed", "put",
+                     "target", "target_none", "pp_mapping"):
+            with self.subTest(mode=mode):
+                graph, end, gpu, tier = tier_graph(remote=mode == "remote", put=mode == "put")
+                if mode == "full_remote":
+                    tier[0].transfer_type = TT.REMOTE2H
+                elif mode == "swa":
+                    make_op(graph, PoolId.SWA, TT.H2D)
+                elif mode == "dp":
+                    gpu[0].dp_client_id = 3
+                elif mode == "mixed":
+                    make_op(graph, PoolId.MAMBA, TT.D2H)
+                elif mode in ("target", "target_none"):
+                    for op in graph._op_map.values():
+                        op.target_pp_rank = 1
+                    gpu[1].target_pp_rank = 2 if mode == "target" else None
+                elif mode == "pp_mapping":
+                    gpu[1].pp_gpu_block_ids = {0: np.array([3], dtype=np.int64)}
+                before = {op.op_id: (op.graph_id, set(op.predecessors), set(op.successors))
+                          for op in graph._op_map.values()}
+                with self.assertRaises(ValueError):
+                    E["merge_to_batch_graph"](23, [graph], [end], {}, layerwise_transfer=True)
+                self.assertEqual(before, {op.op_id: (op.graph_id, set(op.predecessors), set(op.successors))
+                                          for op in graph._op_map.values()})
+
+
 class MemoryStore:
     def __init__(self):
         self.values = {}
@@ -200,6 +372,7 @@ def probe(store, mamba=True, swa=False):
     obj._mamba_enabled, obj._swa_enabled = mamba, swa
     obj.pp_rank = obj.node_layer_start = obj.node_layer_end = obj.total_layers = 0
     obj.pp_size = 1
+    obj.layout_version = ""
     obj.mooncake_store_client = store
     return obj
 
@@ -211,6 +384,7 @@ def backend(store, kind=PK.MAMBA):
     obj.block_size_bytes = 64
     obj.pp_rank = obj.node_layer_start = obj.node_layer_end = obj.total_layers = 0
     obj.pp_size = 1
+    obj.layout_version = ""
     obj.mooncake_client = store
     return obj
 

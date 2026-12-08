@@ -1484,7 +1484,7 @@ class FlexKVLayerDoneCounter:
         self.events[producer_id].add_transfer()
         self._consumer_task_ids.append(task_id)
 
-    def seal_producer(self) -> int:
+    def seal_producer(self, *, collapse_transfers: bool = True) -> int:
         """Close the batch under assembly and hand back its slot.
 
         Returns -1 when nothing was loaded. Pipelined only: after this the
@@ -1500,9 +1500,10 @@ class FlexKVLayerDoneCounter:
             # Nothing actually registered against it; give it straight back.
             self.events[slot].mark_reusable()
             return -1
-        # The batch's restores leave here as one merged, layer-major transfer,
-        # which signals each layer once. Admission counted one per request.
-        self.events[slot].collapse_transfers(1)
+        # Merged batches signal once per layer. PP stage-local GETs remain
+        # separate child tasks, so retain their per-request signal count.
+        if collapse_transfers:
+            self.events[slot].collapse_transfers(1)
         # Record that this slot is waiting to be named to a forward. If one
         # runs without that happening, the integration is broken in a way that
         # would otherwise be silent -- see _assert_activated.

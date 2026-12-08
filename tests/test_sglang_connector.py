@@ -1018,3 +1018,190 @@ def test_nonlayerwise_leader_wait_exception_still_enters_rank_agreement():
     assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is True
     connector._sync_ctx.all_reduce_min.assert_called_once_with(0)
     assert len(connector._pending_retrieves) == 1
+
+
+def _mamba_layerwise_connector(*, pp=False, leader=True, pipelined=True):
+    connector = _batched_restore_connector(pipelined=pipelined, synchronized=True, leader=leader)
+    connector._mamba_state_groups = [{"name": "state"}]
+    connector._mamba_num_gpu_slots = 16
+    connector._swa_kv_pool = None
+    connector._batch_mapping_snapshots = not pp
+    connector.model_config = SimpleNamespace(pp_size=2 if pp else 1, nnodes=1)
+    connector.flexkv_config = SimpleNamespace(server_recv_port="ipc:///unused-test-relay")
+    connector.rank_info = SimpleNamespace(pp_rank=1 if pp else 0)
+    connector._sync_ctx.is_pp_stage_leader = leader
+    connector._sync_ctx.is_sync_leader = leader and not pp
+    connector._sync_ctx.needs_sync_without_pp = True
+    connector._sync_ctx.all_reduce_min.side_effect = lambda value, **_: value
+    connector._launch_pp_stage_load = MagicMock(side_effect=[107, 108, 109])
+    connector._wait_pp_stage_load = MagicMock(return_value={})
+    connector._cancel_pp_stage_load = MagicMock()
+    return connector
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_mamba_layerwise_passes_private_state_slots_to_shared_launch(deferred, pipelined):
+    connector = _mamba_layerwise_connector(pipelined=pipelined)
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), state_slot=3,
+                                      defer_launch=deferred)
+    if deferred:
+        connector.flush_layerwise_loads(["a"])
+    elif pipelined:
+        connector.seal_layerwise_batch()
+    launch = connector.kv_manager.launch.call_args.kwargs
+    assert launch["layerwise_transfer"] and launch["as_batch"]
+    assert launch["mamba_slot_mappings"][0].tolist() == [3]
+    assert launch["swa_slot_mappings"] == [None]
+    assert connector._launched_load_tids == [77]
+    connector._launch_pp_stage_load.assert_not_called()
+
+
+@pytest.mark.parametrize("state_slot", [None, -1, 16, True, 1.5])
+def test_mamba_layerwise_rejects_invalid_private_state_slot_before_launch(state_slot):
+    connector = _mamba_layerwise_connector()
+    assert connector.start_load_kv_layerwise("a", torch.arange(4), state_slot=state_slot) == (0, -1)
+    connector.kv_manager.launch.assert_not_called()
+    assert connector._pending_layerwise_launch == []
+    assert connector.layer_done_counter._open_producer == -1
+
+
+def test_mamba_deferred_destination_digest_includes_state_slot():
+    connector = _mamba_layerwise_connector()
+    connector.start_load_kv_layerwise("a", torch.arange(4), state_slot=2, defer_launch=True)
+    member = connector._prepared_layerwise_loads["a"]
+    connector._snapshot_layerwise_mappings([member])
+    before = connector._layerwise_destination_digest([member])
+    member.mamba_slot_mapping = connector._mamba_slot_mapping(3)
+    assert connector._layerwise_destination_digest([member]) != before
+
+
+def test_mamba_layerwise_tp_slot_mismatch_rolls_back_and_cancels_local_stage():
+    connector = _mamba_layerwise_connector(pp=True, leader=True)
+    connector._sync_ctx.scatter.side_effect = lambda value, **_: dict(value, state_slot=4)
+    assert connector.start_load_kv_layerwise("a", torch.arange(4), state_slot=3) == (0, -1)
+    connector._launch_pp_stage_load.assert_not_called()
+    connector._cancel_pp_stage_load.assert_called_once_with(7, reason="layerwise_preflight")
+    connector.kv_manager.cancel.assert_not_called()
+    assert connector.layer_done_counter._open_producer == -1
+
+
+def test_pp_mamba_layerwise_uses_stage_local_counter_ack_and_child_drain():
+    connector = _mamba_layerwise_connector(pp=True)
+    # PP1 owns a counter and sends GETs even though the global manager lives on PP0.
+    connector.kv_manager = None
+    for rid, state_slot in (("a", 3), ("b", 4)):
+        assert connector.start_load_kv_layerwise(rid, torch.arange(4), state_slot=state_slot) == (4, 0)
+    assert connector.seal_layerwise_batch() == 0
+    assert connector.layer_done_counter.events[0].pending_transfers() == 2
+    assert [call.args[0] for call in connector._launch_pp_stage_load.call_args_list] == [7, 8]
+    assert [call.args[2].tolist() for call in connector._launch_pp_stage_load.call_args_list] == [[3], [4]]
+    for call in connector._launch_pp_stage_load.call_args_list:
+        assert call.kwargs == {"layerwise_transfer": True, "counter_id": 0}
+    for call in connector._sync_ctx.scatter.call_args_list:
+        assert call.kwargs["skip_pp"] is True
+    for call in connector._sync_ctx.all_reduce_min.call_args_list:
+        assert call.kwargs["skip_pp"] is True
+    assert connector._launched_load_tids == [107, 108]
+    connector.drain_launched_loads()
+    connector._wait_pp_stage_load.assert_called_once_with([107, 108], timeout=0.0)
+    assert connector._launched_load_tids == [107, 108]
+
+
+def test_pp_mamba_layerwise_follower_registers_local_manifest_without_global_launch():
+    connector = _mamba_layerwise_connector(pp=True, leader=False)
+    connector.kv_manager = None
+
+    def stage_reply(value, **kwargs):
+        assert kwargs["skip_pp"] is True
+        if kwargs["channel"] == FlexKVScatterChannel.LAYERWISE_MANIFEST:
+            return dict(value, producer_id=1, expected_signal_count=1)
+        return dict(value, task_ids=[107])
+
+    connector._sync_ctx.scatter.side_effect = stage_reply
+    assert connector.start_load_kv_layerwise("a", torch.arange(4), state_slot=3) == (4, 1)
+    assert connector.seal_layerwise_batch() == 1
+    assert connector.layer_done_counter.events[1].pending_transfers() == 1
+    assert connector._pending_layerwise_launch == []
+    assert connector._launched_load_tids == []
+    connector._launch_pp_stage_load.assert_not_called()
+
+
+def test_pp_mamba_layerwise_partial_launch_failure_retains_acknowledged_child():
+    connector = _mamba_layerwise_connector(pp=True)
+    connector._launch_pp_stage_load.side_effect = [107, RuntimeError("second child rejected")]
+    for rid, state_slot in (("a", 3), ("b", 4)):
+        connector.start_load_kv_layerwise(rid, torch.arange(4), state_slot=state_slot)
+    with pytest.raises(RuntimeError, match="second child rejected"):
+        connector.seal_layerwise_batch()
+    assert connector._launched_load_tids == [107]
+    assert len(connector._pending_layerwise_launch) == 2
+    assert connector._layerwise_batch_launch_error
+    assert connector._sync_ctx.scatter.call_args.kwargs["skip_pp"] is True
+    with pytest.raises(RuntimeError, match="unknown launch status"):
+        connector.seal_layerwise_batch()
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_pp_stage_load_rpc_preserves_defaults_and_relays_layerwise_counter(layerwise):
+    from flexkv.server.request import LaunchPPStageLoadRequest
+
+    connector = _mamba_layerwise_connector(pp=True)
+    push, pull = MagicMock(), MagicMock()
+    connector._get_pp_stage_rpc_sockets = MagicMock(return_value=(push, pull, "ipc:///reply"))
+    connector._recv_pp_stage_reply = MagicMock(return_value=SimpleNamespace(task_id=107, error_msg=None))
+    options = {"layerwise_transfer": True, "counter_id": 2} if layerwise else {}
+    assert FlexKVConnector._launch_pp_stage_load(
+        connector, 7, torch.arange(4), connector._mamba_slot_mapping(3), **options
+    ) == 107
+    request = push.send_pyobj.call_args.args[0]
+    assert isinstance(request, LaunchPPStageLoadRequest)
+    assert request.layerwise_transfer is layerwise
+    assert request.counter_id == (2 if layerwise else 0)
+    assert request.mamba_slot_mapping.tolist() == [3]
+
+
+def test_mamba_layerwise_lease_wait_reuses_swept_shared_batch_completion():
+    connector = _mamba_layerwise_connector()
+    for rid, slot in (("a", 3), ("b", 4)):
+        connector.start_load_kv_layerwise(rid, torch.arange(4), state_slot=slot, defer_launch=True)
+    connector.flush_layerwise_loads(["a", "b"])
+    connector.kv_manager.wait.return_value = {77: SimpleNamespace(status="success")}
+    connector.drain_launched_loads()
+    assert connector._launched_load_tids == []
+    assert connector._layerwise_load_status == {77: "success"}
+    connector.kv_manager.wait.reset_mock()
+    connector.wait_layerwise_load("a")
+    assert connector._layerwise_load_tasks == {"b": 77}
+    assert connector._layerwise_load_status == {77: "success"}
+    connector.wait_layerwise_load("b")
+    assert connector._layerwise_load_tasks == connector._layerwise_load_status == {}
+    connector.kv_manager.wait.assert_not_called()
+
+
+def test_pp_mamba_layerwise_lease_wait_only_waits_its_child():
+    connector = _mamba_layerwise_connector(pp=True)
+    connector.kv_manager = None
+    connector.start_load_kv_layerwise("a", torch.arange(4), state_slot=3)
+    connector.seal_layerwise_batch()
+    connector._wait_pp_stage_load.return_value = {107: SimpleNamespace(status="success")}
+    connector.wait_layerwise_load("a")
+    connector._wait_pp_stage_load.assert_called_once_with([107], timeout=30.0)
+    assert connector._launched_load_tids == []
+    assert connector._layerwise_load_tasks == {}
+    assert connector._sync_ctx.scatter.call_args.kwargs["skip_pp"] is True
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "not_found"])
+def test_mamba_layerwise_lease_failure_remains_cached_and_cannot_release(status):
+    connector = _mamba_layerwise_connector(pp=True)
+    connector.start_load_kv_layerwise("a", torch.arange(4), state_slot=3)
+    connector.seal_layerwise_batch()
+    connector._wait_pp_stage_load.return_value = {107: SimpleNamespace(status=status)}
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="not successfully drained"):
+            connector.wait_layerwise_load("a")
+    connector._wait_pp_stage_load.assert_called_once()
+    assert connector._layerwise_load_tasks == {"a": 107}
+    assert connector._layerwise_load_status == {107: status}
+    assert connector._launched_load_tids == []

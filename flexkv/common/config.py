@@ -1408,8 +1408,8 @@ def configure_mamba_pool(
     if (model_config.num_kv_heads == 1 and model_config.tp_size > 1
             and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"):
         raise ValueError("Mamba + MLA TP all_write is unsupported; use sharded or rank0_only")
-    if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
-        raise ValueError("Mamba layerwise transfer is not supported")
+    if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer and cache_config.enable_remote:
+        raise ValueError("Mamba layerwise remote restore is not supported; use CPU/SSD staging")
     if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem:
         raise ValueError("Mamba radixshmem storage is not supported")
     for tier, enabled in (("cpu", True), ("ssd", cache_config.enable_ssd),

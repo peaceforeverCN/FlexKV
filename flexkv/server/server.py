@@ -1132,6 +1132,8 @@ class KVServer:
                 pp_rank=req.pp_rank,
                 slot_mapping=req.slot_mapping,
                 mamba_slot_mapping=req.mamba_slot_mapping,
+                layerwise_transfer=req.layerwise_transfer,
+                counter_id=req.counter_id,
             )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"

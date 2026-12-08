@@ -10,7 +10,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -390,10 +390,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             self._pools[PoolId.SWA] = swa_pool
 
         if mamba_cpu_blocks is not None:
-            if (completion.needs_eventfd or swa_cpu_blocks is not None
+            if (swa_cpu_blocks is not None
                     or mamba_cpu_kv_layout is None or not mamba_layer_groups
                     or mamba_gpu_blocks_per_group is None or mamba_gpu_layouts_per_group is None):
-                raise ValueError("Mamba requires complete CPU registration without SWA/layerwise")
+                raise ValueError("Mamba requires complete CPU registration without SWA")
             mamba_cpu_tensor = materialize_worker_tensor(mamba_cpu_blocks)
             self._register_host_tensor(mamba_cpu_tensor, "tp_mamba_cpu_pool")
             self.mamba_cpu_tensor = mamba_cpu_tensor
@@ -730,9 +730,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         """
         self._completion = completion
         self._layer_milestones = self._build_layer_milestones()
-        # One plan per shape, keyed on whether the op carries SWA blocks.
+        # One plan per active pool set, independent of each pool's slot ids.
         # See LayerwiseRequests and _compiled_requests.
-        self._request_cache: Dict[bool, LayerwiseRequests] = {}
+        self._request_cache: Dict[FrozenSet[PoolId], LayerwiseRequests] = {}
         # Layers this model has no state for at all. Reported here only; the
         # list that gets posted is per transfer (see _layerwise_transfer_impl),
         # because an op that carries no SWA blocks leaves more layers uncovered
@@ -1388,7 +1388,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 self.tp_transfer_thread_group.wait_all_streams()
 
 
-    def _compiled_requests(self, has_swa: bool) -> LayerwiseRequests:
+    def _compiled_requests(
+        self, active_pools: Union[FrozenSet[PoolId], bool],
+    ) -> LayerwiseRequests:
         """The plan for one layerwise shape, built on first use and reused.
 
         Building it is not free -- at DSv4 scale it is 128 ``RegionRequest``
@@ -1396,22 +1398,24 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         result that is byte-identical every time. Since none of those 11 fields
         depend on the op (see ``LayerwiseRequests``), the whole thing is cached.
 
-        Keyed on ``has_swa`` because an op with no SWA blocks skips the SWA
-        members entirely, which changes both the request list and the set of
-        layers left empty.
+        Keyed on the pools with non-empty ids: skipped members change both
+        the request list and the set of layers requiring an empty signal.
+        A boolean is accepted for older callers (full KV plus optional SWA).
 
-        Reuse is safe on two counts. ``submit_layerwise`` copies: pybind11's
-        ``type_caster_base`` declares the non-movable ``cast_op_type``, so the
-        vector cast copies each element rather than moving from it, and the
-        objects come back intact. And rebinding the ids in place is safe only
-        while ops are serialized on this worker's thread -- a second op
-        overwriting the tensors while the previous one's DMA still reads them
-        would corrupt both. That holds today because
-        ``_layerwise_transfer_impl`` drains before it returns; a worker that
-        ever pipelines two layerwise ops would need a plan per in-flight op
-        rather than a plan per shape.
+        Submissions are serialized on the worker thread. pybind11 copies each
+        RegionRequest into the C++ vector, and launch_layerwise joins the
+        launch threads before returning. Rebinding a cached request
+        replaces its tensor handles, never the prior tensor's contents. Thus
+        pipelining is safe too: C++ owns its copied handles during launch, and
+        the caller's per-token keepalive owns all ids until the DMA drains.
         """
-        cached = self._request_cache.get(has_swa)
+        if isinstance(active_pools, bool):
+            active_pools = frozenset(
+                (PoolId.FULL_KV, PoolId.SWA) if active_pools
+                else (PoolId.FULL_KV,))
+        else:
+            active_pools = frozenset(active_pools)
+        cached = self._request_cache.get(active_pools)
         if cached is not None:
             return cached
 
@@ -1421,8 +1425,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         # SWA-only layer uncovered too.
         empty_layers: List[int] = []
         for layer, members in enumerate(self._layer_milestones):
-            live = [m for m in members
-                    if has_swa or m[0] is PoolId.FULL_KV]
+            live = [m for m in members if m[0] in active_pools]
             if not live:
                 empty_layers.append(layer)
                 continue
@@ -1448,7 +1451,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 pool_of.append(pool_id)
 
         compiled = LayerwiseRequests(requests, pool_of, empty_layers)
-        self._request_cache[has_swa] = compiled
+        self._request_cache[active_pools] = compiled
         return compiled
 
     def _layerwise_transfer_impl(
@@ -1460,6 +1463,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         counter_id: int,
         layer_id: int = 0,
         layer_granularity: int = -1,
+        *,
+        mamba_cpu_block_ids: Optional[torch.Tensor] = None,
+        mamba_gpu_block_ids: Optional[torch.Tensor] = None,
     ) -> Optional[int]:
         """One H2D transfer, launched and notified one original layer at a time.
 
@@ -1468,10 +1474,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         completes, so C++ can record a marker after that layer's last launch
         and post the consumer's eventfd when every rank's marker fires.
 
-        The batch is one request per (region, layer) member across *both*
-        pools, in ascending layer order -- so a layer whose state spans main KV
-        and SWA posts once, after both have landed, which is what the consumer
-        means by "layer L is readable".
+        The batch is one request per (region, layer) member across all active
+        pools, in ascending layer order. Full KV, SWA and Mamba bind their own
+        slot ids, and a layer posts once after all its members have landed.
 
         Returns ``None`` once the transfer has landed (the blocking path), or a
         completion token the caller must poll before recycling the source
@@ -1482,27 +1487,35 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 f"[worker {self.worker_id}] layerwise transfer needs the "
                 "region batch path; this build's extension has no "
                 "RegionBatchGroup")
-        has_swa = (swa_cpu_block_ids is not None
-                   and swa_cpu_block_ids.numel() > 0)
-        if has_swa and PoolId.SWA not in self._pools:
-            raise RuntimeError(
-                f"[worker {self.worker_id}] layerwise op carries SWA block ids "
-                "but this worker has no SWA pool registered")
-
-        plan = self._compiled_requests(has_swa)
-        # Bind this op's ids onto the plan: the only per-op input there is. The
-        # layerwise op carries one pair per pool it touches, and only two pools
-        # exist today, so this is a dict rather than a widening of the op --
-        # the cpp entry point takes the two tensors positionally.
         ids_by_pool = {
             PoolId.FULL_KV: (gpu_block_ids, cpu_block_ids),
             PoolId.SWA: (swa_gpu_block_ids, swa_cpu_block_ids),
+            PoolId.MAMBA: (mamba_gpu_block_ids, mamba_cpu_block_ids),
         }
+        active_pools = set()
+        for pool_id, (gpu_ids, cpu_ids) in ids_by_pool.items():
+            cpu_count = 0 if cpu_ids is None else cpu_ids.numel()
+            gpu_count = 0 if gpu_ids is None else gpu_ids.numel()
+            if cpu_count != gpu_count:
+                raise ValueError(
+                    f"{pool_id.name} layerwise source/destination id count mismatch")
+            if not cpu_count:
+                continue
+            if pool_id not in self._pools:
+                raise RuntimeError(
+                    f"[worker {self.worker_id}] layerwise op carries "
+                    f"{pool_id.name} block ids but this worker has no "
+                    f"{pool_id.name} pool registered")
+            active_pools.add(pool_id)
+        plan = self._compiled_requests(frozenset(active_pools))
+        # Use the stage's original layer space, not the first Full-KV group's
+        # size: hybrid stages can have Mamba-only (or entirely empty) layers.
+        num_layers = getattr(self, "_num_original_layers", self.num_layers)
         start = int(layer_id or 0)
         if layer_granularity is None or int(layer_granularity) < 0:
-            end = self.num_layers
+            end = num_layers
         else:
-            end = min(start + int(layer_granularity), self.num_layers)
+            end = min(start + int(layer_granularity), num_layers)
         requests = []
         # strict: the two lists are built in lockstep, and a silent truncation
         # here would drop requests and hang the consumer on an unposted fd.
@@ -1548,18 +1561,27 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         if self._layerwise_inflight:
             self._reap_layerwise(block=False)
 
+    def _drain_layerwise_failure(self) -> bool:
+        """A failed marker/submit is not proof that source slots are reusable."""
+        try:
+            if self.region_batch is None:
+                raise RuntimeError("no region batch to drain")
+            self.region_batch.wait_all_streams()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            flexkv_logger.error(
+                "[worker %s] cannot drain failed layerwise transfer; retaining "
+                "source slots and block ids: %s", self.worker_id, exc,
+                exc_info=True)
+            return False
+
     def drain_deferred_completions(self) -> None:
         if not self._layerwise_inflight:
             return
         if self.region_batch is None:
-            # Nothing can be polled; the tokens are already void. Drop the
-            # keepalives so teardown can proceed, but say so loudly: this
-            # means ops were launched against a batch that has since gone.
-            flexkv_logger.error(
-                "[worker %s] %d deferred layerwise ops at shutdown but no "
-                "region batch to drain them against",
-                self.worker_id, len(self._layerwise_inflight))
-            self._layerwise_inflight.clear()
+            # No engine can prove that DMA stopped. Retain ids and do not tell
+            # the engine to recycle their source slots, even during teardown.
+            self._drain_layerwise_failure()
             return
         deadline = time.monotonic() + self._layerwise_completion_timeout_s
         while self._layerwise_inflight and time.monotonic() < deadline:
@@ -1569,11 +1591,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         if self._layerwise_inflight:
             flexkv_logger.error(
                 "[worker %s] %d deferred layerwise ops still undrained after "
-                "%.1fs; releasing their source blocks anyway",
+                "%.1fs; draining streams before reporting failure",
                 self.worker_id, len(self._layerwise_inflight),
                 self._layerwise_completion_timeout_s)
+            if not self._drain_layerwise_failure():
+                return
             for token, op_id, _, _ in self._layerwise_inflight:
-                self.region_batch.close_completion(token)
+                if token:
+                    self.region_batch.close_completion(token)
                 self._report_layerwise_results(op_id, False)
             self._layerwise_inflight.clear()
 
@@ -1594,25 +1619,28 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             still: List[Tuple[int, Any, float, Any]] = []
             progressed = False
             for token, op_id, deadline, keepalive in self._layerwise_inflight:
-                done, ok, err = self.region_batch.poll_layer_completion(token)
-                if not done:
-                    if time.monotonic() > deadline:
-                        self.region_batch.close_completion(token)
-                        progressed = True
-                        flexkv_logger.error(
-                            "[worker %s] layerwise op %s did not drain within "
-                            "%.1fs; reporting failure",
-                            self.worker_id, op_id,
-                            self._layerwise_completion_timeout_s)
-                        self._report_layerwise_results(op_id, False)
-                        continue
+                done, ok, err = (
+                    self.region_batch.poll_layer_completion(token) if token
+                    else (True, False, "submission failed before returning a token"))
+                timed_out = time.monotonic() > deadline
+                if not done and not timed_out:
                     still.append((token, op_id, deadline, keepalive))
                     continue
-                progressed = True
-                if not ok:
+                if not ok or timed_out:
                     flexkv_logger.error(
-                        "[worker %s] layerwise op %s failed to drain: %s",
+                        "[worker %s] layerwise op %s failed or timed out: %s; "
+                        "draining streams before reporting failure",
                         self.worker_id, op_id, err)
+                    if not self._drain_layerwise_failure():
+                        # An expired deadline also preserves failure if a
+                        # subsequent marker query succeeds. Never report a
+                        # timed-out op as success or release its ids early.
+                        still.append((token, op_id, 0.0, keepalive))
+                        continue
+                    if token:
+                        self.region_batch.close_completion(token)
+                    ok = False
+                progressed = True
                 self._report_layerwise_results(op_id, bool(ok))
             self._layerwise_inflight = still
             if not block:
@@ -1655,6 +1683,15 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     dtype=torch.int64).pin_memory()
         else:
             swa_src = swa_dst = None
+        if len(getattr(transfer_op, "mamba_src_block_ids_h2d", ())) > 0:
+            mamba_src = torch.from_numpy(
+                transfer_op.mamba_src_block_ids_h2d).to(
+                    dtype=torch.int64).pin_memory()
+            mamba_dst = torch.from_numpy(
+                transfer_op.mamba_dst_block_ids_h2d).to(
+                    dtype=torch.int64).pin_memory()
+        else:
+            mamba_src = mamba_dst = None
 
         if self._layerwise_pipeline:
             # Make room before launching, not after: the bound is on ops whose
@@ -1662,21 +1699,40 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # submit onwards.
             self._reap_layerwise(block=True)
 
-        start_time = time.time()
-        token = self._layerwise_transfer_impl(
-            src, dst, swa_src, swa_dst, transfer_op.counter_id,
-            layer_id=int(getattr(transfer_op, "layer_id", 0) or 0),
-            layer_granularity=int(
-                getattr(transfer_op, "layer_granularity", -1) or -1),
-        )
-        end_time = time.time()
+        token = None
+        keepalive = (src, dst, swa_src, swa_dst, mamba_src, mamba_dst)
+        try:
+            start_time = time.time()
+            token = self._layerwise_transfer_impl(
+                src, dst, swa_src, swa_dst, transfer_op.counter_id,
+                layer_id=int(getattr(transfer_op, "layer_id", 0) or 0),
+                layer_granularity=int(
+                    getattr(transfer_op, "layer_granularity", -1) or -1),
+                mamba_cpu_block_ids=mamba_src,
+                mamba_gpu_block_ids=mamba_dst,
+            )
+            end_time = time.time()
 
-        transfer_size = self._pools[PoolId.FULL_KV].bytes_per_block * len(src)
-        swa_pool = self._pools.get(PoolId.SWA)
-        if swa_src is not None and swa_pool is not None:
-            transfer_size += swa_pool.bytes_per_block * len(swa_src)
-        self._log_transfer_performance(
-            transfer_op, transfer_size, start_time, end_time)
+            transfer_size = self._pools[PoolId.FULL_KV].bytes_per_block * len(src)
+            for pool_id, ids in ((PoolId.SWA, swa_src), (PoolId.MAMBA, mamba_src)):
+                pool = self._pools.get(pool_id)
+                if ids is not None and pool is not None:
+                    transfer_size += pool.bytes_per_block * len(ids)
+            self._log_transfer_performance(
+                transfer_op, transfer_size, start_time, end_time)
+        except Exception:  # noqa: BLE001 - a partial submit may already have DMA
+            flexkv_logger.error(
+                "[worker %s] layerwise op %s submission failed",
+                self.worker_id, transfer_op.transfer_op_id, exc_info=True)
+            if self._drain_layerwise_failure():
+                if token is not None:
+                    self.region_batch.close_completion(token)
+                raise
+            # Zero denotes a failed submit without a completion token. The
+            # ordinary reaper will retry the drain, retaining every pool's ids.
+            self._layerwise_inflight.append((
+                token or 0, transfer_op.transfer_op_id, 0.0, keepalive))
+            return DEFERRED_COMPLETION
 
         if token is None:
             return True
@@ -1687,7 +1743,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             token,
             transfer_op.transfer_op_id,
             time.monotonic() + self._layerwise_completion_timeout_s,
-            (src, dst, swa_src, swa_dst),
+            keepalive,
         ))
         return DEFERRED_COMPLETION
 
@@ -1722,8 +1778,12 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             o.counter_id == ref.counter_id
             and o.layer_id == ref.layer_id
             and o.layer_granularity == ref.layer_granularity
+            and (o.src_block_ids_h2d.size > 0)
+                == (ref.src_block_ids_h2d.size > 0)
             and (o.swa_src_block_ids_h2d.size > 0)
                 == (ref.swa_src_block_ids_h2d.size > 0)
+            and bool(len(getattr(o, "mamba_src_block_ids_h2d", ())))
+                == bool(len(getattr(ref, "mamba_src_block_ids_h2d", ())))
             for o in ops[1:]
         )
         if not compatible:
@@ -1736,7 +1796,12 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             return
 
         n = len(ops)
-        all_layers = list(range(self.num_layers))
+        num_layers = getattr(self, "_num_original_layers", self.num_layers)
+        start_layer = int(getattr(ref, "layer_id", 0) or 0)
+        granularity = int(getattr(ref, "layer_granularity", -1) or -1)
+        end_layer = (num_layers if granularity < 0 else
+                     min(start_layer + granularity, num_layers))
+        all_layers = list(range(start_layer, end_layer))
 
         def post_tokens(count: int) -> None:
             # submit_layerwise([], all_layers) only calls post_empty() for each
@@ -1751,6 +1816,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                         "%d: %s", self.worker_id, ref.counter_id, exc)
 
         real_posted = False
+        submit_started = False
+        token = None
+        keepalive = ()
         try:
             src = torch.from_numpy(np.concatenate(
                 [o.src_block_ids_h2d for o in ops])).to(
@@ -1767,17 +1835,31 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                         dtype=torch.int64).pin_memory()
             else:
                 swa_src = swa_dst = None
+            if len(getattr(ref, "mamba_src_block_ids_h2d", ())) > 0:
+                mamba_src = torch.from_numpy(np.concatenate(
+                    [o.mamba_src_block_ids_h2d for o in ops])).to(
+                        dtype=torch.int64).pin_memory()
+                mamba_dst = torch.from_numpy(np.concatenate(
+                    [o.mamba_dst_block_ids_h2d for o in ops])).to(
+                        dtype=torch.int64).pin_memory()
+            else:
+                mamba_src = mamba_dst = None
 
             if self._layerwise_pipeline:
                 self._reap_layerwise(block=True)
             # One real submission; C++ groups the merged block ids by layer and
             # records one IPC marker per layer covering all n requests.
+            keepalive = (src, dst, swa_src, swa_dst, mamba_src, mamba_dst)
+            start_time = time.time()
+            submit_started = True
             token = self._layerwise_transfer_impl(
                 src, dst, swa_src, swa_dst, ref.counter_id,
-                layer_id=int(getattr(ref, "layer_id", 0) or 0),
-                layer_granularity=int(
-                    getattr(ref, "layer_granularity", -1) or -1),
+                layer_id=start_layer,
+                layer_granularity=granularity,
+                mamba_cpu_block_ids=mamba_src,
+                mamba_gpu_block_ids=mamba_dst,
             )
+            end_time = time.time()
             real_posted = True
             # The consumer expects one token per restore, so post the other
             # n-1 after the real markers are on the stream.
@@ -1786,6 +1868,16 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 "[FlexKV-Merge] worker=%s counter=%d ops=%d layers=%d "
                 "tokens_per_layer=%d", self.worker_id, ref.counter_id,
                 n, len(all_layers), n)
+            for op in ops:
+                transfer_size = sum(
+                    self._pools[pool_id].bytes_per_block * len(ids)
+                    for pool_id, ids in (
+                        (PoolId.FULL_KV, op.src_block_ids_h2d),
+                        (PoolId.SWA, op.swa_src_block_ids_h2d),
+                        (PoolId.MAMBA, getattr(op, "mamba_src_block_ids_h2d", ())),
+                    ) if len(ids) and pool_id in self._pools)
+                self._log_transfer_performance(
+                    op, transfer_size, start_time, end_time)
             if token is None:
                 for op in ops:
                     self._report_layerwise_result(op.transfer_op_id, True)
@@ -1794,7 +1886,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             self._layerwise_inflight.append((
                 token, op_ids,
                 time.monotonic() + self._layerwise_completion_timeout_s,
-                (src, dst, swa_src, swa_dst),
+                keepalive,
             ))
         except Exception as exc:  # noqa: BLE001
             flexkv_logger.error(
@@ -1805,6 +1897,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # per layer even when the transfer itself failed.
             if not real_posted:
                 post_tokens(n)
+            if submit_started:
+                if not self._drain_layerwise_failure():
+                    self._layerwise_inflight.append((
+                        token or 0, tuple(o.transfer_op_id for o in ops),
+                        0.0, keepalive))
+                    return
+                if token is not None:
+                    self.region_batch.close_completion(token)
             for op in ops:
                 self._report_layerwise_result(op.transfer_op_id, False)
 

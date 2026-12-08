@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import numpy as np
@@ -117,6 +117,8 @@ class WorkerLayerwiseTransferOp:
     layer_id: int = 0
     layer_granularity: int = -1
     prof_submitted_ns: int = 0
+    mamba_src_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
+    mamba_dst_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
 
     def __init__(self, transfer_op: LayerwiseTransferOp):
         self.transfer_op_id = transfer_op.op_id
@@ -127,6 +129,8 @@ class WorkerLayerwiseTransferOp:
         self.dst_block_ids_h2d = transfer_op.dst_block_ids_h2d
         self.swa_src_block_ids_h2d = transfer_op.swa_src_block_ids_h2d
         self.swa_dst_block_ids_h2d = transfer_op.swa_dst_block_ids_h2d
+        self.mamba_src_block_ids_h2d = transfer_op.mamba_src_block_ids_h2d
+        self.mamba_dst_block_ids_h2d = transfer_op.mamba_dst_block_ids_h2d
         self.counter_id = transfer_op.counter_id
         self.layer_id = int(getattr(transfer_op, "layer_id", 0) or 0)
         self.layer_granularity = int(
