@@ -1303,3 +1303,74 @@ def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
     engine.cancel_pp_stage_load(42, pp_rank=1, reason="peer failed")
     assert parent.status == TaskStatus.FAILED
     assert parent.graph is None
+
+
+def test_wait_impl_pp_stage_terminal_status_is_requeriable():
+    """After a PP stage child task (>= 1<<29) is consumed by first wait, re-querying returns terminal status, not NOTFOUND."""
+    from flexkv.kvtask import KVResponseStatus, KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    engine._update_tasks = lambda timeout=0: None
+    engine._release_task = lambda tid: engine.tasks.pop(tid, None)
+
+    stage_tid = (1 << 29) + 42
+    task = KVTask(
+        task_id=stage_tid,
+        task_type=TaskType.GET,
+        status=TaskStatus.COMPLETED,
+        token_ids=np.zeros(64, dtype=np.int64),
+        slot_mapping=np.zeros(64, dtype=np.int64),
+        token_mask=None,
+        graph=None,
+        return_mask=None,
+        callback=None,
+        op_callback_dict={},
+        task_end_op_id=-1,
+        task_end_op_finished=True,
+    )
+    engine.tasks[stage_tid] = task
+
+    first = engine._wait_impl([stage_tid], timeout=1.0, completely=True)
+    assert first[stage_tid].status == KVResponseStatus.SUCCESS
+    assert stage_tid not in engine.tasks
+
+    # Second wait simulates re-query after lost RPC reply: must still return SUCCESS, not NOTFOUND
+    second = engine._wait_impl([stage_tid], timeout=1.0, completely=True)
+    assert second[stage_tid].status == KVResponseStatus.SUCCESS
+
+
+def test_wait_pp_stage_load_requeries_on_timeout_and_recovers_success():
+    """If the first wait_pp_stage_load RPC times out (lost reply), re-querying within budget recovers SUCCESS."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+    from flexkv.kvtask import KVResponseStatus
+
+    stage_tid = (1 << 29) + 99
+    sent = []
+    attempts = {"n": 0}
+
+    class _FakePush:
+        def send_pyobj(self, req):
+            sent.append(req)
+
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn.rank_info = SimpleNamespace(pp_rank=1)
+    conn.dp_client_id = 0
+    conn._get_pp_stage_rpc_sockets = lambda: (_FakePush(), object(), f"ipc:///tmp/fake_{attempts['n']}")
+
+    def _fake_recv(pull, timeout_s, op_name):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError("simulated lost reply")
+        return SimpleNamespace(error_msg=None, status={stage_tid: SimpleNamespace(status=KVResponseStatus.SUCCESS)})
+
+    conn._recv_pp_stage_reply = _fake_recv
+
+    res = conn._wait_pp_stage_load([stage_tid], timeout=10.0)
+    assert attempts["n"] == 2
+    assert len(sent) == 2
+    assert sent[0].wait_task_ids == [stage_tid]
+    assert sent[1].wait_task_ids == [stage_tid]
+    assert res[stage_tid].status == KVResponseStatus.SUCCESS

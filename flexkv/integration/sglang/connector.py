@@ -5237,18 +5237,63 @@ class FlexKVConnector:
     def _wait_pp_stage_load(self, stage_task_ids: List[int], timeout: float = 30.0) -> dict:
         from flexkv.server.request import WaitPPStageLoadRequest
 
-        push, pull, reply_addr = self._get_pp_stage_rpc_sockets()
-        push.send_pyobj(WaitPPStageLoadRequest(
-            dp_client_id=int(getattr(self, "dp_client_id", 0) or 0),
-            wait_task_ids=[int(t) for t in stage_task_ids],
-            wait_timeout=float(timeout),
-            completely=True,
-            reply_addr=reply_addr,
-        ))
-        resp = self._recv_pp_stage_reply(pull, max(float(timeout) + 5.0, 35.0), "wait_pp_stage_load")
-        if resp.error_msg:
-            raise RuntimeError(f"PP stage load wait failed: {resp.error_msg}")
-        return resp.status or {}
+        total_timeout = max(0.1, float(timeout))
+        deadline = time.monotonic() + total_timeout
+        pending = [int(t) for t in stage_task_ids]
+        collected: dict = {}
+        terminal_statuses = {"success", "failed", "cancelled", "notfound"}
+        attempt = 0
+
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"PP stage load wait exhausted {total_timeout:.1f}s budget for "
+                    f"stage_task_ids={pending} (pp_rank={self.rank_info.pp_rank})"
+                )
+            attempt += 1
+            # Segment the wait so a lost/delayed reply can be re-queried on a
+            # fresh reply socket within the total timeout budget.
+            attempt_wait = min(remaining, max(5.0, total_timeout / 2.0))
+            rpc_timeout = min(remaining + 2.0, attempt_wait + 2.0)
+            push, pull, reply_addr = self._get_pp_stage_rpc_sockets()
+            push.send_pyobj(WaitPPStageLoadRequest(
+                dp_client_id=int(getattr(self, "dp_client_id", 0) or 0),
+                wait_task_ids=list(pending),
+                wait_timeout=float(attempt_wait),
+                completely=True,
+                reply_addr=reply_addr,
+            ))
+            try:
+                resp = self._recv_pp_stage_reply(pull, rpc_timeout, "wait_pp_stage_load")
+            except TimeoutError:
+                if deadline - time.monotonic() > 0.2:
+                    logger.warning(
+                        "[FlexKV-PP] wait_pp_stage_load attempt=%d timed out for %s "
+                        "(pp_rank=%s), re-querying terminal status within remaining %.1fs budget",
+                        attempt, pending, self.rank_info.pp_rank,
+                        max(0.0, deadline - time.monotonic()),
+                    )
+                    continue
+                raise
+            if resp.error_msg:
+                raise RuntimeError(f"PP stage load wait failed: {resp.error_msg}")
+            statuses = resp.status or {}
+            next_pending = []
+            for tid in pending:
+                st = statuses.get(tid)
+                st_val = _status_value(st)
+                if st_val in terminal_statuses:
+                    collected[tid] = st
+                else:
+                    next_pending.append(tid)
+            pending = next_pending
+            if pending and deadline - time.monotonic() <= 0.0:
+                raise TimeoutError(
+                    f"PP stage load still non-terminal after {total_timeout:.1f}s for "
+                    f"stage_task_ids={pending} (pp_rank={self.rank_info.pp_rank})"
+                )
+        return collected
 
     def _cancel_pp_stage_load(self, task_id: int, reason: str = "") -> None:
         from flexkv.server.request import CancelPPStageLoadRequest
