@@ -3182,6 +3182,7 @@ class FlexKVConnector:
                     token_ids=np.asarray(token_ids, dtype=np.int64),
                     namespace=namespace,
                     swa_aware=self._swa_kv_pool is not None,
+                    mamba_aware=self.has_mamba,
                 )
                 # KVManager currently returns
                 # ``(task_id, actual_prefetch_tokens)`` even though older

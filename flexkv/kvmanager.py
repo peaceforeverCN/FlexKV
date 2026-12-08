@@ -504,7 +504,8 @@ class KVManager:
     def prefetch_async(self,
                        token_ids: np.ndarray,
                        namespace: Optional[List[str]] = None,
-                       swa_aware: bool = False) -> int:
+                       swa_aware: bool = False,
+                       mamba_aware: bool = False) -> int:
         """Launch prefetch; return the task_id.
 
         The prefetch is fire-and-forget at launch time. Callers poll progress
@@ -529,6 +530,7 @@ class KVManager:
                 dp_client_id=self.dp_client_id,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                mamba_aware=mamba_aware,
             )
         return task_id
 

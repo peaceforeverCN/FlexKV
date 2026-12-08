@@ -1295,6 +1295,7 @@ def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
             parent_task_id=42,
             pp_rank=0,
             slot_mapping=np.zeros(256, dtype=np.int64),
+            mamba_slot_mapping=np.array([0], dtype=np.int64),
         )
 
     # Only parent task (42) remains; the failed staging_task_id must NOT leak in engine.tasks
@@ -1303,3 +1304,256 @@ def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
     engine.cancel_pp_stage_load(42, pp_rank=1, reason="peer failed")
     assert parent.status == TaskStatus.FAILED
     assert parent.graph is None
+
+
+def test_configure_mamba_pool_allows_layerwise_mooncake_remote(monkeypatch):
+    """Mooncake L3 is prefetch-only (ignore_gpu=True), so it coexists with layerwise=True; non-Mooncake remote stays rejected."""
+    from flexkv.common.config import (
+        GLOBAL_CONFIG_FROM_ENV,
+        KVCacheLayoutType,
+        configure_mamba_pool,
+    )
+
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", True)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "cpu_layout_type", KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "remote_layout_type", KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
+    groups = [
+        LayerGroupSpec(
+            num_layers=8, num_kv_heads=1, head_size=128,
+            layer_indices=list(range(8)), dtype=torch.bfloat16,
+        )
+    ]
+
+    # Non-Mooncake remote + layerwise still rejected
+    m1 = ModelConfig(
+        num_layers=12, num_kv_heads=1, head_size=528, kv_dim=1,
+        dtype=torch.float8_e4m3fn, tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+    )
+    c1 = CacheConfig(enable_cpu=True, enable_remote=True, tokens_per_block=256, num_cpu_blocks=1000)
+    with pytest.raises(ValueError, match="Mamba layerwise remote restore is not supported"):
+        configure_mamba_pool(m1, c1, groups)
+
+    # Mooncake L3 + layerwise is allowed (L3 runs via ignore_gpu=True async prefetch)
+    m4 = ModelConfig(
+        num_layers=12, num_kv_heads=1, head_size=528, kv_dim=1,
+        dtype=torch.float8_e4m3fn, tp_size=2, pp_size=4, dp_size=1, nnodes=1,
+        layer_groups=[
+            LayerGroupSpec(
+                num_layers=4, num_kv_heads=1, head_size=528,
+                layer_indices=[8, 9, 10, 11], dtype=torch.float8_e4m3fn,
+            )
+        ],
+    )
+    c4 = CacheConfig(
+        enable_cpu=True, enable_remote=True, use_mooncake_store_backend=True,
+        mooncake_store_config_path="/tmp/dummy_mooncake.json",
+        tokens_per_block=256, num_cpu_blocks=1000,
+    )
+    c4._user_cpu_cache_gb = 10.0
+    configure_mamba_pool(m4, c4, groups, pp_stage_group_counts=[1, 0, 0, 0])
+    assert c4.mamba is not None and c4.mamba.enabled is True
+
+
+def test_mamba_async_prefetch_ignore_gpu_builds_remote2h_only_and_compute_get_skips_remote(monkeypatch):
+    """Compute GET (ignore_gpu=False) forces ignore_remote=True (0 Mooncake RPCs); async prefetch (ignore_gpu=True) builds REMOTE2H-only graph."""
+    from types import SimpleNamespace
+    from flexkv.cache.cache_engine import DEFAULT_CACHE_STRATEGY, resolve_get_cache_strategy
+    from flexkv.cache.mamba_cache_engine import MambaPlannerMixin
+    from flexkv.common.transfer import DeviceType
+    import flexkv.cache.mamba_cache_engine as mce_mod
+
+    calls = {"cpu": 0, "remote": 0}
+    cpu_hit = {"blocks": 372}
+    remote_hit = {"blocks": 391}
+
+    class _FakeNode:
+        mamba_host_slot = 5
+
+    class _FakeCPUEngine:
+        def match(self, seq):
+            calls["cpu"] += 1
+            b = cpu_hit["blocks"]
+            return SimpleNamespace(
+                mamba_hit_blocks=b,
+                num_matched_blocks=b,
+                physical_blocks=np.arange(b, dtype=np.int64),
+                last_mamba_node=_FakeNode() if b > 0 else None,
+            )
+
+    class _FakeRemoteEngine:
+        def match(self, seq):
+            calls["remote"] += 1
+            b = remote_hit["blocks"]
+            return SimpleNamespace(
+                mamba_hit_blocks=b,
+                num_matched_blocks=b,
+                physical_blocks=np.arange(b, dtype=np.int64),
+                last_mamba_node=None,
+            )
+
+    class _DummyCE(MambaPlannerMixin):
+        tokens_per_block = 256
+        use_mooncake_store_backend = True
+        def __init__(self):
+            self.cache_config = CacheConfig(enable_cpu=True, enable_remote=True, use_mooncake_store_backend=True,
+                                            mooncake_store_config_path="/tmp/dummy.json", tokens_per_block=256, num_cpu_blocks=16)
+            self.cpu_cache_engine = _FakeCPUEngine()
+            self.cache_engines = {DeviceType.REMOTE: _FakeRemoteEngine()}
+            self.cache_engines[DeviceType.REMOTE].mamba_enabled = True
+        def _mamba_sequence(self, req, end=None):
+            return SimpleNamespace(block_hashes=np.arange(400, dtype=np.int64))
+        def _mamba_reserve(self, resources, cpu_engine, seq, start, end, dp_client_id):
+            return {"pending": SimpleNamespace(physical_blocks=np.arange(end, dtype=np.int64)), "slot": 7}
+        def _mamba_full_op(self, graph, ttype, src, dst, dp_client_id, hashes=None):
+            op = TransferOp(
+                graph_id=graph.graph_id, transfer_type=ttype,
+                src_block_ids=src, dst_block_ids=dst,
+                dp_client_id=dp_client_id, pool_id=PoolId.FULL_KV,
+                mooncake_store_block_hashes=hashes,
+            )
+            graph.add_transfer_op(op)
+            return op.op_id
+        def _mamba_depend(self, graph, ops, deps):
+            pass
+
+    ce = _DummyCE()
+    monkeypatch.setattr(mce_mod._MambaPlanResources, "pin", lambda self, eng, node, state=False: None)
+    monkeypatch.setattr(mce_mod._MambaPlanResources, "finish", lambda self: None)
+    monkeypatch.setattr(mce_mod._MambaPlanResources, "callbacks", lambda self, g: {})
+    def _fake_build_get_chain(self_sc, graph, *a, **kw):
+        op = TransferOp(
+            graph_id=graph.graph_id, transfer_type=TransferType.H2D,
+            src_block_ids=np.array([5], dtype=np.int64),
+            dst_block_ids=np.array([-1], dtype=np.int64),
+            dp_client_id=0, pool_id=PoolId.MAMBA,
+        )
+        graph.add_transfer_op(op)
+        return op.op_id
+    monkeypatch.setattr(mce_mod.SWAOpConstructor, "build_get_chain", _fake_build_get_chain)
+
+    req = SimpleNamespace(
+        block_start_idx=0,
+        block_end_idx=391,
+        gpu_block_ids=np.arange(391, dtype=np.int64),
+    )
+
+    # 1) Compute GET (ignore_gpu=False) under Mooncake -> resolve_get_cache_strategy sets ignore_remote=True -> 0 remote RPCs!
+    compute_strat = resolve_get_cache_strategy(True, DEFAULT_CACHE_STRATEGY)
+    assert compute_strat.ignore_remote is True
+    g_comp, _, _, _, _ = ce._get_mamba(req, 391 * 256, dp_client_id=0, strategy=compute_strat)
+    assert calls["remote"] == 0
+    assert all(op.transfer_type != TransferType.REMOTE2H for op in g_comp._op_map.values())
+
+    # 2) Async Prefetch (ignore_gpu=True) -> queries Mooncake L3, builds REMOTE2H-only (FULL+MAMBA) graph with ZERO H2D ops!
+    import copy
+    pref_strat = copy.deepcopy(DEFAULT_CACHE_STRATEGY)
+    pref_strat.ignore_gpu = True
+    pref_strat = resolve_get_cache_strategy(True, pref_strat)
+    assert pref_strat.ignore_remote is False
+    cpu_hit["blocks"] = 0
+    req_no_gpu = SimpleNamespace(block_start_idx=0, block_end_idx=391, gpu_block_ids=np.empty(0, dtype=np.int64))
+    g_pref, _, _, _, _ = ce._get_mamba(req_no_gpu, 391 * 256, dp_client_id=0, strategy=pref_strat)
+    assert calls["remote"] == 1
+    non_virtual_types = {op.transfer_type for op in g_pref._op_map.values() if op.transfer_type != TransferType.VIRTUAL}
+    assert non_virtual_types == {TransferType.REMOTE2H}
+    pools = {op.pool_id for op in g_pref._op_map.values() if op.transfer_type == TransferType.REMOTE2H}
+    assert pools == {PoolId.FULL_KV, PoolId.MAMBA}
+
+
+def test_mamba_get_matches_full_kv_mooncake_split_for_both_layerwise_modes(monkeypatch):
+    """Under Mooncake, Mamba follows the same prefetch/compute split as Full KV regardless of layerwise=0/1:
+    Compute GET forces ignore_remote=True, async prefetch (ignore_gpu=True) keeps ignore_remote=False,
+    and launch_pp_stage_load(layerwise_transfer=True) still rejects REMOTE2H."""
+    import copy
+    import threading
+    from types import SimpleNamespace
+    from flexkv.cache.cache_engine import DEFAULT_CACHE_STRATEGY, GlobalCacheEngine
+    from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
+    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+
+    seen_strategies = []
+
+    class _FakeGlobalCE:
+        tokens_per_block = 256
+        use_mooncake_store_backend = True
+        _cache_tree_lock = threading.RLock()
+
+        def _prepare_request(self, token_ids, token_mask, slot_mapping, namespace,
+                             prepared_sequence, unbound_gpu_slots=False):
+            return SimpleNamespace(
+                block_start_idx=0, block_end_idx=1,
+                gpu_block_ids=np.array([0], dtype=np.int64),
+                sequence_meta=None,
+            )
+
+        def _require_mamba_transfer(self, strategy, swa_aware=False):
+            pass
+
+        def _get_mamba(self, req, token_count, dp_client_id, count_only=False, strategy=None):
+            seen_strategies.append(strategy)
+            return TransferOpGraph.create_empty_graph(), np.zeros(token_count, dtype=np.bool_), (lambda: None), {}, -1
+
+    fake = _FakeGlobalCE()
+    tokens = np.arange(256, dtype=np.int64)
+    slots = np.arange(256, dtype=np.int64)
+
+    # 1) Both layerwise=False and layerwise=True apply the same Mooncake compute/prefetch split as Full KV
+    for lw in (False, True):
+        monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", lw)
+        GlobalCacheEngine.get(fake, request_id=1, token_ids=tokens, token_mask=None,
+                              slot_mapping=slots, dp_client_id=0,
+                              temp_cache_strategy=copy.deepcopy(DEFAULT_CACHE_STRATEGY),
+                              mamba_aware=True)
+        assert seen_strategies[-1].ignore_remote is True
+
+        pref_strat = copy.deepcopy(DEFAULT_CACHE_STRATEGY)
+        pref_strat.ignore_gpu = True
+        GlobalCacheEngine.get(fake, request_id=2, token_ids=tokens, token_mask=None,
+                              slot_mapping=slots, dp_client_id=0,
+                              temp_cache_strategy=pref_strat,
+                              mamba_aware=True)
+        assert seen_strategies[-1].ignore_gpu is True
+        assert seen_strategies[-1].ignore_remote is False
+
+    # 2) Non-Mooncake remote backend keeps ignore_remote=False on Compute GET
+    fake.use_mooncake_store_backend = False
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", False)
+    GlobalCacheEngine.get(fake, request_id=3, token_ids=tokens, token_mask=None,
+                          slot_mapping=slots, dp_client_id=0,
+                          temp_cache_strategy=copy.deepcopy(DEFAULT_CACHE_STRATEGY),
+                          mamba_aware=True)
+    assert seen_strategies[-1].ignore_remote is False
+
+    # 3) launch_pp_stage_load(layerwise_transfer=True) still rejects REMOTE2H graphs
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", True)
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.model_config = ModelConfig(
+        num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,
+        tp_size=2, pp_size=2, dp_size=1, nnodes=1,
+    )
+    engine.cache_config = CacheConfig(enable_cpu=True, enable_remote=True, tokens_per_block=64, num_cpu_blocks=16)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    parent_graph = TransferOpGraph.create_empty_graph()
+    parent_graph.add_transfer_op(TransferOp(
+        graph_id=parent_graph.graph_id, transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([10], dtype=np.int64),
+        dp_client_id=0, pool_id=PoolId.FULL_KV,
+        mooncake_store_block_hashes=np.array([555], dtype=np.int64),
+    ))
+    engine.tasks[15] = KVTask(
+        task_id=15, task_type=TaskType.GET, task_end_op_id=-1,
+        task_end_op_finished=False, status=TaskStatus.UNREADY,
+        token_ids=np.zeros(64, dtype=np.int64),
+        slot_mapping=np.arange(64, dtype=np.int64),
+        token_mask=None, graph=parent_graph,
+        return_mask=np.ones(64, dtype=np.bool_),
+        callback=lambda: None, op_callback_dict={},
+    )
+    with pytest.raises(ValueError, match="Mamba layerwise remote restore is not supported"):
+        engine.launch_pp_stage_load(
+            15, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64),
+            mamba_slot_mapping=np.array([1]), layerwise_transfer=True, counter_id=0,
+        )

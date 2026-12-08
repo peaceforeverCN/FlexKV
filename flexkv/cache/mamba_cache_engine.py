@@ -241,7 +241,7 @@ class MambaPlannerMixin:
         if transfer and getattr(cfg, "enable_swa_transfer", False):
             raise NotImplementedError("Joint SWA+Mamba transfer is not implemented")
         if (transfer and GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
-                and cfg.enable_remote):
+                and cfg.enable_remote and not cfg.use_mooncake_store_backend):
             raise NotImplementedError("Mamba layerwise remote restore is not implemented")
 
     def _require_mamba_transfer(self, strategy, swa_aware=False):
@@ -251,8 +251,6 @@ class MambaPlannerMixin:
         if (not getattr(self.cache_config, "enable_mamba_transfer", False)
                 or not getattr(self.cpu_cache_engine, "mamba_enabled", False)):
             raise ValueError("Mamba-aware requests require enabled CPU Mamba transfer")
-        if strategy.ignore_gpu:
-            raise NotImplementedError("Mamba prefetch without GPU restore is not implemented")
 
     def _mamba_sequence(self, req, end=None):
         # Never min()/clamp a deeper checkpoint to a requested interior point.
@@ -334,6 +332,7 @@ class MambaPlannerMixin:
     def _get_mamba(self, req, token_count, dp_client_id, count_only=False,
                     strategy=None):
         from flexkv.cache.cache_engine import TransferPlanHandle
+        ignore_gpu = bool(getattr(strategy, "ignore_gpu", False))
         sequence = self._mamba_sequence(req)
         source = None
         for device, engine in self._mamba_tiers(strategy):
@@ -353,8 +352,11 @@ class MambaPlannerMixin:
         if source is None:
             return self._mamba_empty(token_count, count_only, get=True)
         device, engine, match, end, node, mooncake = source
+        if ignore_gpu and device == DeviceType.CPU:
+            # Already present at the deepest hit in CPU L2; nothing to prefetch.
+            return self._mamba_empty(token_count, count_only, get=True)
         count = end - req.block_start_idx
-        if len(req.gpu_block_ids) < count:
+        if not ignore_gpu and len(req.gpu_block_ids) < count:
             raise ValueError("Insufficient Full GPU mappings for Mamba restore")
         sequence = self._mamba_sequence(req, end)
         resources = _MambaPlanResources(self)
@@ -382,6 +384,31 @@ class MambaPlannerMixin:
                     graph, transfer, match.physical_blocks[:end], blocks, dp_client_id,
                     hashes=sequence.block_hashes[:end] if mooncake else None)
                 remote_slot = np.array([0 if mooncake else node.mamba_host_slot], dtype=np.int64)
+                if ignore_gpu:
+                    state_op = TransferOp(
+                        graph_id=graph.graph_id,
+                        transfer_type=transfer,
+                        src_block_ids=remote_slot,
+                        dst_block_ids=np.array([slot], dtype=np.int64),
+                        dp_client_id=dp_client_id,
+                        pool_id=PoolId.MAMBA,
+                        mooncake_store_block_hashes=(
+                            np.asarray(sequence.block_hashes[end - 1:end], dtype=np.int64)
+                            if mooncake else None
+                        ),
+                    )
+                    graph.add_transfer_op(state_op)
+                    state_read = state_op.op_id
+                    reads = [full_read, state_read]
+                    stage["writers"] = set(reads)
+                    graph, end_id = add_virtual_op_for_multiple_finished_ops(
+                        graph, reads, dp_client_id)
+                    callbacks = resources.callbacks(graph)
+                    handle = TransferPlanHandle(resources.finish, resources.finish)
+                    mask = self._mamba_mask(token_count,
+                                            req.block_start_idx * self.tokens_per_block,
+                                            end * self.tokens_per_block, count_only)
+                    return graph, mask, handle, callbacks, end_id
                 before = set(graph._op_map)
                 state_id = sidecar.build_get_chain(
                     graph, np.array([-1], dtype=np.int64),
