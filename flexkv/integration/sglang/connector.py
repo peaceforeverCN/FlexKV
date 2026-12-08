@@ -636,10 +636,13 @@ class FlexKVConnector:
         )
         self.layer_done_counter: Optional[FlexKVLayerDoneCounter] = None
         if self.enable_layerwise:
-            lw_num_counters = None
+            # FlexKVLayerDoneCounter defaults to 3 slots; pp>1 needs a larger
+            # pipeline depth. Never pass None — that overrides the default.
+            env_nc = int(os.environ.get("FLEXKV_LAYERWISE_NUM_COUNTERS", "0") or 0)
             if int(self.model_config.pp_size) > 1:
-                env_nc = int(os.environ.get("FLEXKV_LAYERWISE_NUM_COUNTERS", "0") or 0)
                 lw_num_counters = max(env_nc, 16, 4 * int(self.model_config.pp_size))
+            else:
+                lw_num_counters = env_nc if env_nc > 0 else 3
             self.layer_done_counter = FlexKVLayerDoneCounter(
                 self.rank_info.num_layers_per_pp_stage,
                 num_counters=lw_num_counters,
