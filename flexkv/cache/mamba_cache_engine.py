@@ -251,9 +251,7 @@ class MambaPlannerMixin:
         if (not getattr(self.cache_config, "enable_mamba_transfer", False)
                 or not getattr(self.cpu_cache_engine, "mamba_enabled", False)):
             raise ValueError("Mamba-aware requests require enabled CPU Mamba transfer")
-        if strategy.ignore_gpu and not (
-                is_get and GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
-                and self.use_mooncake_store_backend):
+        if strategy.ignore_gpu and not (is_get and self.use_mooncake_store_backend):
             raise NotImplementedError("Mamba prefetch without GPU restore is not implemented")
 
     def _mamba_sequence(self, req, end=None):

@@ -59,6 +59,13 @@ def tier_planner(ssd=True, remote=True, mooncake=False, slots=4, blocks=32):
     return value
 
 
+def prefetch(value, tokens, namespace=None):
+    tokens = np.asarray(tokens, dtype=np.int64)
+    strategy = ENV["CacheStrategy"](ignore_gpu=True)
+    return value.get(1, tokens, None, np.zeros_like(tokens), 0, strategy,
+                     namespace=namespace, mamba_aware=True)
+
+
 def select(plan, direction=None, pool=None):
     return [op for op in plan[0]._op_map.values()
             if op.transfer_type != T.VIRTUAL
@@ -237,10 +244,10 @@ class MambaL3PlannerTests(unittest.TestCase):
             self.assertEqual((match.num_matched_blocks, match.mamba_hit_blocks), (4, 4))
         self.assert_balanced(value)
 
-    def test_cold_ssd_pcfs_and_mooncake_restore_full_and_state(self):
-        for device, mooncake in ((D.SSD, False), (D.REMOTE, False), (D.REMOTE, True)):
-            with self.subTest(device=device, mooncake=mooncake):
-                value = tier_planner(ssd=device == D.SSD, remote=device == D.REMOTE, mooncake=mooncake)
+    def test_cold_ssd_and_pcfs_restore_full_and_state(self):
+        for device in (D.SSD, D.REMOTE):
+            with self.subTest(device=device):
+                value = tier_planner(ssd=device == D.SSD, remote=device == D.REMOTE)
                 source = value.cache_engines[device]
                 seed(source, range(8))
                 plan = get(value, range(8), begin=2, end=8)
@@ -294,35 +301,6 @@ class MambaL3PlannerTests(unittest.TestCase):
             put(value, range(8), end=5)
         self.assert_balanced(value)
 
-    def test_get_failures_abort_partial_and_missing_mooncake_result(self):
-        for direction in (T.REMOTE2H, T.H2D):
-            for pool in (P.FULL_KV, P.MAMBA):
-                value = tier_planner(ssd=False, mooncake=True)
-                seed(value.remote_cache_engine, range(8))
-                plan = get(value, range(8))
-                failed = select(plan, direction, pool)[0]
-                execute(plan, fail={failed.op_id})
-                expected = 4 if direction == T.H2D else 0
-                self.assertEqual(value.cpu_cache_engine.match(seq(range(8))).mamba_hit_blocks, expected)
-                self.assert_balanced(value)
-        for results in ((True, False, True, True), (), None):
-            value = tier_planner(ssd=False, mooncake=True)
-            seed(value.remote_cache_engine, range(8))
-            plan = get(value, range(8))
-            for op in select(plan):
-                if op.transfer_type == T.REMOTE2H and op.pool_id == P.FULL_KV:
-                    message = types.SimpleNamespace(failed=False, block_results=results)
-                    if results == ():
-                        with self.assertRaisesRegex(ValueError, "incomplete result"):
-                            plan[3][op.op_id](message)
-                    else:
-                        plan[3][op.op_id](message)
-                else:
-                    notify(plan, op)
-            plan[2]()
-            self.assertTrue(value.cpu_cache_engine.index.is_empty())
-            self.assert_balanced(value)
-
     def test_mooncake_put_keys_and_full_before_checkpoint_publication(self):
         value = tier_planner(mooncake=True)
         plan = put(value, range(8), namespace=["tenant"])
@@ -336,10 +314,10 @@ class MambaL3PlannerTests(unittest.TestCase):
         execute(plan, mooncake=value.remote_cache_engine)
         value.cpu_cache_engine.reset()
         value.ssd_cache_engine.reset()
-        plan = get(value, range(8), namespace=["tenant"])
+        plan = prefetch(value, range(8), namespace=["tenant"])
         state = select(plan, T.REMOTE2H, P.MAMBA)[0]
         np.testing.assert_array_equal(state.mooncake_store_block_hashes, expected[-1:])
-        self.assertEqual(get(value, range(8), namespace=["other"])[1].sum(), 0)
+        self.assertEqual(prefetch(value, range(8), namespace=["other"])[1].sum(), 0)
         execute(plan)
         self.assert_balanced(value)
 
@@ -456,56 +434,77 @@ class MambaL3PlannerTests(unittest.TestCase):
             value.get(1, tokens, None, tokens, 0, strategy, mamba_aware=True)
         self.assert_balanced(value)
 
-    def test_mooncake_without_layerwise_keeps_gpu_restore(self):
-        value = tier_planner(ssd=False, mooncake=True)
+    def test_mooncake_prefetch_then_compute_get_in_both_layerwise_modes(self):
         tokens = np.arange(8, dtype=np.int64)
-        seed(value.remote_cache_engine, tokens)
-        with patch.object(ENV["GLOBAL_CONFIG_FROM_ENV"], "enable_layerwise_transfer", False):
-            gpu_restore = get(value, tokens)
-            self.assertCountEqual([op.pool_id for op in select(gpu_restore, T.REMOTE2H)], [P.FULL_KV, P.MAMBA])
-            self.assertCountEqual([op.pool_id for op in select(gpu_restore, T.H2D)], [P.FULL_KV, P.MAMBA])
-            gpu_restore[2].abort()
-            with self.assertRaisesRegex(NotImplementedError, "without GPU restore"):
-                value.get(1, tokens, None, tokens, 0, ENV["CacheStrategy"](ignore_gpu=True),
-                          mamba_aware=True)
-        self.assert_balanced(value)
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise), patch.object(
+                    ENV["GLOBAL_CONFIG_FROM_ENV"], "enable_layerwise_transfer", layerwise):
+                value = tier_planner(ssd=False, mooncake=True)
+                remote = value.remote_cache_engine
+                seed(remote, tokens)
+                with patch.object(remote, "match", wraps=remote.match) as probe:
+                    self.assertFalse(select(get(value, tokens)))
+                    probe.assert_not_called()
 
-    def test_layerwise_mooncake_prefetch_completes_both_pools_before_reporting(self):
+                    plan = prefetch(value, tokens)
+                    probe.assert_called_once()
+                    ops = select(plan)
+                    self.assertEqual([op.transfer_type for op in ops], [T.REMOTE2H] * 2)
+                    self.assertCountEqual([op.pool_id for op in ops], [P.FULL_KV, P.MAMBA])
+                    notify(plan, ops[0])
+                    self.assertFalse(select(get(value, tokens)))
+                    notify(plan, ops[1])
+                    plan[2]()
+                    self.assertEqual(plan[1].sum(), len(tokens))
+
+                    restore = get(value, tokens)
+                    self.assertEqual(restore[1].sum(), len(tokens))
+                    ops = select(restore)
+                    self.assertEqual([op.transfer_type for op in ops], [T.H2D] * 2)
+                    self.assertCountEqual([op.pool_id for op in ops], [P.FULL_KV, P.MAMBA])
+                    probe.assert_called_once()
+                    execute(restore)
+                self.assert_balanced(value)
+
+    def test_mooncake_prefetch_task_requires_both_pools(self):
         _load("flexkv/common/transfer.py", ENV, {"invoke_op_callback"})
         tokens = np.arange(8, dtype=np.int64)
+        outcomes = [(None, None)] + [
+            (pool, failure) for pool in (P.FULL_KV, P.MAMBA) for failure in (None, (), "partial")
+        ]
         for state_first in (True, False):
-            for failed_pool in (None, P.FULL_KV, P.MAMBA):
-                with self.subTest(state_first=state_first, failed_pool=failed_pool), patch.object(
-                        ENV["GLOBAL_CONFIG_FROM_ENV"], "enable_layerwise_transfer", True):
+            for failed_pool, failure in outcomes:
+                with self.subTest(state_first=state_first, failed_pool=failed_pool, failure=failure):
                     value = tier_planner(ssd=False, mooncake=True)
                     seed(value.remote_cache_engine, tokens)
-                    self.assertFalse(select(get(value, tokens)))
                     engine = cpu_spec.MambaTaskIntegrationTests.task_engine(value)
                     engine._gen_prefetch_key = lambda tokens, namespace: 1
                     engine._runtime = object()
                     engine.shutdown = lambda: None
                     engine.create_prefetch_task(1, tokens, dp_client_id=0, mamba_aware=True)
                     task = engine.tasks[1]
-                    ops = [op for op in task.graph._op_map.values() if op.transfer_type != T.VIRTUAL]
-                    self.assertEqual([op.transfer_type for op in ops], [T.REMOTE2H] * 2)
-                    self.assertCountEqual([op.pool_id for op in ops], [P.FULL_KV, P.MAMBA])
+                    by_pool = {
+                        op.pool_id: op for op in task.graph._op_map.values()
+                        if op.transfer_type == T.REMOTE2H
+                    }
+                    order = (P.MAMBA, P.FULL_KV) if state_first else (P.FULL_KV, P.MAMBA)
                     completions = []
-                    by_pool = {op.pool_id: op for op in ops}
-                    for pool in ((P.MAMBA, P.FULL_KV) if state_first else (P.FULL_KV, P.MAMBA)):
+                    for pool in order:
                         op = by_pool[pool]
-                        results = [True] * len(op.src_block_ids)
-                        if op.pool_id == failed_pool:
-                            results[-1] = False
+                        results = (True,) * len(op.src_block_ids)
+                        if pool == failed_pool:
+                            results = results[:-1] + (False,) if failure == "partial" else failure
                         completions.append(ENV["CompletedOp"](
                             graph_id=task.graph.graph_id, op_id=op.op_id,
-                            transfer_type=T.REMOTE2H.value, block_results=tuple(results)))
+                            transfer_type=T.REMOTE2H.value, block_results=results))
                     completions.append(ENV["CompletedOp"](graph_id=task.graph.graph_id, op_id=-1))
                     engine._get_completed_ops = lambda timeout: completions
                     with patch.dict(ENV, get_global_collector=lambda: None):
                         ENV["KVTaskEngine"]._update_tasks(engine)
                     expected = len(tokens) if failed_pool is None else 0
                     self.assertEqual(task.return_mask.sum(), expected)
-                    self.assertEqual(task.status, ENV["TaskStatus"].COMPLETED if expected else ENV["TaskStatus"].FAILED)
+                    status = ENV["TaskStatus"].COMPLETED if expected else ENV["TaskStatus"].FAILED
+                    self.assertEqual(task.status, status)
                     self.assertEqual(value.cpu_cache_engine.match(seq(tokens)).mamba_hit_blocks * TPB, expected)
                     self.assert_balanced(value)
 
@@ -558,42 +557,6 @@ class MambaL3PlannerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "last tier graph failure"):
                 put(value, range(8))
         self.assert_balanced(value)
-
-    def test_production_task_does_not_report_failed_mooncake_restore_as_hit(self):
-        _load("flexkv/common/transfer.py", ENV, {"invoke_op_callback"})
-        ENV["get_global_collector"] = lambda: None
-        for pool in (P.FULL_KV, P.MAMBA):
-            for bad_result in (None, (), "partial"):
-                value = tier_planner(ssd=False, mooncake=True)
-                seed(value.remote_cache_engine, range(8))
-                engine = cpu_spec.MambaTaskIntegrationTests.task_engine(value)
-                engine.shutdown = lambda: None  # No runtime thread was started.
-                task_id, count = engine.get_match(np.arange(8, dtype=np.int64),
-                                                  count_only=True, mamba_aware=True)
-                self.assertEqual(count, 8)
-                task = engine.tasks[task_id]
-                task.status = ENV["TaskStatus"].RUNNING
-                engine._poll_prefetch_jobs = lambda: None
-                engine._runtime = object()
-                completions = []
-                for op in task.graph._op_map.values():
-                    results = None
-                    if op.transfer_type == T.REMOTE2H:
-                        results = (True,) * len(op.src_block_ids)
-                        if op.pool_id == pool:
-                            results = ((False,) + results[1:] if bad_result == "partial"
-                                       else bad_result)
-                    completions.append(ENV["CompletedOp"](
-                        graph_id=task.graph.graph_id, op_id=op.op_id,
-                        transfer_type=op.transfer_type.value, block_results=results))
-                engine._get_completed_ops = lambda timeout: completions
-                ENV["KVTaskEngine"]._update_tasks(engine)
-                self.assertTrue(task.transfer_failed)
-                self.assertTrue(task.task_end_op_finished)
-                self.assertFalse(engine.check_completed(task_id))
-                task.callback.abort()  # Simulate failed graph drain.
-                self.assertTrue(value.cpu_cache_engine.index.is_empty())
-                self.assert_balanced(value)
 
     def test_random_multitier_inflight_pressure(self):
         value = tier_planner(slots=4, blocks=20)

@@ -136,6 +136,7 @@ def planner(slots=4, blocks=32):
     value.cache_engines = {ENV["DeviceType"].CPU: engine}
     value._cache_tree_lock = threading.RLock()
     value.tokens_per_block = TPB
+    value.use_mooncake_store_backend = False
     value._metrics_collector = None
     value.index_accel = False
     value.ssd_cache_engine = value.remote_cache_engine = None

@@ -1709,8 +1709,8 @@ def update_default_config_from_user_config(rank_info: RankInfo,
 
     if cache_config.use_mooncake_store_backend:
         flexkv_logger.info(
-            "Mooncake store: non-Mamba Full/SWA REMOTE2H is prefetch-only; "
-            "non-Mamba compute GET will force ignore_remote"
+            "Mooncake store: Full KV and sidecar REMOTE2H is prefetch-only; "
+            "compute GET will force ignore_remote"
         )
 
     if cache_config.num_ssd_blocks % len(cache_config.ssd_cache_dir) != 0:

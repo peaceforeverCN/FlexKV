@@ -1312,9 +1312,8 @@ class GlobalCacheEngine(MambaPlannerMixin):
                     start, end = begin // self.tokens_per_block, stop // self.tokens_per_block
                     req = RequestWindow(start, end, req.gpu_block_ids[:end - start],
                                         req.sequence_meta)
-            if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
-                temp_cache_strategy = resolve_get_cache_strategy(
-                    self.use_mooncake_store_backend, temp_cache_strategy)
+            temp_cache_strategy = resolve_get_cache_strategy(
+                self.use_mooncake_store_backend, temp_cache_strategy)
             return self._get_mamba(req, len(token_ids), dp_client_id, count_only,
                                    strategy=temp_cache_strategy)
         if req.block_end_idx == 0:

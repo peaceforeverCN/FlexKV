@@ -150,7 +150,8 @@ def _connector(manager, *, leader=True, scatter=None):
 
 
 @pytest.mark.parametrize("queued", [False, True])
-@pytest.mark.parametrize("layerwise,mooncake", [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("layerwise", [False, True])
+@pytest.mark.parametrize("mooncake", [False, True])
 def test_mamba_prefetch_routing(queued, layerwise, mooncake):
     manager = _Manager(chunked=False)
     connector = _connector(manager)
@@ -167,7 +168,7 @@ def test_mamba_prefetch_routing(queued, layerwise, mooncake):
     call = manager.prefetch_control_async.call_args if queued else manager.prefetch_async.call_args
     if queued:
         assert call.args == ("legacy_start",)
-    assert call.kwargs.get("mamba_aware", False) == (layerwise and mooncake)
+    assert call.kwargs.get("mamba_aware", False) is mooncake
 
 
 def _prepare(connector, rid="r", *, tokens=None, namespace=None):

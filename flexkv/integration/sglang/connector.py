@@ -3157,8 +3157,7 @@ class FlexKVConnector:
 
     @property
     def _mamba_l3_prefetch(self) -> bool:
-        return (self.has_mamba and self.enable_layerwise
-                and self.cache_config.use_mooncake_store_backend)
+        return self.has_mamba and self.cache_config.use_mooncake_store_backend
 
     def prefetch_async(
         self,

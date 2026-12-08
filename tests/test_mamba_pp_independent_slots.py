@@ -1355,70 +1355,11 @@ def test_configure_mamba_pool_allows_layerwise_mooncake_remote(monkeypatch):
     assert c4.mamba is not None and c4.mamba.enabled is True
 
 
-def test_mamba_get_layerwise_disabled_preserves_original_strategy(monkeypatch):
-    """When enable_layerwise_transfer=False, Mamba GET must not rewrite temp_cache_strategy (100% parity with original path);
-    when enable_layerwise_transfer=True, Compute GET forces ignore_remote=True and launch_pp_stage_load rejects REMOTE2H."""
-    import copy
-    import threading
-    from types import SimpleNamespace
-    from flexkv.cache.cache_engine import DEFAULT_CACHE_STRATEGY, GlobalCacheEngine
+def test_layerwise_pp_stage_load_rejects_remote2h(monkeypatch):
     from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
     from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
 
-    seen_strategies = []
-
-    class _FakeGlobalCE:
-        tokens_per_block = 256
-        use_mooncake_store_backend = True
-        _cache_tree_lock = threading.RLock()
-
-        def _prepare_request(self, token_ids, token_mask, slot_mapping, namespace,
-                             prepared_sequence, unbound_gpu_slots=False):
-            return SimpleNamespace(
-                block_start_idx=0, block_end_idx=1,
-                gpu_block_ids=np.array([0], dtype=np.int64),
-                sequence_meta=None,
-            )
-
-        def _require_mamba_transfer(self, strategy, swa_aware=False, *, is_get=False):
-            pass
-
-        def _get_mamba(self, req, token_count, dp_client_id, count_only=False, strategy=None):
-            seen_strategies.append(strategy)
-            return TransferOpGraph.create_empty_graph(), np.zeros(token_count, dtype=np.bool_), (lambda: None), {}, -1
-
-    fake = _FakeGlobalCE()
-    tokens = np.arange(256, dtype=np.int64)
-    slots = np.arange(256, dtype=np.int64)
-
-    # 1) Layerwise OFF -> strategy passed through untouched (ignore_remote stays False)
-    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", False)
-    strategy = copy.deepcopy(DEFAULT_CACHE_STRATEGY)
-    GlobalCacheEngine.get(fake, request_id=1, token_ids=tokens, token_mask=None,
-                          slot_mapping=slots, dp_client_id=0,
-                          temp_cache_strategy=strategy, mamba_aware=True)
-    assert seen_strategies[-1] is strategy
-    assert strategy.ignore_remote is False
-
-    # 2) Layerwise ON -> Compute GET forces ignore_remote=True under Mooncake
     monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", True)
-    GlobalCacheEngine.get(fake, request_id=2, token_ids=tokens, token_mask=None,
-                          slot_mapping=slots, dp_client_id=0,
-                          temp_cache_strategy=copy.deepcopy(DEFAULT_CACHE_STRATEGY),
-                          mamba_aware=True)
-    assert seen_strategies[-1].ignore_remote is True
-
-    # 3) Layerwise ON -> Prefetch (ignore_gpu=True) keeps ignore_remote=False
-    pref_strat = copy.deepcopy(DEFAULT_CACHE_STRATEGY)
-    pref_strat.ignore_gpu = True
-    GlobalCacheEngine.get(fake, request_id=3, token_ids=tokens, token_mask=None,
-                          slot_mapping=slots, dp_client_id=0,
-                          temp_cache_strategy=pref_strat,
-                          mamba_aware=True)
-    assert seen_strategies[-1].ignore_gpu is True
-    assert seen_strategies[-1].ignore_remote is False
-
-    # 4) launch_pp_stage_load(layerwise_transfer=True) still rejects REMOTE2H graphs
     engine = KVTaskEngine.__new__(KVTaskEngine)
     engine.model_config = ModelConfig(
         num_layers=45, num_kv_heads=1, head_size=528, kv_dim=1, dtype=torch.float8_e4m3fn,

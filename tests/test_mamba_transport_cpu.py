@@ -276,14 +276,14 @@ class MambaUserConfigTests(unittest.TestCase):
         E["configure_mamba_pool"](m, c, groups)
         self.assertGreater(c.mamba.num_remote_slots, 0)
 
-    def test_mooncake_log_limits_prefetch_only_rule_to_non_mamba(self):
+    def test_mooncake_log_includes_sidecars_in_prefetch_only_rule(self):
         env, m, c, groups, _, _ = self.from_json(dict(cpu_cache_gb=1 / 1024,
             mamba={}, use_mooncake_store_backend=True, mooncake_store_config_path="store.json"))
         E["configure_mamba_pool"](m, c, groups)
         messages = [call.args[0] for call in env["flexkv_logger"].info.call_args_list]
         message = next(msg for msg in messages if msg.startswith("Mooncake store:"))
-        self.assertIn("non-Mamba Full/SWA REMOTE2H", message)
-        self.assertIn("non-Mamba compute GET", message)
+        self.assertIn("Full KV and sidecar REMOTE2H is prefetch-only", message)
+        self.assertIn("compute GET will force ignore_remote", message)
         self.assertEqual(c.mamba.num_remote_slots, 0)
 
 
