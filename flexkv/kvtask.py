@@ -2456,6 +2456,7 @@ class KVTaskEngine(KVTaskManager):
                     transfer_handle.submit_batch([staging_graph])
             except Exception as exc:
                 self.graph_to_task.pop(staging_graph.graph_id, None)
+                self.tasks.pop(staging_task_id, None)
                 staging_task.status = TaskStatus.FAILED
                 staging_task.transfer_failed = True
                 staging_task.request_returned = True

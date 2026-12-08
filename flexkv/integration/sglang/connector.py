@@ -947,74 +947,80 @@ class FlexKVConnector:
             tids_np = np.asarray(token_ids, dtype=np.int64)
             mask_np = self._as_numpy_mask(token_mask)
             arrival = self._pop_arrival_lookup(rid)
-            try:
-                prepared = getattr(self, "_prepared_lookups", {}).get(rid)
-                active = getattr(self, "_prefetch_sessions", {}).get(rid)
-                if active is not None:
-                    self._harvest_prefetch_admission(active)
-                    prefix = active.get("prepared_prefix") or self._prepared_prefix_for(rid)
-                    kwargs = dict(token_ids=tids_np, token_mask=mask_np, namespace=namespace,
-                                  swa_aware=self._swa_kv_pool is not None)
-                    if self.has_mamba:
-                        kwargs["mamba_aware"] = True
-                    if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0":
-                        kwargs["count_only"] = True
-                    if prefix is not None:
-                        kwargs["prepared_prefix"] = prefix
-                    atomic_get = getattr(self.kv_manager, "get_match_with_prefetch", None)
-                    if (getattr(self, "_chunked_prefetch", False)
-                            and active.get("handle") is not None and callable(atomic_get)):
-                        task_id, mask, spans = atomic_get(handle=active["handle"], **kwargs)
-                        res = task_id, mask
-                    else:
-                        res = self.kv_manager.get_match(
-                            cpu_only=getattr(self, "_chunked_prefetch", False), **kwargs,
-                        )
-                        spans = ()
-                    settlement = (active["ticket"], tuple(spans))
-                elif prepared is not None and self._lookup_identity_matches(
-                    prepared, tids_np, mask_np, namespace,
-                ):
-                    # Consume the speculative match here, waiting only if it
-                    # has not finished. It must not add an admission gate that
-                    # leaves a runnable prefill batch underfilled.
-                    try:
-                        res = prepared.future.result(timeout=_ARRIVAL_LOOKUP_WAIT_S)
-                    except Exception:
-                        # A late GET may still hold CPU blocks: retire it
-                        # together with its prefetch lease, never drop it.
-                        self._release_prefetch_result(rid)
-                        raise
-                    self._prepared_lookups.pop(rid, None)
-                elif arrival is not None and self._lookup_identity_matches(
-                    arrival, tids_np, mask_np, namespace,
-                ):
-                    # Same query as a synchronous GET now: L1 prefix unchanged
-                    # and no overlapping store could commit since issue.
-                    lookup, arrival = arrival, None
-                    try:
-                        res = lookup.future.result(timeout=_ARRIVAL_LOOKUP_WAIT_S)
-                    except Exception:
-                        self._retire_arrival_lookup(lookup)
-                        raise
-                else:
-                    query_prefix = self._prepared_prefix_for(rid)
-                    if query_prefix is None and prepared is not None:
-                        query_prefix = prepared.prepared_prefix
-                    # A DSv4 prefix must own its SWA/compress-state sidecars.
-                    res = self.kv_manager.get_match(
-                        token_ids=tids_np,
-                        token_mask=mask_np,
-                        cpu_only=getattr(self, "_chunked_prefetch", False),
-                        swa_aware=self._swa_kv_pool is not None,
-                        namespace=namespace,
-                        **({"mamba_aware": True} if self.has_mamba else {}),
-                        **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
-                        **({"prepared_prefix": query_prefix} if query_prefix is not None else {}),
-                    )
-            except Exception as exc:  # noqa: BLE001
-                lookup_error = exc
+            if not mask_np.any():
+                # All tokens are already on GPU on the leader; skip querying
+                # FlexKV but still run the LOOKUP scatter below so PP/TP peers
+                # stay in lockstep on the collective channel.
                 res = None
+            else:
+                try:
+                    prepared = getattr(self, "_prepared_lookups", {}).get(rid)
+                    active = getattr(self, "_prefetch_sessions", {}).get(rid)
+                    if active is not None:
+                        self._harvest_prefetch_admission(active)
+                        prefix = active.get("prepared_prefix") or self._prepared_prefix_for(rid)
+                        kwargs = dict(token_ids=tids_np, token_mask=mask_np, namespace=namespace,
+                                      swa_aware=self._swa_kv_pool is not None)
+                        if self.has_mamba:
+                            kwargs["mamba_aware"] = True
+                        if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0":
+                            kwargs["count_only"] = True
+                        if prefix is not None:
+                            kwargs["prepared_prefix"] = prefix
+                        atomic_get = getattr(self.kv_manager, "get_match_with_prefetch", None)
+                        if (getattr(self, "_chunked_prefetch", False)
+                                and active.get("handle") is not None and callable(atomic_get)):
+                            task_id, mask, spans = atomic_get(handle=active["handle"], **kwargs)
+                            res = task_id, mask
+                        else:
+                            res = self.kv_manager.get_match(
+                                cpu_only=getattr(self, "_chunked_prefetch", False), **kwargs,
+                            )
+                            spans = ()
+                        settlement = (active["ticket"], tuple(spans))
+                    elif prepared is not None and self._lookup_identity_matches(
+                        prepared, tids_np, mask_np, namespace,
+                    ):
+                        # Consume the speculative match here, waiting only if it
+                        # has not finished. It must not add an admission gate that
+                        # leaves a runnable prefill batch underfilled.
+                        try:
+                            res = prepared.future.result(timeout=_ARRIVAL_LOOKUP_WAIT_S)
+                        except Exception:
+                            # A late GET may still hold CPU blocks: retire it
+                            # together with its prefetch lease, never drop it.
+                            self._release_prefetch_result(rid)
+                            raise
+                        self._prepared_lookups.pop(rid, None)
+                    elif arrival is not None and self._lookup_identity_matches(
+                        arrival, tids_np, mask_np, namespace,
+                    ):
+                        # Same query as a synchronous GET now: L1 prefix unchanged
+                        # and no overlapping store could commit since issue.
+                        lookup, arrival = arrival, None
+                        try:
+                            res = lookup.future.result(timeout=_ARRIVAL_LOOKUP_WAIT_S)
+                        except Exception:
+                            self._retire_arrival_lookup(lookup)
+                            raise
+                    else:
+                        query_prefix = self._prepared_prefix_for(rid)
+                        if query_prefix is None and prepared is not None:
+                            query_prefix = prepared.prepared_prefix
+                        # A DSv4 prefix must own its SWA/compress-state sidecars.
+                        res = self.kv_manager.get_match(
+                            token_ids=tids_np,
+                            token_mask=mask_np,
+                            cpu_only=getattr(self, "_chunked_prefetch", False),
+                            swa_aware=self._swa_kv_pool is not None,
+                            namespace=namespace,
+                            **({"mamba_aware": True} if self.has_mamba else {}),
+                            **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
+                            **({"prepared_prefix": query_prefix} if query_prefix is not None else {}),
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    lookup_error = exc
+                    res = None
             if arrival is not None:
                 # Superseded (identity changed or a prepared lookup won).
                 self._retire_arrival_lookup(arrival)
@@ -2380,7 +2386,13 @@ class FlexKVConnector:
             # An empty leader queue makes the MIN below necessarily 0. Every
             # rank decides from the same scattered payload, so the collective
             # sequence stays aligned while idle ticks skip a redundant reduce.
-            if require_all_ranks and payload:
+            # Under PP, stages advance staggered in pipeline order and cannot
+            # run a bidirectional PP all_reduce here; truncating locally with
+            # skip_pp=True would let PP0 enter STORE_START while a slower PP
+            # stage skips it and strands the collective. Keep the leader's
+            # scattered payload intact under PP so downstream stages wait on
+            # their local copy events and enter STORE_START in lockstep.
+            if require_all_ranks and payload and not getattr(self._sync_ctx, "is_pp_active", False):
                 common = 0
                 for local, leader in zip(ready_rids, payload):
                     if local != leader:

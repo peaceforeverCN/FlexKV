@@ -1110,3 +1110,158 @@ def test_mooncake_store_backend_and_cache_engine_wire_layout_version():
     ce.total_layers = cfg.mooncake_store_total_layers
     ce.layout_version = cfg.mooncake_store_layout_version
     assert ce._build_pool_key("777", PoolKind.MAMBA) == keys[0]
+
+
+def test_sync_ready_store_rids_pp_preserves_leader_payload_when_follower_delayed():
+    """Under PP, a slower stage must not locally truncate the leader's STORE_READY payload."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    class _FakeSyncCtx:
+        def __init__(self, *, is_pp_active: bool, is_leader: bool):
+            self.is_sync_leader = is_leader
+            self.needs_sync = True
+            self.needs_sync_without_pp = False
+            self.is_pp_active = is_pp_active
+
+        def scatter(self, payload, channel=None):
+            return ["req-A"]
+
+    # PP follower with delayed local ready_rids=[] must still get leader's ["req-A"].
+    conn_pp = FlexKVConnector.__new__(FlexKVConnector)
+    conn_pp._sync_ctx = _FakeSyncCtx(is_pp_active=True, is_leader=False)
+    assert conn_pp.sync_ready_store_rids([], require_all_ranks=True) == ["req-A"]
+
+    # Non-PP follower with local ready_rids=[] still truncates to common prefix [].
+    conn_tp = FlexKVConnector.__new__(FlexKVConnector)
+    conn_tp._sync_ctx = _FakeSyncCtx(is_pp_active=False, is_leader=False)
+    assert conn_tp.sync_ready_store_rids([], require_all_ranks=True) == []
+
+
+def test_lookup_kv_all_false_mask_skips_get_match_but_scatters_lookup():
+    """When leader has a full L1 hit (all-False mask), lookup_kv skips get_match but still scatters."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    calls = {"get_match": 0, "scatter": []}
+
+    class _FakeSyncCtx:
+        is_sync_leader = True
+        needs_sync = True
+        is_pp_active = True
+        _lookup_channel = None
+
+        def scatter(self, payload, channel=None, **kwargs):
+            calls["scatter"].append((payload, channel))
+            return payload
+
+    class _FakeKVManager:
+        def get_match(self, **kwargs):
+            calls["get_match"] += 1
+            return (1, 256)
+
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn._sync_ctx = _FakeSyncCtx()
+    conn.kv_manager = _FakeKVManager()
+    conn.page_size = 256
+    conn._swa_kv_pool = None
+    conn._pending_lookups = {}
+    conn._pending_lookup_contexts = {}
+    conn._new_op_context = lambda *a, **kw: SimpleNamespace()
+    conn._log_cache_op = lambda *a, **kw: None
+    conn._pop_arrival_lookup = lambda rid: None
+    conn._release_prefetch_result = lambda rid: None
+
+    token_ids = [1] * 512
+    token_mask = torch.zeros(512, dtype=torch.bool)  # all-False: full L1 hit
+    task_id, hit_len = conn.lookup_kv(token_ids, token_mask, rid="req-full-l1")
+
+    assert task_id == -1
+    assert hit_len == 0
+    assert calls["get_match"] == 0
+    assert len(calls["scatter"]) == 1
+    assert calls["scatter"][0][0] == {"task_id": -1, "hit": 0}
+
+
+def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
+    """If L3 staging submit_batch raises, staging_task_id must be popped from engine.tasks."""
+    from types import SimpleNamespace
+    from flexkv.cache.cache_engine import TransferPlanHandle
+    from flexkv.kvtask import KVTaskEngine, KVTask, TaskStatus, TaskType
+
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.cache_config = CacheConfig(enable_cpu=True, tokens_per_block=256, num_cpu_blocks=16)
+    engine.model_config = SimpleNamespace(pp_size=2, tp_size=1)
+    engine.tasks = {}
+    engine.graph_to_task = {}
+    engine.completed_tasks = set()
+    engine._next_internal_task_id = 1 << 29
+    engine._allocate_internal_task_id = lambda: (
+        setattr(engine, "_next_internal_task_id", engine._next_internal_task_id + 1)
+        or (engine._next_internal_task_id - 1)
+    )
+    engine.cache_engine = SimpleNamespace(
+        slot_mapping_to_block_ids=lambda sm, tpb: np.asarray([0], dtype=np.int64)
+    )
+
+    class _FailingHandle:
+        def submit_batch(self, graphs):
+            raise RuntimeError("boom submit")
+
+        def shutdown(self):
+            pass
+
+    engine.transfer_handles = [_FailingHandle()]
+
+    parent_graph = TransferOpGraph.create_empty_graph()
+    r2h_op = TransferOp(
+        graph_id=parent_graph.graph_id,
+        transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([0], dtype=np.int64),
+        dp_client_id=0,
+        pool_id=PoolId.MAMBA,
+    )
+    h2d_op = TransferOp(
+        graph_id=parent_graph.graph_id,
+        transfer_type=TransferType.H2D,
+        src_block_ids=np.array([0], dtype=np.int64),
+        dst_block_ids=np.array([0], dtype=np.int64),
+        dp_client_id=0,
+        pool_id=PoolId.MAMBA,
+    )
+    parent_graph.add_transfer_op(r2h_op)
+    parent_graph.add_transfer_op(h2d_op)
+    parent_graph.add_dependency(h2d_op.op_id, r2h_op.op_id)
+
+    aborted = []
+    parent = KVTask(
+        task_id=42,
+        task_type=TaskType.GET,
+        status=TaskStatus.UNREADY,
+        token_ids=np.zeros(256, dtype=np.int64),
+        slot_mapping=np.zeros(256, dtype=np.int64),
+        token_mask=np.ones(256, dtype=bool),
+        graph=parent_graph,
+        return_mask=np.ones(256, dtype=bool),
+        callback=TransferPlanHandle(lambda: None, lambda: aborted.append("aborted")),
+        op_callback_dict={},
+        task_end_op_id=h2d_op.op_id,
+        task_end_op_finished=False,
+    )
+    engine.tasks[42] = parent
+    engine.graph_to_task[parent_graph.graph_id] = 42
+
+    with pytest.raises(RuntimeError, match="boom submit"):
+        engine.launch_pp_stage_load(
+            parent_task_id=42,
+            pp_rank=0,
+            slot_mapping=np.zeros(256, dtype=np.int64),
+        )
+
+    # Only parent task (42) remains; the failed staging_task_id must NOT leak in engine.tasks
+    assert list(engine.tasks.keys()) == [42]
+    assert parent._pp_staging_state == "failed"
+    engine.cancel_pp_stage_load(42, pp_rank=1, reason="peer failed")
+    assert parent.status == TaskStatus.FAILED
+    assert parent.graph is None
