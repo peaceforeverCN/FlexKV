@@ -1032,7 +1032,11 @@ class FlexKVConnector:
                 hit_length = (int(matched_mask) if isinstance(matched_mask, (int, np.integer))
                               else int(np.count_nonzero(matched_mask)) if matched_mask is not None else 0)
 
+        local_mask_np = self._as_numpy_mask(token_mask)
+        local_device_len = int(len(local_mask_np) - int(np.count_nonzero(local_mask_np)))
         payload = {"task_id": fkv_task_id, "hit": hit_length}
+        if getattr(self._sync_ctx, "is_pp_active", False):
+            payload["leader_device_len"] = local_device_len
         if settlement is not None:
             payload["prefetch_settlement"] = settlement
         if self._sync_ctx.needs_sync:
@@ -1047,6 +1051,15 @@ class FlexKVConnector:
             payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP, **sync_kwargs)
         fkv_task_id = payload["task_id"]
         hit_length = payload["hit"]
+        if getattr(self._sync_ctx, "is_pp_active", False) and "leader_device_len" in payload:
+            leader_device_len = int(payload["leader_device_len"])
+            if local_device_len != leader_device_len:
+                pp_rank = getattr(getattr(self, "rank_info", None), "pp_rank", -1)
+                raise RuntimeError(
+                    f"[FlexKV-PP] Cross-PP L1 prefix divergence on pp_rank={pp_rank} "
+                    f"for rid={rid}: local_device_len={local_device_len} != "
+                    f"leader_device_len={leader_device_len}"
+                )
 
         # Page-align: FlexKV transfers whole pages.
         if hit_length > 0 and self.page_size > 1:

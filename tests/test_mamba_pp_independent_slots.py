@@ -1180,7 +1180,45 @@ def test_lookup_kv_all_false_mask_skips_get_match_but_scatters_lookup():
     assert hit_len == 0
     assert calls["get_match"] == 0
     assert len(calls["scatter"]) == 1
-    assert calls["scatter"][0][0] == {"task_id": -1, "hit": 0}
+    assert calls["scatter"][0][0] == {
+        "task_id": -1,
+        "hit": 0,
+        "leader_device_len": 512,
+    }
+
+
+def test_lookup_kv_pp_l1_divergence_raises_fail_fast():
+    """If PP1 has a different local L1 prefix length than PP0's scattered leader_device_len, fail fast."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    class _FakeFollowerSyncCtx:
+        is_sync_leader = False
+        needs_sync = True
+        is_pp_active = True
+        _lookup_channel = None
+
+        def scatter(self, payload, channel=None, **kwargs):
+            # Leader PP0 had 1536 tokens in L1 and hit=0 in L2.
+            return {"task_id": -1, "hit": 0, "leader_device_len": 1536}
+
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn._sync_ctx = _FakeFollowerSyncCtx()
+    conn.kv_manager = None
+    conn.rank_info = SimpleNamespace(pp_rank=1)
+    conn.page_size = 256
+    conn._swa_kv_pool = None
+    conn._pending_lookups = {}
+    conn._pending_lookup_contexts = {}
+    conn._new_op_context = lambda *a, **kw: SimpleNamespace()
+    conn._log_cache_op = lambda *a, **kw: None
+    conn._release_prefetch_result = lambda rid: None
+
+    # PP1 evicted L1 -> all 1536 tokens are True in token_mask (local_device_len=0 != 1536).
+    token_ids = [1] * 1536
+    token_mask = torch.ones(1536, dtype=torch.bool)
+    with pytest.raises(RuntimeError, match="Cross-PP L1 prefix divergence"):
+        conn.lookup_kv(token_ids, token_mask, rid="req-diverge")
 
 
 def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
