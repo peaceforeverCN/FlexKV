@@ -1213,6 +1213,10 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         self.result_parent_conn, self.result_child_conn = self.mp_ctx.Pipe()
         self.error_parent_conn, self.error_child_conn = self.mp_ctx.Pipe(duplex=False)
         self.numa_parent_conn, self.numa_child_conn = self.mp_ctx.Pipe(duplex=False)
+        # multiprocessing.Pipe connections are not thread-safe; embedded PP relay
+        # and the main scheduler thread may submit/wait concurrently.
+        self._command_lock = threading.Lock()
+        self._result_lock = threading.Lock()
         self._cpu_numa_metadata = None
         self._worker_error: Optional[str] = None
 
@@ -1221,6 +1225,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         self.ready_event = self.mp_ctx.Event()
 
         self._completed_results: List[CompletedOp] = []
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_command_lock", None)
+        state.pop("_result_lock", None)
+        return state
 
     def _start_process(self) -> None:
         if self.process is not None and self.process.is_alive():
@@ -1501,10 +1511,11 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
         self._check_worker_health()
         nvtx_range = nvtx.start_range(message="TransferManagerInterProcessHandle.submit", color="green")
-        self.command_parent_conn.send({
-            'type': 'submit',
-            'transfer_graph': transfer_graph
-        })
+        with self._command_lock:
+            self.command_parent_conn.send({
+                'type': 'submit',
+                'transfer_graph': transfer_graph
+            })
         nvtx.end_range(nvtx_range)
 
     def submit_batch(self, transfer_graphs: List[TransferOpGraph]) -> None:
@@ -1514,10 +1525,11 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             message=f"TransferManagerInterProcessHandle.submit_batch count={len(transfer_graphs)}",
             color="green"
         )
-        self.command_parent_conn.send({
-            'type': 'submit_batch',
-            'transfer_graphs': transfer_graphs
-        })
+        with self._command_lock:
+            self.command_parent_conn.send({
+                'type': 'submit_batch',
+                'transfer_graphs': transfer_graphs
+            })
         nvtx.end_range(nvtx_range)
 
     def wait(self, timeout: Optional[float] = None) -> List[CompletedOp]:
@@ -1538,11 +1550,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             self._check_worker_health()
             remaining = 0.1 if deadline is None else max(0, deadline - time.monotonic())
             try:
-                if self.result_parent_conn.poll(timeout=min(0.1, remaining)):
-                    finished_ops.extend(self.result_parent_conn.recv())
-                    while self.result_parent_conn.poll():
+                with self._result_lock:
+                    if self.result_parent_conn.poll(timeout=min(0.1, remaining)):
                         finished_ops.extend(self.result_parent_conn.recv())
-                    return finished_ops
+                        while self.result_parent_conn.poll():
+                            finished_ops.extend(self.result_parent_conn.recv())
+                        return finished_ops
             except EOFError:
                 self._check_worker_health()
                 raise RuntimeError("TransferManager result pipe closed") from None
@@ -1557,7 +1570,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                     "Sending graceful shutdown command to TransferManager subprocess "
                     f"(pid={self.process.pid})"
                 )
-                self.command_parent_conn.send({'type': 'shutdown'})
+                with self._command_lock:
+                    self.command_parent_conn.send({'type': 'shutdown'})
             except (BrokenPipeError, OSError, EOFError) as e:
                 flexkv_logger.warning(
                     f"Failed to send TransferManager shutdown command: {e}; "

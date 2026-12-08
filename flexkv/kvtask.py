@@ -2297,6 +2297,13 @@ class KVTaskEngine(KVTaskManager):
         if pp_rank < 0 or pp_rank >= pp_size:
             raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
 
+        def _next_pp_internal_task_id() -> int:
+            nxt = getattr(self, "_pp_internal_task_id_counter", 1 << 29)
+            while nxt in self.tasks:
+                nxt += 1
+            self._pp_internal_task_id_counter = nxt + 1
+            return nxt
+
         def _maybe_finalize_parent() -> None:
             rem = getattr(parent, "_pp_stage_remaining", None)
             if rem or getattr(parent, "_pp_staging_state", "done") == "running":
@@ -2370,9 +2377,7 @@ class KVTaskEngine(KVTaskManager):
                     staging_op_callbacks[cloned_staging.op_id] = parent.op_callback_dict[orig_op.op_id]
                 last_staging_op_id = cloned_staging.op_id
 
-            staging_task_id = self._gen_task_id()
-            while staging_task_id in self.tasks:
-                staging_task_id = self._gen_task_id()
+            staging_task_id = _next_pp_internal_task_id()
 
             def _on_staging_abort() -> None:
                 if getattr(parent, "_pp_staging_state", None) != "running":
@@ -2446,8 +2451,21 @@ class KVTaskEngine(KVTaskManager):
                 f"[FlexKV-PP-Load] parent_task={parent_task_id} launched L3 staging_task={staging_task_id} "
                 f"ops={staging_graph.num_ops}"
             )
-            for transfer_handle in self.transfer_handles:
-                transfer_handle.submit_batch([staging_graph])
+            try:
+                for transfer_handle in self.transfer_handles:
+                    transfer_handle.submit_batch([staging_graph])
+            except Exception as exc:
+                self.graph_to_task.pop(staging_graph.graph_id, None)
+                self.tasks.pop(staging_task_id, None)
+                staging_task.status = TaskStatus.FAILED
+                staging_task.transfer_failed = True
+                staging_task.request_returned = True
+                if not getattr(parent, "_pp_stage_abort_reason", None):
+                    parent._pp_stage_abort_reason = f"L3 staging submit failed: {exc}"
+                _on_staging_abort()
+                remaining.discard(pp_rank)
+                _maybe_finalize_parent()
+                raise
 
         stage_graph = TransferOpGraph.create_empty_graph()
         op_id_map: Dict[int, int] = {}
@@ -2483,9 +2501,7 @@ class KVTaskEngine(KVTaskManager):
                 raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
         stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
 
-        child_task_id = self._gen_task_id()
-        while child_task_id in self.tasks:
-            child_task_id = self._gen_task_id()
+        child_task_id = _next_pp_internal_task_id()
 
         def _on_stage_abort() -> None:
             parent._pp_stage_aborted = True
@@ -2584,6 +2600,12 @@ class KVTaskEngine(KVTaskManager):
                 cb = parent.callback
                 parent.callback = None
                 invoke_op_callback(cb)
+            parent.request_returned = True
+            if parent.graph is not None:
+                self.graph_to_task.pop(parent.graph.graph_id, None)
+            parent.shed_heavy_resources()
+            if hasattr(self, "_terminal_tasks"):
+                self._terminal_tasks[parent_task_id] = time.monotonic()
 
     @on_runtime
     def cancel_tasks(self, task_ids: Union[int, List[int]]) -> None:
