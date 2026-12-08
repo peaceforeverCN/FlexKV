@@ -94,13 +94,7 @@ def _environment():
     _load("flexkv/common/pool.py", env, {"PoolId"})
     _load("flexkv/common/block.py", env, {"SequenceMeta", "_get_namespace_hash_key", "format_block_hash"})
     _load("flexkv/common/type.py", env)
-    _load("flexkv/common/transfer.py", env, {
-        "DeviceType", "TransferType", "TransferOpStatus", "CompletedOp",
-        "CompletionAwareCallback", "TransferOp", "TransferOpGraph",
-        "add_virtual_op_for_multiple_finished_ops"})
-    env["TransferOp"].is_swa = property(lambda self: self.pool_id == env["PoolId"].SWA)
-    env["_GPU_TRANSFER_TYPES"] = {env["TransferType"].H2D, env["TransferType"].D2H,
-                                  env["TransferType"].DISK2D, env["TransferType"].D2DISK}
+    _load("flexkv/common/transfer.py", env)
     _load("flexkv/cache/mempool.py", env)
     _load("flexkv/cache/radixtree.py", env, {"MatchResult", "RadixNode", "RadixTreeIndex"})
     _load("flexkv/cache/mamba_cache_engine.py", env)
@@ -610,6 +604,193 @@ class MambaTaskIntegrationTests(unittest.TestCase):
                     self.assertEqual(value.cpu_cache_engine.mempool.num_used_blocks, 0)
                     self.assertEqual(value.cpu_cache_engine.mamba_pool.num_used, 0)
                     self.assertTrue(value.cpu_cache_engine.index.is_empty())
+
+
+class MambaLayerwisePPTests(unittest.TestCase):
+    def setUp(self):
+        ENV["GLOBAL_CONFIG_FROM_ENV"].enable_layerwise_transfer = True
+
+    def tearDown(self):
+        ENV["GLOBAL_CONFIG_FROM_ENV"].enable_layerwise_transfer = False
+
+    def engine(self, staging=None, empty_mamba_stage=None):
+        graph = ENV["TransferOpGraph"]()
+        ops = []
+        for pool, src, dst in (
+            (ENV["PoolId"].FULL_KV, ids(3, 4), ids(-1, -1)),
+            (ENV["PoolId"].MAMBA, ids(7), ids(-1)),
+        ):
+            op = ENV["TransferOp"](graph_id=graph.graph_id,
+                transfer_type=ENV["TransferType"].H2D,
+                src_block_ids=src, dst_block_ids=dst, pool_id=pool)
+            graph.add_transfer_op(op)
+            ops.append(op)
+        if staging is not None:
+            for op in ops:
+                read = ENV["TransferOp"](graph_id=graph.graph_id,
+                    transfer_type=staging, pool_id=op.pool_id,
+                    src_block_ids=op.src_block_ids + 100,
+                    dst_block_ids=op.src_block_ids.copy())
+                graph.add_transfer_op(read)
+                graph.add_dependency(op.op_id, read.op_id)
+        released, submissions = [], []
+        parent = ENV["KVTask"](
+            task_id=1, task_type=ENV["TaskType"].GET,
+            task_end_op_id=ops[-1].op_id, task_end_op_finished=False,
+            status=ENV["TaskStatus"].READY, token_ids=np.arange(4),
+            slot_mapping=ids(), token_mask=None, graph=graph,
+            return_mask=np.ones(4, dtype=np.bool_),
+            callback=lambda: released.append(True), op_callback_dict={})
+        engine = ENV["KVTaskEngine"].__new__(ENV["KVTaskEngine"])
+        engine.tasks, engine.graph_to_task = {1: parent}, {graph.graph_id: 1}
+        engine.model_config = types.SimpleNamespace(pp_size=2, nnodes=1)
+        engine.cache_config = types.SimpleNamespace(tokens_per_block=2,
+            mamba=types.SimpleNamespace(has_pp_stage_layout=True,
+                pp_stage_layer_groups=lambda rank: [] if rank == empty_mamba_stage else [1]))
+        engine.cache_engine = types.SimpleNamespace(
+            slot_mapping_to_block_ids=lambda mapping, tpb: mapping[::tpb] // tpb)
+        engine.transfer_handles = [types.SimpleNamespace(submit_batch=submissions.extend)]
+        engine.shutdown = lambda: None
+        return engine, parent, submissions, released
+
+    def test_stage_zero_layerwise_does_not_wait_for_stage_one_mapping(self):
+        engine, parent, submissions, released = self.engine()
+        first = engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20), True, 3)
+        self.assertEqual(len(submissions), 1)
+        op = next(iter(submissions[0]._op_map.values()))
+        self.assertIsInstance(op, ENV["LayerwiseTransferOp"])
+        self.assertEqual((op.target_pp_rank, op.counter_id), (0, 3))
+        np.testing.assert_array_equal(op.dst_block_ids_h2d, ids(10, 11))
+        np.testing.assert_array_equal(op.mamba_dst_block_ids_h2d, ids(20))
+        engine.tasks[first].callback()
+        self.assertEqual(parent._pp_stage_remaining, {1})
+        self.assertEqual(released, [])
+        second = engine.launch_pp_stage_load(1, 1, ids(40, 41, 42, 43), ids(31), True, 5)
+        op = next(iter(submissions[1]._op_map.values()))
+        self.assertEqual((op.target_pp_rank, op.counter_id), (1, 5))
+        np.testing.assert_array_equal(op.dst_block_ids_h2d, ids(20, 21))
+        np.testing.assert_array_equal(op.mamba_dst_block_ids_h2d, ids(31))
+        engine.tasks[second].callback()
+        self.assertEqual(released, [True])
+        self.assertEqual(parent.status, ENV["TaskStatus"].COMPLETED)
+
+    def test_no_mamba_stage_needs_no_state_slot(self):
+        engine, _, submissions, _ = self.engine(empty_mamba_stage=1)
+        engine.launch_pp_stage_load(1, 1, ids(40, 41, 42, 43), None, True, 2)
+        op = next(iter(submissions[0]._op_map.values()))
+        self.assertEqual(op.target_pp_rank, 1)
+        self.assertEqual(op.mamba_src_block_ids_h2d.size, 0)
+        self.assertEqual(op.mamba_dst_block_ids_h2d.size, 0)
+        self.assertEqual(op.dst_block_ids_h2d.size, 2)
+
+    def test_bad_mapping_fails_before_claiming_stage_or_staging_dma(self):
+        engine, parent, submissions, released = self.engine(ENV["TransferType"].DISK2H)
+        with self.assertRaises(ValueError):
+            engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), None, True, 0)
+        self.assertFalse(hasattr(parent, "_pp_stage_launched"))
+        self.assertEqual(submissions, [])
+        self.assertEqual(released, [])
+        engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20), True, 0)
+        self.assertEqual(len(submissions), 1)
+
+    def test_ssd_staging_once_before_each_stage_layerwise(self):
+        engine, parent, submissions, released = self.engine(ENV["TransferType"].DISK2H)
+        first = engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20), True, 3)
+        second = engine.launch_pp_stage_load(1, 1, ids(40, 41, 42, 43), ids(31), True, 5)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual({op.transfer_type for op in submissions[0]._op_map.values()},
+                         {ENV["TransferType"].DISK2H})
+        staging = engine.tasks[engine.graph_to_task[submissions[0].graph_id]]
+        staging.callback()
+        self.assertEqual(len(submissions), 3)
+        self.assertEqual([next(iter(g._op_map.values())).target_pp_rank for g in submissions[1:]], [0, 1])
+        engine.tasks[first].callback()
+        self.assertEqual(released, [])
+        engine.tasks[second].callback()
+        self.assertEqual(released, [True])
+
+    def test_staging_failure_never_submits_stage_dma(self):
+        engine, parent, submissions, released = self.engine(ENV["TransferType"].DISK2H)
+        child = engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20), True, 3)
+        staging = engine.tasks[engine.graph_to_task[submissions[0].graph_id]]
+        staging.transfer_failed = True
+        staging.callback()
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(engine.tasks[child].status, ENV["TaskStatus"].FAILED)
+        self.assertEqual(released, [])
+        engine.cancel_pp_stage_load(1, 1)
+        self.assertEqual(released, [True])
+
+    def test_cancel_does_not_release_parent_before_launched_stage_drains(self):
+        engine, parent, _, released = self.engine()
+        child = engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20), True, 3)
+        engine.cancel_pp_stage_load(1, 0)
+        engine.cancel_pp_stage_load(1, 1)
+        self.assertEqual(released, [])
+        self.assertEqual(parent._pp_stage_inflight, {0})
+        engine.tasks[child].callback()
+        self.assertEqual(released, [True])
+        self.assertEqual(parent.status, ENV["TaskStatus"].CANCELLED)
+
+    def test_unknown_submit_keeps_pins_until_actual_completion(self):
+        engine, parent, submissions, released = self.engine()
+        def submit_then_raise(graphs):
+            submissions.extend(graphs)
+            raise RuntimeError("ACK lost after submission")
+        engine.transfer_handles[0].submit_batch = submit_then_raise
+        with self.assertRaisesRegex(RuntimeError, "ACK lost"):
+            engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20), True, 3)
+        engine.cancel_pp_stage_load(1, 0)
+        engine.cancel_pp_stage_load(1, 1)
+        self.assertEqual(released, [])
+        child = engine.tasks[engine.graph_to_task[submissions[0].graph_id]]
+        child.callback()
+        self.assertEqual(released, [True])
+        self.assertEqual(parent.status, ENV["TaskStatus"].FAILED)
+
+    def test_remote_layerwise_rejected_before_mutating_parent(self):
+        engine, parent, submissions, _ = self.engine(ENV["TransferType"].REMOTE2H)
+        with self.assertRaisesRegex(ValueError, "remote"):
+            engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20), True, 0)
+        self.assertEqual(submissions, [])
+        self.assertFalse(hasattr(parent, "_pp_stage_launched"))
+
+    def test_nonlayerwise_stage_restore_keeps_original_path(self):
+        engine, _, submissions, _ = self.engine()
+        engine.launch_pp_stage_load(1, 0, ids(20, 21, 22, 23), ids(20))
+        ops = list(submissions[0]._op_map.values())
+        self.assertEqual(len(ops), 2)
+        self.assertTrue(all(op.transfer_type == ENV["TransferType"].H2D for op in ops))
+        self.assertTrue(all(op.target_pp_rank == 0 for op in ops))
+
+    def test_layerwise_dispatch_targets_only_the_allocated_stage(self):
+        _load("flexkv/transfer/completion.py", ENV, {"CompletionContract"})
+        _load("flexkv/transfer/transfer_engine.py", ENV, {"TransferEngine"})
+        ENV["register_op_to_buffer"] = lambda *args: None
+        ENV["get_nvtx_range_color"] = lambda graph_id: 0
+        engine = ENV["TransferEngine"].__new__(ENV["TransferEngine"])
+        received = {0: [], 1: []}
+        workers = {ENV["WorkerKey"](0, rank): types.SimpleNamespace(submit_transfer=received[rank].append)
+                   for rank in received}
+        engine._workers[ENV["PoolId"].FULL_KV] = {ENV["TransferType"].LAYERWISE: workers}
+        engine.cache_config = types.SimpleNamespace(mamba=None)
+        engine.pin_buffer = None
+        engine._replica_op_id_counter = itertools.count(10000)
+        engine._child_id_to_child, engine._child_to_parent_op_id = {}, {}
+        engine.op_id_to_nvtx_range = {}
+        op = ENV["LayerwiseTransferOp"](graph_id=1,
+            src_block_ids_h2d=ids(3), dst_block_ids_h2d=ids(10),
+            mamba_src_block_ids_h2d=ids(7), mamba_dst_block_ids_h2d=ids(20),
+            target_pp_rank=0, counter_id=3)
+        engine._assign_layerwise_op_to_workers(op)
+        self.assertEqual(len(received[0]), 1)
+        self.assertEqual(received[1], [])
+        self.assertEqual(op.pending_count, 1)
+        np.testing.assert_array_equal(received[0][0].mamba_dst_block_ids_h2d, ids(20))
+        op.target_pp_rank = None
+        with self.assertRaisesRegex(ValueError, "stage-local"):
+            engine._assign_layerwise_op_to_workers(op)
+        self.assertEqual(len(received[0]), 1)
 
 
 if __name__ == "__main__":

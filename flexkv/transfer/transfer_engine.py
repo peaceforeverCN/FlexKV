@@ -211,9 +211,10 @@ class TransferEngine:
                     or set(mamba_gpu_layouts_per_group) != expected_mamba_worker_keys
                     or swa_cpu_handle is not None or cache_config.enable_gds
                     or cache_config.enable_nixl or cache_config.enable_p2p_cpu
-                    or cache_config.enable_p2p_ssd or cache_config.enable_3rd_remote
-                    or GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer):
-                raise ValueError("Mamba requires complete non-layerwise registration without SWA/GDS/P2P")
+                    or cache_config.enable_p2p_ssd or cache_config.enable_3rd_remote):
+                raise ValueError("Mamba requires complete registration without SWA/GDS/P2P")
+            if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer and cache_config.enable_remote:
+                raise ValueError("Mamba layerwise remote restore is not supported")
             if cache_config.enable_ssd and mamba_ssd_handle is None:
                 raise ValueError("Mamba SSD tier requires its own storage handle")
             if (cache_config.enable_remote and not cache_config.use_mooncake_store_backend
@@ -1609,8 +1610,7 @@ class TransferEngine:
         return [wk for wk in worker_map if wk.dp_client_id == dp_client_id]
 
     def _assign_layerwise_op_to_workers(self, op: TransferOp) -> None:
-        """Fan-out a LAYERWISE op symmetrically to every local PP-stage
-        sibling worker matching ``op.dp_client_id``."""
+        """Dispatch through the shared layerwise workers, optionally to one PP stage."""
         from flexkv.common.transfer import LayerwiseTransferOp
         assert isinstance(op, LayerwiseTransferOp)
 
@@ -1619,14 +1619,27 @@ class TransferEngine:
             "LAYERWISE worker map must be a Dict[WorkerKey, WorkerHandle]"
 
         sibling_keys = self._match_pp_siblings(worker_map, op.dp_client_id)
+        if op.target_pp_rank is not None:
+            sibling_keys = [wk for wk in sibling_keys if wk.pp_rank == op.target_pp_rank]
         if not sibling_keys:
             raise ValueError(
                 f"No LAYERWISE worker found matching "
-                f"dp_client_id={op.dp_client_id}; "
+                f"dp_client_id={op.dp_client_id} target_pp_rank={op.target_pp_rank}; "
                 f"available worker keys={list(worker_map.keys())}"
             )
+        if op.mamba_src_block_ids_h2d.size and len({wk.pp_rank for wk in sibling_keys}) > 1:
+            raise ValueError("Mamba layerwise PP restore requires a stage-local target")
+        if op.counter_id < 0:
+            raise ValueError("Layerwise counter_id must be non-negative")
 
         for wk in sibling_keys:
+            mamba_src = op.mamba_src_block_ids_h2d
+            mamba_dst = op.mamba_dst_block_ids_h2d
+            mamba_config = (getattr(self.cache_config, "mamba", None)
+                            if mamba_src.size else None)
+            if (mamba_config is not None and mamba_config.has_pp_stage_layout
+                    and not mamba_config.pp_stage_layer_groups(wk.pp_rank)):
+                mamba_src = mamba_dst = np.empty(0, dtype=np.int64)
             replica = LayerwiseTransferOp(
                 graph_id=op.graph_id,
                 src_block_ids_h2d=op.src_block_ids_h2d.copy(),
@@ -1636,6 +1649,9 @@ class TransferEngine:
                 # layer-fused branch in cpp would be silently skipped.
                 swa_src_block_ids_h2d=op.swa_src_block_ids_h2d.copy(),
                 swa_dst_block_ids_h2d=op.swa_dst_block_ids_h2d.copy(),
+                mamba_src_block_ids_h2d=mamba_src.copy(),
+                mamba_dst_block_ids_h2d=mamba_dst.copy(),
+                target_pp_rank=op.target_pp_rank,
                 dp_client_id=op.dp_client_id,
                 counter_id=op.counter_id,
                 # Dropping the span makes every replica the whole-KV default

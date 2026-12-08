@@ -182,6 +182,8 @@ class LaunchPPStageLoadRequest:
     slot_mapping: np.ndarray
     mamba_slot_mapping: Optional[np.ndarray] = None
     reply_addr: str = ""
+    layerwise_transfer: bool = False
+    counter_id: int = 0
 
 
 @dataclass

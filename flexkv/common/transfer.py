@@ -309,6 +309,8 @@ class LayerwiseTransferOp(TransferOp):
     swa_src_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
     swa_dst_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
     counter_id: int = 0  # Counter set index for triple buffering eventfd notification
+    mamba_src_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
+    mamba_dst_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
 
     def __init__(self,
                 graph_id: int,
@@ -319,7 +321,10 @@ class LayerwiseTransferOp(TransferOp):
                 dp_client_id: int = 0,
                 counter_id: int = 0,
                 layer_id: int = 0,
-                layer_granularity: int = -1) -> None:
+                layer_granularity: int = -1,
+                mamba_src_block_ids_h2d: Optional[np.ndarray] = None,
+                mamba_dst_block_ids_h2d: Optional[np.ndarray] = None,
+                target_pp_rank: Optional[int] = None) -> None:
         self.src_block_ids_h2d = src_block_ids_h2d
         self.dst_block_ids_h2d = dst_block_ids_h2d
         # SWA ids default to empty arrays so callers that only need the main-KV
@@ -329,6 +334,8 @@ class LayerwiseTransferOp(TransferOp):
         _empty = lambda: np.array([], dtype=np.int64)
         self.swa_src_block_ids_h2d = swa_src_block_ids_h2d if swa_src_block_ids_h2d is not None else _empty()
         self.swa_dst_block_ids_h2d = swa_dst_block_ids_h2d if swa_dst_block_ids_h2d is not None else _empty()
+        self.mamba_src_block_ids_h2d = mamba_src_block_ids_h2d if mamba_src_block_ids_h2d is not None else _empty()
+        self.mamba_dst_block_ids_h2d = mamba_dst_block_ids_h2d if mamba_dst_block_ids_h2d is not None else _empty()
         self.counter_id = counter_id
 
         super().__init__(
@@ -339,6 +346,7 @@ class LayerwiseTransferOp(TransferOp):
             dp_client_id=dp_client_id,
             layer_id=layer_id,
             layer_granularity=layer_granularity,
+            target_pp_rank=target_pp_rank,
         )
 
     def __post_init__(self, is_swa: Optional[bool] = None) -> None:
@@ -350,11 +358,16 @@ class LayerwiseTransferOp(TransferOp):
 
         assert self.src_block_ids_h2d.size == self.dst_block_ids_h2d.size
         assert self.swa_src_block_ids_h2d.size == self.swa_dst_block_ids_h2d.size
+        assert self.mamba_src_block_ids_h2d.size == self.mamba_dst_block_ids_h2d.size
+        if self.swa_src_block_ids_h2d.size and self.mamba_src_block_ids_h2d.size:
+            raise ValueError("SWA + Mamba transfer is not supported")
 
         assert self.src_block_ids_h2d.dtype == _INT64
         assert self.dst_block_ids_h2d.dtype == _INT64
         assert self.swa_src_block_ids_h2d.dtype == _INT64
         assert self.swa_dst_block_ids_h2d.dtype == _INT64
+        assert self.mamba_src_block_ids_h2d.dtype == _INT64
+        assert self.mamba_dst_block_ids_h2d.dtype == _INT64
 
 
 class TransferOpGraph:
@@ -895,14 +908,17 @@ def _merge_span_by_user(
 def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
                graph: TransferOpGraph,
                callbacks: List[Tuple[TransferOp, Callable]],
-               op_callback_dict: Dict[int, Callable]) -> Optional[TransferOp]:
-    """Merge main-KV ops. Concatenates block ids and ``mooncake_store_block_hashes``
-    (H2REMOTE / REMOTE2H) in the same order. Rejects SWA ops (use ``_merge_swa_ops``)
-    and refuses to mix mooncake and non-mooncake ops in the same batch.
+               op_callback_dict: Dict[int, Callable],
+               pool_id: PoolId = PoolId.FULL_KV) -> Optional[TransferOp]:
+    """Merge one pool's ops (main-KV by default), preserving block-result spans.
+
+    Local Mamba sidecars reuse this helper through ``_merge_swa_ops``. SWA's
+    remote hash format remains handled by that sidecar helper.
     """
     if not ops:
         return None
-    if any(op.pool_id != PoolId.FULL_KV for op in ops):
+    if pool_id not in (PoolId.FULL_KV, PoolId.MAMBA) or any(
+            op.pool_id != pool_id for op in ops):
         raise ValueError(
             f"_merge_ops[{transfer_type.name}]: sidecar ops require pool-specific merging; "
             "SWA ops must go through _merge_swa_ops"
@@ -948,6 +964,8 @@ def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
         src_block_ids=src_blocks,
         dst_block_ids=dst_blocks,
         dp_client_id=ops[0].dp_client_id,
+        pool_id=pool_id,
+        target_pp_rank=ops[0].target_pp_rank,
         src_is_staged=any(getattr(op, "src_is_staged", False) for op in ops),
         mooncake_store_block_hashes=merged_kv_hashes,
         layer_id=int(getattr(ops[0], "layer_id", 0) or 0),
@@ -963,13 +981,21 @@ def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
 def _merge_swa_ops(ops: List[TransferOp], transfer_type: TransferType,
                    graph: TransferOpGraph,
                    callbacks: List[Tuple[TransferOp, Callable]],
-                   op_callback_dict: Dict[int, Callable]) -> Optional[TransferOp]:
-    """Merge SWA-lane ops. Local lanes carry no mooncake hash. Remote lanes
-    (H2REMOTE / REMOTE2H) concatenate ``mooncake_store_swa_block_hashes``.
+                   op_callback_dict: Dict[int, Callable],
+                   pool_id: PoolId = PoolId.SWA) -> Optional[TransferOp]:
+    """Merge sidecar ops; SWA remains the default and keeps its remote format.
+
+    Mamba's local layerwise lane shares the ordinary pool/block-result merge;
+    remote Mamba layerwise GET is deliberately unsupported.
     """
     if not ops:
         return None
-    if any(not getattr(op, "is_swa", False) for op in ops):
+    if pool_id == PoolId.MAMBA:
+        if transfer_type not in (TransferType.H2D, TransferType.DISK2H):
+            raise ValueError("Mamba layerwise sidecars require local GET ops")
+        return _merge_ops(ops, transfer_type, graph, callbacks,
+                          op_callback_dict, pool_id=pool_id)
+    if pool_id != PoolId.SWA or any(not getattr(op, "is_swa", False) for op in ops):
         raise ValueError(
             f"_merge_swa_ops[{transfer_type.name}]: all ops must have is_swa=True"
         )
@@ -1005,6 +1031,7 @@ def _merge_swa_ops(ops: List[TransferOp], transfer_type: TransferType,
         dst_block_ids=dst_blocks,
         dp_client_id=ops[0].dp_client_id,
         pool_id=PoolId.SWA,
+        target_pp_rank=ops[0].target_pp_rank,
         mooncake_store_swa_block_hashes=merged_swa_hashes,
     )
     _attach_merged_callbacks(
@@ -1120,9 +1147,16 @@ def merge_to_batch_graph(batch_id: int,
     # can fuse lanes; tiered graphs retain their exact dependency structure.
     all_ops = [op for graph in transfer_graphs for op in graph._op_map.values()
                if op.transfer_type != TransferType.VIRTUAL]
-    if any(op.pool_id == PoolId.MAMBA for op in all_ops):
-        if layerwise_transfer:
-            raise ValueError("Mamba layerwise transfer is not supported")
+    has_mamba = any(op.pool_id == PoolId.MAMBA for op in all_ops)
+    target_pp_rank = None
+    if has_mamba or layerwise_transfer:
+        if len({op.dp_client_id for op in all_ops}) > 1:
+            raise ValueError("Layerwise/Mamba batches must share one DP client")
+        targets = {op.target_pp_rank for op in all_ops}
+        if len(targets) > 1:
+            raise ValueError("Layerwise/Mamba batches must share one target_pp_rank")
+        target_pp_rank = next(iter(targets), None)
+    if has_mamba:
         directions = {op.transfer_type for op in all_ops}
         get_types = {TransferType.H2D, TransferType.DISK2H, TransferType.REMOTE2H}
         put_types = {TransferType.D2H, TransferType.H2DISK, TransferType.H2REMOTE}
@@ -1130,8 +1164,17 @@ def merge_to_batch_graph(batch_id: int,
             raise ValueError("Mamba batches require a single GET or PUT direction")
         if any(op.pool_id not in (PoolId.FULL_KV, PoolId.MAMBA) for op in all_ops):
             raise ValueError("SWA + Mamba transfer is not supported")
-        if len({op.dp_client_id for op in all_ops}) != 1:
-            raise ValueError("Mamba batches must share one DP client")
+        if layerwise_transfer:
+            if directions & {TransferType.REMOTE2H, TransferType.H2REMOTE}:
+                raise ValueError("Mamba layerwise remote GET is not supported")
+            if not directions <= {TransferType.H2D, TransferType.DISK2H}:
+                raise ValueError("Mamba layerwise batches require local GET ops")
+            if any(op.pp_gpu_block_ids is not None and op.target_pp_rank is None
+                   for op in all_ops):
+                raise ValueError(
+                    "Mamba layerwise GET requires stage-local IDs and target_pp_rank, "
+                    "not PP fan-out mappings")
+    if has_mamba and not layerwise_transfer:
         if not directions <= {TransferType.H2D, TransferType.D2H}:
             # Concatenating by direction would destroy per-tier and cross-pool
             # dependencies (e.g. publish a remote state key only after Full).
@@ -1177,6 +1220,7 @@ def merge_to_batch_graph(batch_id: int,
                 src_block_ids=np.concatenate([op.src_block_ids for op in members]),
                 dst_block_ids=np.concatenate([op.dst_block_ids for op in members]),
                 dp_client_id=members[0].dp_client_id, pool_id=pool_id,
+                target_pp_rank=target_pp_rank,
             )
             _attach_merged_callbacks(
                 merged, members,
@@ -1188,6 +1232,9 @@ def merge_to_batch_graph(batch_id: int,
         end = _add_batch_sink(merged_graph, sinks, all_ops[0].dp_client_id)
         return merged_graph, end, callbacks
 
+    # The existing SWA buckets form the shared sidecar lane. Mamba layerwise
+    # GET uses that lane with a distinct pool/ID pair, never a third merge DAG.
+    sidecar_pool = PoolId.MAMBA if has_mamba else PoolId.SWA
     ops_by_type: Dict[TransferType, List[TransferOp]] = {}
     callbacks_by_type: Dict[TransferType, List[Tuple[TransferOp, Callable]]] = {}
     swa_ops_by_type: Dict[TransferType, List[TransferOp]] = {}
@@ -1211,7 +1258,7 @@ def merge_to_batch_graph(batch_id: int,
                     f"Batch merge does not support transfer type: {op.transfer_type}. "
                     f"Only DISK2H, H2D, D2H, H2DISK, REMOTE2H, and H2REMOTE are supported."
                 )
-            if getattr(op, "is_swa", False):
+            if op.pool_id == sidecar_pool:
                 swa_ops_by_type[op.transfer_type].append(op)
                 if op.op_id in op_callback_dict:
                     swa_callbacks_by_type[op.transfer_type].append(
@@ -1281,15 +1328,15 @@ def merge_to_batch_graph(batch_id: int,
         merged_swa_disk2h_op = _merge_swa_ops(
             swa_ops_by_type[TransferType.DISK2H], TransferType.DISK2H,
             merged_graph, swa_callbacks_by_type[TransferType.DISK2H],
-            local_cb_dict)
+            local_cb_dict, pool_id=sidecar_pool)
         merged_swa_h2d_op = _merge_swa_ops(
             swa_ops_by_type[TransferType.H2D], TransferType.H2D,
             merged_graph, swa_callbacks_by_type[TransferType.H2D],
-            local_cb_dict)
+            local_cb_dict, pool_id=sidecar_pool)
         merged_swa_remote2h_op = _merge_swa_ops(
             swa_ops_by_type[TransferType.REMOTE2H], TransferType.REMOTE2H,
             merged_graph, swa_callbacks_by_type[TransferType.REMOTE2H],
-            new_op_callback_dict)
+            new_op_callback_dict, pool_id=sidecar_pool)
         if layerwise_transfer:
             for op in (merged_remote2h_op, merged_swa_remote2h_op):
                 if op is not None:
@@ -1339,12 +1386,15 @@ def merge_to_batch_graph(batch_id: int,
                     graph_id=merged_graph.graph_id,
                     src_block_ids_h2d=h2d_src,
                     dst_block_ids_h2d=h2d_dst,
-                    swa_src_block_ids_h2d=swa_h2d_src,
-                    swa_dst_block_ids_h2d=swa_h2d_dst,
+                    swa_src_block_ids_h2d=swa_h2d_src if not has_mamba else empty_h2d,
+                    swa_dst_block_ids_h2d=swa_h2d_dst if not has_mamba else empty_h2d,
                     dp_client_id=dp_client_id,
                     counter_id=counter_id,
                     layer_id=start,
                     layer_granularity=gran,
+                    mamba_src_block_ids_h2d=swa_h2d_src if has_mamba else empty_h2d,
+                    mamba_dst_block_ids_h2d=swa_h2d_dst if has_mamba else empty_h2d,
+                    target_pp_rank=target_pp_rank,
                 )
                 merged_graph.add_transfer_op(layerwise_transfer_op)
                 if merged_remote2h_op is not None:
@@ -1368,6 +1418,15 @@ def merge_to_batch_graph(batch_id: int,
                 callback for _, callback in callbacks_by_type[TransferType.H2D])
             layerwise_callbacks.extend(
                 callback for _, callback in swa_callbacks_by_type[TransferType.H2D])
+            if has_mamba:
+                # Source completion barriers are discarded by fusion, not their
+                # callbacks. Release pins only at the fused GPU completion sink;
+                # CompletionAwareCallback also forwards graph failure unchanged.
+                layerwise_callbacks.extend(
+                    op_callback_dict[op.op_id]
+                    for graph in transfer_graphs for op in graph._op_map.values()
+                    if op.transfer_type == TransferType.VIRTUAL
+                    and op.op_id in op_callback_dict)
             if len(layerwise_ops) == 1:
                 _attach_combined_callback(
                     layerwise_ops[0], layerwise_callbacks, new_op_callback_dict)

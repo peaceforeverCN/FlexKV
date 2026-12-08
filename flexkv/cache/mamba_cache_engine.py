@@ -240,8 +240,9 @@ class MambaPlannerMixin:
             raise NotImplementedError("Mamba P2P, KV sharing and GDS are not implemented")
         if transfer and getattr(cfg, "enable_swa_transfer", False):
             raise NotImplementedError("Joint SWA+Mamba transfer is not implemented")
-        if transfer and GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
-            raise NotImplementedError("Mamba layerwise transfer is not implemented")
+        if (transfer and GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
+                and cfg.enable_remote):
+            raise NotImplementedError("Mamba layerwise remote restore is not implemented")
 
     def _require_mamba_transfer(self, strategy, swa_aware=False):
         self._validate_mamba_config()

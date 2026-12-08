@@ -2278,15 +2278,18 @@ class KVTaskEngine(KVTaskManager):
         pp_rank: int,
         slot_mapping: np.ndarray,
         mamba_slot_mapping: Optional[np.ndarray] = None,
+        layerwise_transfer: bool = False,
+        counter_id: int = 0,
     ) -> int:
-        """Launch an on-demand single-PP-stage H2D sub-task using strictly that stage's GPU slots.
+        """Launch a stage-local restore, optionally using the shared layerwise path.
 
         Each PP stage calls this AFTER allocating its own GPU FULL pages and KDA state slot.
         The parent GET task's CPU/Mamba read pins stay alive until all ``pp_size`` stages
         have completed their stage-local H2D transfers.
         """
         from flexkv.cache.cache_engine import TransferPlanHandle
-        from flexkv.common.transfer import TransferOp
+        from flexkv.common.pool import PoolId
+        from flexkv.common.transfer import LayerwiseTransferOp, TransferOp
 
         parent = self.tasks.get(parent_task_id)
         if parent is None:
@@ -2296,6 +2299,74 @@ class KVTaskEngine(KVTaskManager):
         pp_size = int(self.model_config.pp_size)
         if pp_rank < 0 or pp_rank >= pp_size:
             raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
+        if parent.graph is None:
+            if getattr(parent, "_pp_stage_aborted", False):
+                raise RuntimeError(f"Parent GET task {parent_task_id} aborted")
+            raise ValueError(f"Parent GET task {parent_task_id} has already drained")
+        if layerwise_transfer:
+            if not GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
+                raise ValueError("Layerwise transfer is not enabled")
+            if int(getattr(self.model_config, "nnodes", 1)) != 1:
+                raise ValueError("Layerwise PP restore requires a single node")
+            if counter_id < 0:
+                raise ValueError("Layerwise counter_id must be non-negative")
+            if any(op.transfer_type == TransferType.REMOTE2H
+                   for op in parent.graph._op_map.values()):
+                raise ValueError("Mamba layerwise remote restore is not supported")
+
+        # Validate and bind this stage before starting staging DMA or claiming
+        # its place in the parent's drain barrier. Other stages need not exist yet.
+        stage_graph = TransferOpGraph.create_empty_graph()
+        last_op_id = -1
+        mamba_config = getattr(self.cache_config, "mamba", None)
+        has_stage_mamba = not (
+            mamba_config is not None and mamba_config.has_pp_stage_layout
+            and not mamba_config.pp_stage_layer_groups(pp_rank))
+        for orig_op_id in parent.graph._gpu_transfer_op_id:
+            orig_op = parent.graph._op_map[orig_op_id]
+            if orig_op.transfer_type != TransferType.H2D:
+                continue
+            if orig_op.pool_id == PoolId.MAMBA and not has_stage_mamba:
+                continue
+            cloned = TransferOp(
+                graph_id=stage_graph.graph_id,
+                transfer_type=orig_op.transfer_type,
+                src_block_ids=orig_op.src_block_ids.copy(),
+                dst_block_ids=orig_op.dst_block_ids.copy(),
+                dp_client_id=orig_op.dp_client_id,
+                pool_id=orig_op.pool_id,
+                gpu_bind_offset=orig_op.gpu_bind_offset,
+                src_is_staged=orig_op.src_is_staged,
+                layer_id=orig_op.layer_id,
+                layer_granularity=orig_op.layer_granularity,
+                target_pp_rank=int(pp_rank),
+            )
+            stage_graph.add_transfer_op(cloned)
+            last_op_id = cloned.op_id
+        graph_ids = self.cache_engine.slot_mapping_to_block_ids(
+            np.asarray(slot_mapping), self.cache_config.tokens_per_block)
+        mamba_slots = None
+        if mamba_slot_mapping is not None and has_stage_mamba:
+            mamba_slots = np.asarray(mamba_slot_mapping)
+            if (mamba_slots.dtype != np.int64 or mamba_slots.ndim != 1
+                    or np.any(mamba_slots < 0)):
+                raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
+        stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
+        if layerwise_transfer:
+            if stage_graph.num_ops:
+                stage_graph, last_op_id, _ = merge_to_batch_graph(
+                    parent_task_id, [stage_graph], [last_op_id], {},
+                    layerwise_transfer=True, counter_id=counter_id)
+            else:
+                empty = np.empty(0, dtype=np.int64)
+                ready = LayerwiseTransferOp(
+                    graph_id=stage_graph.graph_id,
+                    src_block_ids_h2d=empty, dst_block_ids_h2d=empty,
+                    dp_client_id=next((op.dp_client_id for op in
+                                       parent.graph._op_map.values()), 0),
+                    target_pp_rank=int(pp_rank), counter_id=counter_id)
+                stage_graph.add_transfer_op(ready)
+                last_op_id = ready.op_id
 
         def _next_pp_internal_task_id() -> int:
             nxt = getattr(self, "_pp_internal_task_id_counter", 1 << 29)
@@ -2306,7 +2377,8 @@ class KVTaskEngine(KVTaskManager):
 
         def _maybe_finalize_parent() -> None:
             rem = getattr(parent, "_pp_stage_remaining", None)
-            if rem or getattr(parent, "_pp_staging_state", "done") == "running":
+            if (rem or getattr(parent, "_pp_stage_inflight", set())
+                    or getattr(parent, "_pp_staging_state", "done") == "running"):
                 return
             if parent.status in (TaskStatus.RUNNING, TaskStatus.CANCELLED):
                 if getattr(parent, "_pp_stage_failed", False):
@@ -2425,6 +2497,12 @@ class KVTaskEngine(KVTaskManager):
                         if not getattr(parent, "_pp_stage_abort_reason", None):
                             parent._pp_stage_abort_reason = f"H2D submit failed: {exc}"
                         for pending_child, pending_graph, pending_done in waiting:
+                            if getattr(pending_child, "_pp_layerwise", False):
+                                # A failed submit ACK does not prove that DMA
+                                # was never issued. Keep the drain barrier.
+                                pending_child.cancel_requested = True
+                                pending_child.transfer_failed = True
+                                continue
                             self.graph_to_task.pop(pending_graph.graph_id, None)
                             pending_child.status = TaskStatus.FAILED
                             pending_child.transfer_failed = True
@@ -2455,6 +2533,12 @@ class KVTaskEngine(KVTaskManager):
                 for transfer_handle in self.transfer_handles:
                     transfer_handle.submit_batch([staging_graph])
             except Exception as exc:
+                if layerwise_transfer:
+                    staging_task.cancel_requested = True
+                    parent._pp_stage_aborted = parent._pp_stage_failed = True
+                    parent._pp_stage_abort_reason = f"Staging launch is unconfirmed: {exc}"
+                    remaining.discard(pp_rank)
+                    raise
                 self.graph_to_task.pop(staging_graph.graph_id, None)
                 self.tasks.pop(staging_task_id, None)
                 staging_task.status = TaskStatus.FAILED
@@ -2467,43 +2551,13 @@ class KVTaskEngine(KVTaskManager):
                 _maybe_finalize_parent()
                 raise
 
-        stage_graph = TransferOpGraph.create_empty_graph()
-        op_id_map: Dict[int, int] = {}
-        last_op_id = -1
-        for orig_op_id in parent.graph._gpu_transfer_op_id:
-            orig_op = parent.graph._op_map[orig_op_id]
-            if orig_op.transfer_type != TransferType.H2D:
-                continue
-            cloned = TransferOp(
-                graph_id=stage_graph.graph_id,
-                transfer_type=orig_op.transfer_type,
-                src_block_ids=orig_op.src_block_ids.copy(),
-                dst_block_ids=orig_op.dst_block_ids.copy(),
-                dp_client_id=orig_op.dp_client_id,
-                pool_id=orig_op.pool_id,
-                gpu_bind_offset=orig_op.gpu_bind_offset,
-                src_is_staged=orig_op.src_is_staged,
-                layer_id=orig_op.layer_id,
-                layer_granularity=orig_op.layer_granularity,
-                target_pp_rank=int(pp_rank),
-            )
-            stage_graph.add_transfer_op(cloned)
-            op_id_map[orig_op_id] = cloned.op_id
-            last_op_id = cloned.op_id
-
-        graph_ids = self.cache_engine.slot_mapping_to_block_ids(
-            np.asarray(slot_mapping), self.cache_config.tokens_per_block
-        )
-        mamba_slots = None
-        if mamba_slot_mapping is not None:
-            mamba_slots = np.asarray(mamba_slot_mapping, dtype=np.int64)
-            if mamba_slots.ndim != 1 or np.any(mamba_slots < 0):
-                raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
-        stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
-
         child_task_id = _next_pp_internal_task_id()
+        if not hasattr(parent, "_pp_stage_inflight"):
+            parent._pp_stage_inflight = set()
+        parent._pp_stage_inflight.add(pp_rank)
 
         def _on_stage_abort() -> None:
+            parent._pp_stage_inflight.discard(pp_rank)
             parent._pp_stage_aborted = True
             parent._pp_stage_failed = True
             if not getattr(parent, "_pp_stage_abort_reason", None):
@@ -2514,6 +2568,7 @@ class KVTaskEngine(KVTaskManager):
                 _maybe_finalize_parent()
 
         def _on_stage_done() -> None:
+            parent._pp_stage_inflight.discard(pp_rank)
             if child_task.transfer_failed or child_task.cancel_requested:
                 _on_stage_abort()
                 return
@@ -2537,6 +2592,7 @@ class KVTaskEngine(KVTaskManager):
             op_callback_dict={},
             mamba_slot_mapping=mamba_slots,
         )
+        child_task._pp_layerwise = layerwise_transfer
         self.tasks[child_task_id] = child_task
         self.graph_to_task[stage_graph.graph_id] = child_task_id
 
@@ -2561,6 +2617,11 @@ class KVTaskEngine(KVTaskManager):
                 for transfer_handle in self.transfer_handles:
                     transfer_handle.submit_batch([stage_graph])
             except Exception as exc:
+                if layerwise_transfer:
+                    child_task.cancel_requested = True
+                    parent._pp_stage_aborted = parent._pp_stage_failed = True
+                    parent._pp_stage_abort_reason = f"Stage launch is unconfirmed: {exc}"
+                    raise
                 self.graph_to_task.pop(stage_graph.graph_id, None)
                 child_task.status = TaskStatus.FAILED
                 child_task.transfer_failed = True
@@ -2591,7 +2652,8 @@ class KVTaskEngine(KVTaskManager):
         if not getattr(parent, "_pp_stage_abort_reason", None):
             parent._pp_stage_abort_reason = reason or f"pp_rank={pp_rank} cancelled"
         remaining.discard(int(pp_rank))
-        if not remaining and getattr(parent, "_pp_staging_state", "done") != "running":
+        if (not remaining and not getattr(parent, "_pp_stage_inflight", set())
+                and getattr(parent, "_pp_staging_state", "done") != "running"):
             parent.status = (
                 TaskStatus.FAILED if getattr(parent, "_pp_stage_failed", False)
                 else TaskStatus.CANCELLED

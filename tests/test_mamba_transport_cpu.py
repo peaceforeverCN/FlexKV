@@ -91,11 +91,13 @@ def environment():
     torch = types.SimpleNamespace(Tensor=Tensor, Size=Size, dtype=np.dtype,
                                   uint8=np.dtype("uint8"), int64=np.dtype("int64"),
                                   float16=np.dtype("float16"), bfloat16=np.dtype("float16"),
-                                  float32=np.dtype("float32"))
+                                  float32=np.dtype("float32"),
+                                  float8_e4m3fn=np.dtype("V1"))
     env.update(torch=torch, flexkv_logger=MagicMock(), logger=MagicMock(),
                TransferWorkerBase=object, _SGLANG_REQ_ID_UNSET=object(),
                _INT64=np.dtype("int64"), as_immutable_int64_tokens=lambda x: np.asarray(x, dtype=np.int64),
                RADIX_SWA_WINDOW_BLOCKS=8)
+    load("flexkv/external/mooncake_store_keys.py", env, {"build_layout_fingerprint"})
     load("flexkv/common/storage.py", env, {"KVCacheLayout", "KVCacheLayoutType"})
     env["GLOBAL_CONFIG_FROM_ENV"] = types.SimpleNamespace(
         enable_layerwise_transfer=False, enable_radixshmem=False,
@@ -159,7 +161,8 @@ def connector():
     c._mamba_num_gpu_slots = 100
     c._swa_kv_pool = None
     c.page_size = 4
-    c._sync_ctx = types.SimpleNamespace(is_sync_leader=True, needs_sync=False,
+    c.model_config, c.cache_config, _ = model_and_cache()
+    c._sync_ctx = types.SimpleNamespace(is_sync_leader=True, needs_sync=False, pp_size=1,
                                        is_cross_node_pp=False, should_send_slot_mapping_to_remote=False)
     c.kv_manager = MagicMock()
     c._inflight_stores = {}
@@ -387,6 +390,25 @@ class MambaColdCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cluster-managed"):
             E["configure_mamba_pool"](m, c, groups)
 
+    def test_layerwise_allows_local_cpu_and_ssd_but_rejects_remote(self):
+        with patch.object(E["GLOBAL_CONFIG_FROM_ENV"], "enable_layerwise_transfer", True):
+            for ssd in (False, True):
+                with self.subTest(ssd=ssd):
+                    m, c, groups = self.configure(pcfs=False) if ssd else model_and_cache()
+                    E["configure_mamba_pool"](m, c, groups)
+                    self.assertTrue(c.enable_mamba_transfer)
+                    self.assertGreater(c.mamba.num_cpu_slots, 0)
+                    self.assertEqual(c.enable_ssd, ssd)
+                    if ssd:
+                        self.assertGreater(c.mamba.num_ssd_slots, 0)
+            for mooncake in (False, True):
+                with self.subTest(mooncake=mooncake):
+                    m, c, groups = self.configure()
+                    c.use_mooncake_store_backend = mooncake
+                    with self.assertRaisesRegex(ValueError, "layerwise.*remote|remote.*layerwise"):
+                        E["configure_mamba_pool"](m, c, groups)
+                    self.assertFalse(c.enable_mamba_transfer)
+
     def test_unsupported_modes_and_non_blockfirst_fail_closed(self):
         for attr in ("enable_gds", "enable_nixl", "enable_p2p_cpu", "enable_p2p_ssd", "enable_3rd_remote"):
             m, c, groups = self.configure()
@@ -401,9 +423,8 @@ class MambaColdCapacityTests(unittest.TestCase):
         c.swa = types.SimpleNamespace(enabled=True)
         with self.assertRaisesRegex(ValueError, "SWA"): E["configure_mamba_pool"](m, c, groups)
         c.swa = None
-        for attr in ("enable_layerwise_transfer", "enable_radixshmem"):
-            with patch.object(E["GLOBAL_CONFIG_FROM_ENV"], attr, True):
-                with self.assertRaises(ValueError): E["configure_mamba_pool"](m, c, groups)
+        with patch.object(E["GLOBAL_CONFIG_FROM_ENV"], "enable_radixshmem", True):
+            with self.assertRaises(ValueError): E["configure_mamba_pool"](m, c, groups)
         for attr in ("cpu_layout_type", "ssd_layout_type", "remote_layout_type"):
             with patch.object(E["GLOBAL_CONFIG_FROM_ENV"], attr, E["KVCacheLayoutType"].LAYERFIRST):
                 with self.assertRaisesRegex(ValueError, "BLOCKFIRST"):
@@ -918,7 +939,7 @@ class MambaConnectorTests(unittest.TestCase):
             c._resolve_kv_buffers(types.SimpleNamespace(full_kv_pool=full_pool))
         for bad in (Tensor(np.zeros((16, 3, 8), dtype=np.float16)),
                     Tensor(np.zeros((16, 2, 16), dtype=np.float16)[:, :, ::2]),
-                    Tensor(np.zeros((16, 2, 8), dtype=np.uint8))):
+                    Tensor(np.zeros((16, 2, 8), dtype=np.int32))):
             with self.subTest(shape=bad.shape, dtype=bad.dtype):
                 with self.assertRaisesRegex(ValueError, "Full KV"):
                     c._configure_mamba_registration([bad] * 4, None)
@@ -949,8 +970,10 @@ class MambaConnectorTests(unittest.TestCase):
                 c = connector()
                 c.kv_manager.put_match_batch_async.return_value = done([(17, np.zeros(4, dtype=np.bool_), True)])
                 c.kv_manager.launch_async.return_value = done(None)
-                c.submit_store_kv_batch([dict(rid="store", token_ids=[1, 2, 3, 4],
+                batch = c.submit_store_kv_batch([dict(rid="store", token_ids=[1, 2, 3, 4],
                     kv_indices=Tensor(np.arange(4, dtype=np.int64)), state_slot=slot)])
+                self.assertTrue(batch.future.done())
+                batch.future.result()  # Surface callback failures before inspecting launch arguments.
                 request = c.kv_manager.put_match_batch_async.call_args.args[0][0]
                 self.assertEqual(request["mamba_aware"], slot is not None)
                 kw = c.kv_manager.launch_async.call_args.kwargs
@@ -1019,6 +1042,253 @@ class MambaConnectorTests(unittest.TestCase):
         c._mamba_state_groups = []
         self.assertIsNone(c._mamba_slot_mapping(None, required=True))
         with self.assertRaises(ValueError): c._mamba_slot_mapping(13)
+
+
+class MambaLayerwiseConnectorTests(unittest.TestCase):
+    """Execute real connector/counter/RPC methods with only device/IPC doubles."""
+
+    def setUp(self):
+        self.env = E.copy()
+        # Keep the production event state machine and counter registration.
+        # Only the Linux eventfd boundary and CUDA handles are replaced.
+        self.env["os"] = types.SimpleNamespace(**vars(os))
+        self.env["os"].read = MagicMock(side_effect=BlockingIOError)
+        self.env["os"].close = MagicMock()
+        self.env.update(eventfd=MagicMock(return_value=-1), EFD_SEMAPHORE=1,
+                        EFD_NONBLOCK=2, _cudart=None, CMD_LAYERWISE="layerwise")
+        load("flexkv/integration/sglang/comm.py", self.env, {
+            "FlexKVLayerLoadingEvent", "FlexKVLayerDoneCounter", "FlexKVScatterChannel"})
+        load("flexkv/integration/sglang/connector.py", self.env, {
+            "FlexKVConnector", "_PendingLayerwiseLaunch", "_CacheOpContext"})
+        load("flexkv/server/request.py", self.env, {"LaunchPPStageLoadRequest", "Response"})
+        load("flexkv/server/server.py", self.env, {"KVServer"})
+
+    def make_connector(self, *, pp=True, leader=True):
+        cls = self.env["FlexKVConnector"]
+        c = cls.__new__(cls)
+        c.enable_layerwise = True
+        c._mamba_state_groups = [{"name": "state"}]
+        c._mamba_num_gpu_slots = 16
+        c._swa_kv_pool = None
+        c._kvcache = types.SimpleNamespace()
+        c.model_config = types.SimpleNamespace(pp_size=2 if pp else 1, nnodes=1)
+        c.cache_config = types.SimpleNamespace(tokens_per_block=4)
+        c.flexkv_config = types.SimpleNamespace(server_recv_port="ipc:///unused-layerwise-test")
+        c.rank_info = types.SimpleNamespace(pp_rank=1 if pp else 0)
+        c._batch_mapping_snapshots = not pp
+        c._pending_lookups = {"a": 7, "b": 8}
+        c._pending_lookup_contexts = {}
+        c._prepared_layerwise_loads = {}
+        c._pending_layerwise_launch = []
+        c._launched_load_tids = []
+        c._launched_load_contexts = {}
+        c._layerwise_batch_launch_error = None
+        c._layerwise_generation = 0
+        c._sync_ctx = types.SimpleNamespace(
+            is_sync_leader=leader and not pp, is_pp_stage_leader=leader,
+            needs_sync=True, needs_sync_without_pp=True, world_rank=1,
+            should_send_slot_mapping_to_remote=False,
+            scatter=MagicMock(side_effect=lambda value, **_: value),
+            all_reduce_min=MagicMock(side_effect=lambda value, **_: value))
+        c.layer_done_counter = self.env["FlexKVLayerDoneCounter"](2, num_counters=3)
+        for event in c.layer_done_counter.events:
+            event._ipc_events = [None, None]
+            self.addCleanup(event.close)
+        c._pop_context = lambda attr, key, op, tid: self.env["_CacheOpContext"](
+            op, str(key), time.perf_counter_ns(), tid)
+        c._log_cache_op = MagicMock()
+        c.kv_manager = MagicMock()
+        c.kv_manager.launch.return_value = [77]
+        c._launch_pp_stage_load = MagicMock(side_effect=[107, 108])
+        c._wait_pp_stage_load = MagicMock(return_value={})
+        c._cancel_pp_stage_load = MagicMock()
+        return c
+
+    @staticmethod
+    def slots(*, receipt=False):
+        value = Tensor(np.arange(4, dtype=np.int64))
+        value._version = 0
+        if receipt:
+            full, swa = value.clone(), Tensor(np.array([], dtype=np.int64))
+            full._version = swa._version = 0
+            value._l2_cpu_slot_receipt = (lambda: value, value._version, full, swa)
+        return value
+
+    def test_pp_stage_keeps_two_signals_and_drains_only_child_tasks(self):
+        c = self.make_connector()
+        c.kv_manager = None  # Downstream PP stage has no global manager.
+        for rid, slot in (("a", 3), ("b", 4)):
+            self.assertEqual(c.start_load_kv_layerwise(rid, self.slots(), state_slot=slot), (4, 0))
+        c._launch_pp_stage_load.assert_not_called()
+        self.assertEqual(c.seal_layerwise_batch(), 0)
+        self.assertEqual(c.layer_done_counter.events[0].wait_remaining, [2, 2])
+        self.assertEqual([call.args[0] for call in c._launch_pp_stage_load.call_args_list], [7, 8])
+        self.assertEqual([call.args[2].tolist() for call in c._launch_pp_stage_load.call_args_list], [[3], [4]])
+        for call in c._launch_pp_stage_load.call_args_list:
+            self.assertEqual(call.kwargs, {"layerwise_transfer": True, "counter_id": 0})
+        for call in c._sync_ctx.scatter.call_args_list + c._sync_ctx.all_reduce_min.call_args_list:
+            self.assertTrue(call.kwargs["skip_pp"])
+        self.assertEqual(c._launched_load_tids, [107, 108])
+        self.assertEqual(c._layerwise_load_tasks, {"a": 107, "b": 108})
+        c.drain_launched_loads()
+        c._wait_pp_stage_load.assert_called_once_with([107, 108], timeout=0.0)
+        c._wait_pp_stage_load.return_value = {107: types.SimpleNamespace(status="success")}
+        c.wait_layerwise_load("a")
+        self.assertEqual(c._wait_pp_stage_load.call_args.args[0], [107])
+        self.assertEqual(c._launched_load_tids, [108])
+        self.assertEqual(c._layerwise_load_tasks, {"b": 108})
+
+    def test_pp1_pending_and_prepared_mamba_merge_cache_completion_for_each_rid(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                c = self.make_connector(pp=False)
+                for rid, slot in (("a", 3), ("b", 4)):
+                    c.start_load_kv_layerwise(rid, self.slots(receipt=deferred), state_slot=slot,
+                                              defer_launch=deferred)
+                if deferred:
+                    c.flush_layerwise_loads(["a", "b"])
+                self.assertEqual(c.seal_layerwise_batch(), 0)
+                self.assertEqual(c.layer_done_counter.events[0].wait_remaining, [1, 1])
+                launch = c.kv_manager.launch.call_args.kwargs
+                self.assertTrue(launch["as_batch"] and launch["layerwise_transfer"])
+                self.assertEqual([slots.tolist() for slots in launch["mamba_slot_mappings"]], [[3], [4]])
+                c.kv_manager.wait.return_value = {77: types.SimpleNamespace(status="success")}
+                c.drain_launched_loads()
+                self.assertEqual(c._launched_load_tids, [])
+                self.assertEqual(c._layerwise_load_status, {77: "success"})
+                c.kv_manager.wait.reset_mock()
+                c.wait_layerwise_load("a")
+                self.assertEqual(c._layerwise_load_tasks, {"b": 77})
+                self.assertEqual(c._layerwise_load_status, {77: "success"})
+                c.wait_layerwise_load("b")
+                self.assertEqual(c._layerwise_load_tasks, {})
+                self.assertEqual(c._layerwise_load_status, {})
+                c.kv_manager.wait.assert_not_called()
+                c._launch_pp_stage_load.assert_not_called()
+
+    def test_pp_follower_adopts_stage_counter_and_validates_child_ack(self):
+        for child_ids in ([107], [-1]):
+            with self.subTest(child_ids=child_ids):
+                c = self.make_connector(leader=False)
+                c.kv_manager = None
+
+                def stage_reply(value, **kwargs):
+                    self.assertTrue(kwargs["skip_pp"])
+                    if kwargs["channel"] == self.env["FlexKVScatterChannel"].LAYERWISE_MANIFEST:
+                        return dict(value, producer_id=1, expected_signal_count=1)
+                    return dict(value, task_ids=child_ids)
+
+                c._sync_ctx.scatter.side_effect = stage_reply
+                self.assertEqual(c.start_load_kv_layerwise("a", self.slots(), state_slot=3), (4, 1))
+                if child_ids == [107]:
+                    self.assertEqual(c.seal_layerwise_batch(), 1)
+                    self.assertEqual(c.layer_done_counter.events[1].wait_remaining, [1, 1])
+                    self.assertEqual(c._pending_layerwise_launch, [])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Invalid PP layerwise launch ACK"):
+                        c.seal_layerwise_batch()
+                    self.assertTrue(c._layerwise_batch_launch_error)
+                    self.assertEqual(len(c._pending_layerwise_launch), 1)
+                c._launch_pp_stage_load.assert_not_called()
+                self.assertEqual(c._launched_load_tids, [])
+
+    def test_mamba_state_slot_validation_and_stage_tp_agreement_precede_launch(self):
+        for state_slot in (None, -1, 16, True, 1.5):
+            with self.subTest(state_slot=state_slot):
+                c = self.make_connector()
+                self.assertEqual(c.start_load_kv_layerwise("a", self.slots(), state_slot=state_slot), (0, -1))
+                c._launch_pp_stage_load.assert_not_called()
+                c._cancel_pp_stage_load.assert_called_once_with(7, reason="layerwise_preflight")
+                self.assertEqual(c.layer_done_counter._open_producer, -1)
+        c = self.make_connector()
+        c._sync_ctx.scatter.side_effect = lambda value, **_: dict(value, state_slot=4)
+        self.assertEqual(c.start_load_kv_layerwise("a", self.slots(), state_slot=3), (0, -1))
+        c._launch_pp_stage_load.assert_not_called()
+        c._cancel_pp_stage_load.assert_called_once_with(7, reason="layerwise_preflight")
+        c.kv_manager.cancel.assert_not_called()
+        self.assertEqual(c.layer_done_counter._open_producer, -1)
+
+    def test_prepared_mamba_destination_digest_detects_tp_state_slot_mismatch(self):
+        c = self.make_connector(pp=False)
+        c.start_load_kv_layerwise("a", self.slots(receipt=True), state_slot=3, defer_launch=True)
+        member = c._prepared_layerwise_loads["a"]
+        c._snapshot_layerwise_mappings([member])
+        digest = c._layerwise_destination_digest([member])
+        member.mamba_slot_mapping = c._mamba_slot_mapping(4)
+        self.assertNotEqual(c._layerwise_destination_digest([member]), digest)
+        c._sync_ctx.scatter.side_effect = lambda value, **_: dict(value, destinations=digest)
+        with self.assertRaisesRegex(RuntimeError, "destination blocks differ"):
+            c.flush_layerwise_loads(["a"])
+        c.kv_manager.launch.assert_not_called()
+        self.assertIn("a", c._prepared_layerwise_loads)
+        self.assertEqual(c.layer_done_counter._open_producer, -1)
+
+    def test_partial_stage_launch_failure_retains_acknowledged_child_and_destinations(self):
+        c = self.make_connector()
+        c._launch_pp_stage_load.side_effect = [107, RuntimeError("second child rejected")]
+        for rid in ("a", "b"):
+            c.start_load_kv_layerwise(rid, self.slots(), state_slot=3)
+        with self.assertRaisesRegex(RuntimeError, "second child rejected"):
+            c.seal_layerwise_batch()
+        self.assertEqual(c._launched_load_tids, [107])
+        self.assertEqual(c._layerwise_load_tasks, {"a": 107})
+        self.assertEqual(len(c._pending_layerwise_launch), 2)
+        self.assertTrue(c._sync_ctx.scatter.call_args.kwargs["skip_pp"])
+        with self.assertRaisesRegex(RuntimeError, "unknown launch status"):
+            c.seal_layerwise_batch()
+        with self.assertRaisesRegex(RuntimeError, "unresolved"):
+            c.wait_layerwise_load("a")
+        c._wait_pp_stage_load.assert_not_called()
+
+    def test_failed_completion_is_cached_and_never_releases_the_restore_lease(self):
+        for status in ("failed", "cancelled", "not_found"):
+            for swept in (False, True):
+                with self.subTest(status=status, swept=swept):
+                    c = self.make_connector()
+                    c.start_load_kv_layerwise("a", self.slots(), state_slot=3)
+                    c.seal_layerwise_batch()
+                    c._wait_pp_stage_load.return_value = {107: types.SimpleNamespace(status=status)}
+                    if swept:
+                        c.drain_launched_loads()
+                    for _ in range(2):
+                        with self.assertRaisesRegex(RuntimeError, "not successfully drained"):
+                            c.wait_layerwise_load("a")
+                    c._wait_pp_stage_load.assert_called_once()
+                    self.assertEqual(c._layerwise_load_tasks, {"a": 107})
+                    self.assertEqual(c._layerwise_load_status, {107: status})
+                    self.assertEqual(c._launched_load_tids, [])
+
+    def test_stage_rpc_defaults_and_server_forward_layerwise_counter(self):
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise):
+                c = self.make_connector()
+                push, pull = MagicMock(), MagicMock()
+                c._get_pp_stage_rpc_sockets = MagicMock(return_value=(push, pull, "ipc:///reply"))
+                c._recv_pp_stage_reply = MagicMock(
+                    return_value=types.SimpleNamespace(task_id=107, error_msg=None))
+                options = dict(layerwise_transfer=True, counter_id=2) if layerwise else {}
+                task_id = self.env["FlexKVConnector"]._launch_pp_stage_load(
+                    c, 7, self.slots(), c._mamba_slot_mapping(3), **options)
+                self.assertEqual(task_id, 107)
+                request = push.send_pyobj.call_args.args[0]
+                self.assertIsInstance(request, self.env["LaunchPPStageLoadRequest"])
+                self.assertIs(request.layerwise_transfer, layerwise)
+                self.assertEqual(request.counter_id, 2 if layerwise else 0)
+                self.assertEqual(request.mamba_slot_mapping.tolist(), [3])
+                server_cls = self.env["KVServer"]
+                server = server_cls.__new__(server_cls)
+                server.kv_task_engine = types.SimpleNamespace(
+                    launch_pp_stage_load=MagicMock(return_value=107), shutdown=MagicMock())
+                server._get_pp_reply_zmq = MagicMock()
+                server._handle_launch_pp_stage_load_request(request)
+                launch = server.kv_task_engine.launch_pp_stage_load.call_args.kwargs
+                self.assertEqual((launch["parent_task_id"], launch["pp_rank"]), (7, 1))
+                self.assertIs(launch["layerwise_transfer"], layerwise)
+                self.assertEqual(launch["counter_id"], 2 if layerwise else 0)
+                np.testing.assert_array_equal(launch["mamba_slot_mapping"], [3])
+                reply = server._get_pp_reply_zmq.return_value.send_pyobj.call_args.args[0]
+                self.assertEqual(reply.task_id, 107)
+                self.assertIsNone(reply.error_msg)
 
 
 if __name__ == "__main__":

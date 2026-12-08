@@ -210,6 +210,7 @@ class _PendingLayerwiseLaunch:
     slots: int
     swa_slots: int
     stage_ms: dict
+    mamba_slot_mapping: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -693,6 +694,10 @@ class FlexKVConnector:
         self._completed_layerwise: List[int] = []
         self._launched_load_tids: List[int] = []  # leader-only, for periodic drain
         self._launched_load_contexts: Dict[int, _CacheOpContext] = {}
+        # Mamba destinations outlive counter adoption. Preserve completion
+        # proof even when the periodic sweep has consumed the engine response.
+        self._layerwise_load_tasks: Dict[str, int] = {}
+        self._layerwise_load_status: Dict[int, str] = {}
         # Leader-only: restores registered against the still-open producer slot
         # whose launch is deferred to the batch seal. See
         # _flush_layerwise_launch_batch for why the deferral is what makes
@@ -1632,6 +1637,7 @@ class FlexKVConnector:
         self,
         rid: str,
         slot_mapping: torch.Tensor,
+        state_slot: Optional[int] = None,
         *,
         defer_launch: bool = False,
     ) -> Tuple[int, int]:
@@ -1653,7 +1659,11 @@ class FlexKVConnector:
             if (not self.validates_batched_restore_destinations
                 or self._sync_ctx.should_send_slot_mapping_to_remote):
                 raise RuntimeError("Deferred mapping snapshots require layerwise PP1")
-            return self._prepare_layerwise_mapping(rid, slot_mapping)
+            return self._prepare_layerwise_mapping(rid, slot_mapping, state_slot)
+        pp_stage = getattr(self, "has_mamba", False) and self._uses_pp_stage_mapping()
+        sync = self._sync_ctx
+        launch_leader = sync.is_pp_stage_leader if pp_stage else sync.is_sync_leader
+        needs_sync = sync.needs_sync_without_pp if pp_stage else sync.needs_sync
         if getattr(self, "_prepared_layerwise_loads", {}):
             raise RuntimeError("Cannot mix registered and deferred mappings")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
@@ -1674,16 +1684,22 @@ class FlexKVConnector:
         swa_slots = 0 if swa_slot_mapping is None else int(swa_slot_mapping.numel())
         n = slot_mapping_cpu.numel()
 
-        # Counter selection must be a single global decision.  Choosing from
-        # local timing state lets CP ranks cross a batch boundary at different
-        # moments under overlap scheduling, so they can wait on eventfds that
-        # the leader's FlexKV launch will never signal.
+        mamba_slot_mapping, mapping_error = None, None
+        try:
+            if getattr(self, "has_mamba", False) or state_slot is not None:
+                mamba_slot_mapping = self._mamba_slot_mapping(state_slot, required=True)
+        except Exception as exc:
+            mapping_error = str(exc)
+
+        # Counter selection is shared by participating ranks. PP Mamba GETs
+        # must select within their own stage: downstream admission only runs
+        # after this stage returns, so a PP-wide manifest would deadlock.
         generation = getattr(self, "_layerwise_generation", 0)
         producer_id = -1
         expected_signal_count = -1
         selected_new_counter = False
-        selection_error = None
-        if self._sync_ctx.is_sync_leader:
+        selection_error = mapping_error
+        if launch_leader and selection_error is None:
             with stage("counter_pick"):
                 try:
                     if fkv_task_id < 0:
@@ -1708,15 +1724,17 @@ class FlexKVConnector:
             "generation": generation,
             "slot_count": n,
             "expected_signal_count": expected_signal_count,
+            "state_slot": None if mamba_slot_mapping is None else int(mamba_slot_mapping[0]),
             "error": selection_error,
         }
-        if self._sync_ctx.needs_sync:
+        if needs_sync:
             # Rank-collective: the cost here is the slowest rank's arrival, so
             # read it as a skew measure, not as transport time.
             with stage("scatter"):
                 manifest = self._sync_ctx.scatter(
                     manifest,
                     channel=FlexKVScatterChannel.LAYERWISE_MANIFEST,
+                    **({"skip_pp": True} if pp_stage else {}),
                 )
 
         local_ok = 1
@@ -1724,6 +1742,8 @@ class FlexKVConnector:
         registered = False
         transfer_added = False
         try:
+            if mapping_error:
+                raise RuntimeError(mapping_error)
             if not isinstance(manifest, dict) or manifest.get("cmd") != CMD_LAYERWISE:
                 raise RuntimeError("Invalid FlexKV layerwise manifest")
             if manifest.get("error"):
@@ -1751,7 +1771,10 @@ class FlexKVConnector:
                 raise RuntimeError(
                     f"Invalid FlexKV expected signal count {expected_signal_count}"
                 )
-            if not self._sync_ctx.is_sync_leader:
+            local_state_slot = None if mamba_slot_mapping is None else int(mamba_slot_mapping[0])
+            if manifest.get("state_slot") != local_state_slot:
+                raise RuntimeError("Mamba restore state_slot differs across TP ranks")
+            if not launch_leader:
                 local_expected = self.layer_done_counter.expected_transfer_count(
                     producer_id
                 )
@@ -1768,7 +1791,7 @@ class FlexKVConnector:
         # Include remote slot metadata and local counter registration in the
         # same all-rank preflight. Nothing reaches KVManager.launch until every
         # rank reports that it is ready to consume the leader's counter.
-        if local_ok and self._sync_ctx.should_send_slot_mapping_to_remote:
+        if local_ok and not pp_stage and self._sync_ctx.should_send_slot_mapping_to_remote:
             with stage("remote_slots"):
                 try:
                     self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu, swa_slot_mapping)
@@ -1779,7 +1802,7 @@ class FlexKVConnector:
         if local_ok:
             with stage("counter_reg"):
                 try:
-                    if self._sync_ctx.is_sync_leader:
+                    if launch_leader:
                         self.layer_done_counter.register_task(fkv_task_id, producer_id)
                     else:
                         self.layer_done_counter.register_task_with_explicit_counter_id(
@@ -1819,7 +1842,7 @@ class FlexKVConnector:
                         producer_id,
                         transfer_added=transfer_added,
                     )
-                elif self._sync_ctx.is_sync_leader and selected_new_counter:
+                elif launch_leader and selected_new_counter:
                     self.layer_done_counter.abort_unregistered_selection(producer_id)
             except Exception as exc:  # noqa: BLE001
                 cleanup_ok = 0
@@ -1829,10 +1852,13 @@ class FlexKVConnector:
                 if self._sync_ctx.needs_sync_without_pp
                 else cleanup_ok
             )
-            if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            if launch_leader and (pp_stage or self.kv_manager is not None):
                 try:
                     if fkv_task_id >= 0:
-                        self.kv_manager.cancel([fkv_task_id])
+                        if pp_stage:
+                            self._cancel_pp_stage_load(fkv_task_id, reason="layerwise_preflight")
+                        else:
+                            self.kv_manager.cancel([fkv_task_id])
                 except Exception as exc:  # noqa: BLE001
                     self._log_cache_op(
                         context,
@@ -1877,7 +1903,8 @@ class FlexKVConnector:
             expected_signal_count=expected_signal_count,
         )
 
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+        if pp_stage or (launch_leader and self.kv_manager is not None):
+            # PP followers retain entries for the stage-local launch ACK.
             # A producer slot is per batch, so pending entries always belong to
             # the open one. A different slot here means the previous batch was
             # never sealed (no restore reached ready_to_load_host_cache); flush
@@ -1900,6 +1927,7 @@ class FlexKVConnector:
                     slots=n,
                     swa_slots=swa_slots,
                     stage_ms=dict(stage_ms),
+                    mamba_slot_mapping=mamba_slot_mapping,
                 )
             )
             # Without the pipeline there is no batch seal to flush on, so the
@@ -1934,7 +1962,11 @@ class FlexKVConnector:
         except RuntimeError:
             return None
 
-    def _prepare_layerwise_mapping(self, rid, slot_mapping):
+    def _prepare_layerwise_mapping(self, rid, slot_mapping, state_slot=None):
+        mamba_slot_mapping = (
+            self._mamba_slot_mapping(state_slot, required=True)
+            if getattr(self, "has_mamba", False) or state_slot is not None else None
+        )
         prepared = getattr(self, "_prepared_layerwise_loads", None)
         if prepared is None:
             prepared = self._prepared_layerwise_loads = {}
@@ -1971,6 +2003,7 @@ class FlexKVConnector:
             rid, task_id, full, swa, context, time.perf_counter_ns(), -1,
             getattr(self, "_layerwise_generation", 0), int(slot_mapping.numel()),
             0 if swa is None else int(swa.numel()), {},
+            mamba_slot_mapping=mamba_slot_mapping,
         )
         member._mapping_source = (slot_mapping, version)
         member._owned_cpu_receipt = owned
@@ -2056,6 +2089,9 @@ class FlexKVConnector:
                 digest.update(b"\x01")
                 digest.update(len(block_ids).to_bytes(8, "little"))
                 digest.update(block_ids.tobytes())
+            if getattr(self, "has_mamba", False):
+                state_slots = member.mamba_slot_mapping
+                digest.update(b"\x00" if state_slots is None else b"\x01" + state_slots.astype("<i8").tobytes())
         return digest.digest()
 
     def flush_layerwise_loads(self, request_ids: List[str]) -> None:
@@ -2178,11 +2214,16 @@ class FlexKVConnector:
                     swa_slot_mappings=[m.swa_slot_mapping for m in members],
                     as_batch=True, layerwise_transfer=True, counter_id=producer_id,
                     confirm_launch=True,
+                    **({"mamba_slot_mappings": [m.mamba_slot_mapping for m in members]}
+                       if getattr(self, "has_mamba", False) else {}),
                 )
                 if (not isinstance(result["task_ids"], list) or len(result["task_ids"]) != 1
                     or type(result["task_ids"][0]) is not int or result["task_ids"][0] < 0):
                     raise RuntimeError("Layerwise merge did not ACK one batch task")
                 self._launched_load_tids.extend(result["task_ids"])
+                if getattr(self, "has_mamba", False):
+                    for member in members:
+                        self.__dict__.setdefault("_layerwise_load_tasks", {})[member.rid] = result["task_ids"][0]
                 for tid in result["task_ids"]:
                     self._launched_load_contexts[tid] = replace(
                         members[0].context, task_id=tid,
@@ -2216,12 +2257,14 @@ class FlexKVConnector:
                                merged_requests=len(members), expected_signal_count=1)
 
     def _flush_layerwise_launch_batch(self, source: str = "seal") -> None:
-        """Hand every restore registered on the open slot to FlexKV as one
-        merged, layer-major transfer. Leader-only; safe to call when empty."""
+        """Launch the open slot; PP Mamba keeps each stage's GET independent."""
         pending = self._pending_layerwise_launch
         if not pending:
             return
-        if not self._sync_ctx.is_sync_leader or self.kv_manager is None:
+        pp_stage = getattr(self, "has_mamba", False) and self._uses_pp_stage_mapping()
+        sync = self._sync_ctx
+        launch_leader = sync.is_pp_stage_leader if pp_stage else sync.is_sync_leader
+        if not pp_stage and (not launch_leader or self.kv_manager is None):
             self._pending_layerwise_launch = []
             return
         if getattr(self, "_layerwise_batch_launch_error", None):
@@ -2236,18 +2279,56 @@ class FlexKVConnector:
         flush_start_ns = time.perf_counter_ns()
         self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
         try:
-            launched_task_ids = self.kv_manager.launch(
-                task_ids=[e.task_id for e in pending],
-                slot_mappings=[e.slot_mapping for e in pending],
-                swa_slot_mappings=[e.swa_slot_mapping for e in pending],
-                as_batch=True,
-                layerwise_transfer=True,
-                counter_id=producer_id,
-                confirm_launch=True,
-            )
-            if (not isinstance(launched_task_ids, list) or len(launched_task_ids) != 1
-                or type(launched_task_ids[0]) is not int or launched_task_ids[0] < 0):
-                raise RuntimeError("Layerwise merge did not ACK one batch task")
+            if pp_stage:
+                parent_ids = [e.task_id for e in pending]
+                result = dict(parents=parent_ids, producer_id=producer_id, task_ids=[], error=None)
+                if launch_leader:
+                    try:
+                        for entry in pending:
+                            child = self._launch_pp_stage_load(
+                                entry.task_id, entry.slot_mapping, entry.mamba_slot_mapping,
+                                layerwise_transfer=True, counter_id=producer_id,
+                            )
+                            if type(child) is not int or child < 0 or child in result["task_ids"]:
+                                raise RuntimeError("Invalid PP layerwise child task ACK")
+                            result["task_ids"].append(child)
+                            # Track each ACK immediately, including a partially
+                            # submitted batch. Never wait on its held parent.
+                            self._launched_load_tids.append(child)
+                            self._launched_load_contexts[child] = replace(entry.context, task_id=child)
+                            self.__dict__.setdefault("_layerwise_load_tasks", {})[entry.rid] = child
+                    except Exception as exc:
+                        result["error"] = str(exc)
+                if sync.needs_sync_without_pp:
+                    result = sync.scatter(result, channel=FlexKVScatterChannel.LAYERWISE_BATCH,
+                                          blocking=False, skip_pp=True)
+                launched_task_ids = result.get("task_ids")
+                valid = (not result.get("error") and result.get("parents") == parent_ids
+                         and result.get("producer_id") == producer_id
+                         and isinstance(launched_task_ids, list)
+                         and len(launched_task_ids) == len(pending)
+                         and all(type(tid) is int and tid >= 0 for tid in launched_task_ids)
+                         and len(set(launched_task_ids)) == len(pending))
+                acknowledged = int(valid)
+                if sync.needs_sync_without_pp:
+                    acknowledged = sync.all_reduce_min(acknowledged, skip_pp=True)
+                if not acknowledged:
+                    raise RuntimeError(result.get("error") or "Invalid PP layerwise launch ACK")
+            else:
+                launched_task_ids = self.kv_manager.launch(
+                    task_ids=[e.task_id for e in pending],
+                    slot_mappings=[e.slot_mapping for e in pending],
+                    swa_slot_mappings=[e.swa_slot_mapping for e in pending],
+                    as_batch=True,
+                    layerwise_transfer=True,
+                    counter_id=producer_id,
+                    confirm_launch=True,
+                    **({"mamba_slot_mappings": [e.mamba_slot_mapping for e in pending]}
+                       if getattr(self, "has_mamba", False) else {}),
+                )
+                if (not isinstance(launched_task_ids, list) or len(launched_task_ids) != 1
+                    or type(launched_task_ids[0]) is not int or launched_task_ids[0] < 0):
+                    raise RuntimeError("Layerwise merge did not ACK one batch task")
         except Exception as exc:  # noqa: BLE001
             self._layerwise_batch_launch_error = str(exc) or "Layerwise batch launch is unresolved"
             for entry in pending:
@@ -2263,16 +2344,19 @@ class FlexKVConnector:
                     error=str(exc),
                 )
             raise
-        # A layerwise launch is always merged into a batch task. Track the
-        # IDs returned by launch(), not the lookup task IDs that the merge
-        # removes from FlexKV's task table.
-        self._launched_load_tids.extend(launched_task_ids)
-        for launched_task_id in launched_task_ids:
-            self._launched_load_contexts[launched_task_id] = replace(
-                pending[0].context,
-                task_id=launched_task_id,
-                start_ns=pending[0].start_ns,
-            )
+        # PP stage children were tracked on ACK above. Ordinary layerwise
+        # batches must track the merged task, not the removed lookup IDs.
+        if not pp_stage:
+            self._launched_load_tids.extend(launched_task_ids)
+            if getattr(self, "has_mamba", False):
+                for entry in pending:
+                    self.__dict__.setdefault("_layerwise_load_tasks", {})[entry.rid] = launched_task_ids[0]
+            for launched_task_id in launched_task_ids:
+                self._launched_load_contexts[launched_task_id] = replace(
+                    pending[0].context,
+                    task_id=launched_task_id,
+                    start_ns=pending[0].start_ns,
+                )
         self._pending_layerwise_launch = []
         self._layerwise_batch_launch_error = None
         launch_ms = (time.perf_counter_ns() - flush_start_ns) / 1e6
@@ -2295,11 +2379,15 @@ class FlexKVConnector:
             )
 
     def drain_launched_loads(self, threshold: int = 1) -> None:
-        """Periodic non-blocking sweep on long-lived launched tasks so the
-        FlexKV pipe doesn't accumulate. No-op on non-leader ranks."""
-        if not self._sync_ctx.is_sync_leader or self.kv_manager is None:
+        """Poll launched batch/stage-child tasks without waiting for other PP stages."""
+        pp_stage = getattr(self, "has_mamba", False) and self._uses_pp_stage_mapping()
+        launch_leader = (self._sync_ctx.is_pp_stage_leader if pp_stage
+                         else self._sync_ctx.is_sync_leader)
+        if not launch_leader or (not pp_stage and self.kv_manager is None):
             return
         if not self._launched_load_tids:
+            if pp_stage:
+                return
             # Without chunked prefetch the engine only advances when a client
             # polls it, so a cancelled graph would keep its CPU blocks pinned
             # until the next request arrives. Nudge it at a bounded rate: the
@@ -2321,8 +2409,9 @@ class FlexKVConnector:
         contexts = getattr(self, "_launched_load_contexts", {})
         try:
             responses = (
-                self.kv_manager.wait(task_ids, timeout=0.0, completely=True) or {}
-            )
+                self._wait_pp_stage_load(task_ids, timeout=0.0) if pp_stage
+                else self.kv_manager.wait(task_ids, timeout=0.0, completely=True)
+            ) or {}
         except Exception as exc:  # noqa: BLE001
             context = next(
                 (contexts[task_id] for task_id in task_ids if task_id in contexts),
@@ -2344,6 +2433,8 @@ class FlexKVConnector:
             status = _status_value(response)
             if not _is_terminal_status(status):
                 continue
+            if task_id in getattr(self, "_layerwise_load_tasks", {}).values():
+                self.__dict__.setdefault("_layerwise_load_status", {})[task_id] = status
             context = self._pop_context(
                 "_launched_load_contexts", task_id, "load", task_id
             )
@@ -2360,6 +2451,59 @@ class FlexKVConnector:
             if task_id not in responses
             or not _is_terminal_status(_status_value(responses[task_id]))
         ]
+
+    def wait_layerwise_load(self, rid: str, timeout: float = 30.0) -> None:
+        """Confirm a Mamba restore lease is safe to release after its seal.
+
+        All TP/CP ranks in this stage must call with the same rid in order.
+        This waits only on the existing merged task or PP stage child, never
+        on a held PP parent or a downstream stage's admission. Failed/unknown
+        completions retain the lease and fail closed.
+        """
+        pp_stage = getattr(self, "has_mamba", False) and self._uses_pp_stage_mapping()
+        sync = self._sync_ctx
+        owner = sync.is_pp_stage_leader if pp_stage else sync.is_sync_leader
+        tasks = self.__dict__.setdefault("_layerwise_load_tasks", {})
+        statuses = self.__dict__.setdefault("_layerwise_load_status", {})
+        result = {"rid": rid, "status": None, "error": None}
+        if owner:
+            try:
+                if getattr(self, "_layerwise_batch_launch_error", None):
+                    raise RuntimeError("Layerwise launch status is unresolved; retain restore lease")
+                task_id = tasks.get(rid)
+                if task_id is None:
+                    raise RuntimeError(f"No launched layerwise restore for rid={rid}")
+                if task_id not in statuses:
+                    responses = (
+                        self._wait_pp_stage_load([task_id], timeout=timeout) if pp_stage
+                        else self.kv_manager.wait([task_id], timeout=timeout, completely=True)
+                    ) or {}
+                    status = _status_value(responses.get(task_id))
+                    if _is_terminal_status(status):
+                        statuses[task_id] = status
+                        self._launched_load_tids = [tid for tid in self._launched_load_tids if tid != task_id]
+                        context = self._pop_context("_launched_load_contexts", task_id, "load", task_id)
+                        self._log_cache_op(context, "complete", status, direction="H2D",
+                                           transfer_mode="layerwise", source="lease_release")
+                result["status"] = statuses.get(task_id)
+                if result["status"] != "success":
+                    raise RuntimeError(
+                        f"Layerwise restore is not successfully drained: rid={rid}, status={result['status']}"
+                    )
+            except Exception as exc:
+                result["error"] = str(exc)
+        needs_sync = getattr(sync, "needs_sync_without_pp", sync.needs_sync)
+        if needs_sync:
+            result = sync.scatter(result, channel=FlexKVScatterChannel.LAYERWISE_BATCH,
+                                  blocking=False, skip_pp=True)
+        valid = int(result.get("rid") == rid and result.get("status") == "success" and not result.get("error"))
+        if needs_sync:
+            valid = sync.all_reduce_min(valid, skip_pp=True)
+        if not valid:
+            raise RuntimeError(result.get("error") or "Layerwise restore drain agreement failed")
+        task_id = tasks.pop(rid, None)
+        if task_id is not None and task_id not in tasks.values():
+            statuses.pop(task_id, None)
 
     # ------------------------------------------------------------------
     # Public API — store
@@ -4180,6 +4324,8 @@ class FlexKVConnector:
         # merged into one layer-major transfer, and it is still ahead of the
         # forward that waits on the slot.
         self._flush_layerwise_launch_batch(source="seal")
+        if getattr(self, "has_mamba", False) and self._uses_pp_stage_mapping():
+            return self.layer_done_counter.seal_producer(collapse_transfers=False)
         return self.layer_done_counter.seal_producer()
 
     def activate_layerwise_consumer(self, counter_id: int) -> None:
@@ -4298,12 +4444,16 @@ class FlexKVConnector:
                     "ok": False,
                     "error": f"releasing arrival lookups during reset failed: {exc}",
                 }
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+        pp_stage = getattr(self, "has_mamba", False) and self._uses_pp_stage_mapping()
+        load_owner = (self._sync_ctx.is_pp_stage_leader if pp_stage
+                      else self._sync_ctx.is_sync_leader and self.kv_manager is not None)
+        if load_owner:
             launched = list(dict.fromkeys(self._launched_load_tids))
             if launched:
                 try:
-                    responses = self.kv_manager.wait(
-                        launched, timeout=30.0, completely=True
+                    responses = (
+                        self._wait_pp_stage_load(launched, timeout=30.0) if pp_stage
+                        else self.kv_manager.wait(launched, timeout=30.0, completely=True)
                     )
                     responses = responses or {}
                     for task_id, response in responses.items():
@@ -4376,6 +4526,8 @@ class FlexKVConnector:
         self._completed_layerwise.clear()
         self._launched_load_tids.clear()
         getattr(self, "_launched_load_contexts", {}).clear()
+        getattr(self, "_layerwise_load_tasks", {}).clear()
+        getattr(self, "_layerwise_load_status", {}).clear()
         # Store completion protects source GPU slots. Followers must not
         # return from reset and let SGLang free those slots before the leader
         # has observed a terminal (completely drained) response.
@@ -5090,6 +5242,8 @@ class FlexKVConnector:
                             pp_rank=req.pp_rank,
                             slot_mapping=req.slot_mapping,
                             mamba_slot_mapping=req.mamba_slot_mapping,
+                            layerwise_transfer=req.layerwise_transfer,
+                            counter_id=req.counter_id,
                         )
                     except Exception as exc:
                         err = f"{type(exc).__name__}: {exc}"
@@ -5212,6 +5366,9 @@ class FlexKVConnector:
         slot_mapping: Any,
         mamba_slot_mapping: Optional[Any] = None,
         timeout: float = 30.0,
+        *,
+        layerwise_transfer: bool = False,
+        counter_id: int = 0,
     ) -> int:
         from flexkv.server.request import LaunchPPStageLoadRequest
 
@@ -5228,6 +5385,8 @@ class FlexKVConnector:
             slot_mapping=sm_np,
             mamba_slot_mapping=msm_np,
             reply_addr=reply_addr,
+            layerwise_transfer=layerwise_transfer,
+            counter_id=counter_id,
         ))
         resp = self._recv_pp_stage_reply(pull, timeout, "launch_pp_stage_load")
         if resp.error_msg:
@@ -5271,8 +5430,6 @@ class FlexKVConnector:
             raise ValueError("Mamba TP registration requires collective slot agreement")
         if self._chunked_prefetch:
             raise ValueError("Mamba chunked prefetch is not supported")
-        if bool(int(os.getenv("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0"))):
-            raise ValueError("Mamba layerwise transfer is not supported")
         ids = self._attention_layer_ids
         if (not ids or len(set(ids)) != len(ids)
                 or len(kv_caches) != len(ids) * self.model_config.kv_dim
