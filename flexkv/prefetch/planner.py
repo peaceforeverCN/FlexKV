@@ -635,7 +635,7 @@ class MooncakeChunkPlanner:
                         src_slot_ids=np.array([0], dtype=np.int64),
                         dst_slot_ids=np.array([slot], dtype=np.int64),
                         dp_client_id=context.client_id,
-                        mooncake_tail_hashes=context.sequence.block_hashes[end_block - 1:end_block],
+                        mooncake_tail_hashes=list(context.sequence.block_hashes[end_block - 1:end_block]),
                     )
                     if checkpoint_op_id is None:
                         raise RuntimeError("prefetch checkpoint transfer is unavailable")

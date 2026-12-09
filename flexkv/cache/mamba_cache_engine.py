@@ -414,7 +414,7 @@ class MambaPlannerMixin:
                     state_read = sidecar.build_swa_op(
                         graph, transfer, remote_slot, np.array([slot], dtype=np.int64),
                         dp_client_id=dp_client_id,
-                        mooncake_tail_hashes=sequence.block_hashes[end - 1:end])
+                        mooncake_tail_hashes=list(sequence.block_hashes[end - 1:end]) if mooncake else None)
                     reads.append(state_read)
                     stage["writers"] = set(reads)
                     graph, end_id = add_virtual_op_for_multiple_finished_ops(

@@ -633,6 +633,26 @@ class MambaL3PlannerTests(unittest.TestCase):
             plan[2].abort()
         self.assert_balanced(value)
 
+    def test_mooncake_prefetch_passes_list_tail_hashes(self):
+        tokens = np.arange(8, dtype=np.int64)
+        value = tier_planner(ssd=False, mooncake=True)
+        seed(value.remote_cache_engine, tokens)
+        seen = []
+        original = ENV["SWAOpConstructor"].build_swa_op
+
+        def record_build_swa_op(constructor, graph, direction, *args, **kwargs):
+            if direction == T.REMOTE2H:
+                seen.append(kwargs.get("mooncake_tail_hashes"))
+            return original(constructor, graph, direction, *args, **kwargs)
+
+        with patch.object(ENV["SWAOpConstructor"], "build_swa_op", record_build_swa_op):
+            plan = prefetch(value, tokens)
+            execute(plan)
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0], list)
+        self.assertEqual(len(seen[0]), 1)
+        self.assert_balanced(value)
+
 
 if __name__ == "__main__":
     unittest.main()
