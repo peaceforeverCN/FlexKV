@@ -50,7 +50,7 @@ plane's responsibility.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 import numpy as np
 
@@ -112,7 +112,7 @@ class SWAOpConstructor:
                      src_slot_ids: np.ndarray,
                      dst_slot_ids: np.ndarray,
                      dp_client_id: int = 0,
-                     mooncake_tail_hashes: Optional[List[str]] = None) -> Optional[int]:
+                     mooncake_tail_hashes: Optional[Sequence[Any]] = None) -> Optional[int]:
         """Add one peer SWA transfer op (``is_swa=True``) to ``graph``; return op_id.
 
         ``transfer_type`` is a STANDARD type (H2D / D2H / DISK2H / H2DISK /
@@ -155,7 +155,7 @@ class SWAOpConstructor:
                         ssd_slot_ids: Optional[np.ndarray] = None,
                         remote_slot_ids: Optional[np.ndarray] = None,
                         dp_client_id: int = 0,
-                        mooncake_tail_hashes: Optional[List[str]] = None) -> Optional[int]:
+                        mooncake_tail_hashes: Optional[Sequence[Any]] = None) -> Optional[int]:
         """Build the GET-side SWA load chain into ``graph``; return the terminal
         SWA ``H2D`` op_id (to be appended to the graph's finished_ops_ids so it
         joins the VIRTUAL barrier alongside the full-KV H2D).
@@ -201,7 +201,7 @@ class SWAOpConstructor:
                         remote_slot_ids: Optional[np.ndarray] = None,
                         dp_client_id: int = 0,
                         return_op_ids: bool = False,
-                        mooncake_tail_hashes: Optional[List[str]] = None
+                        mooncake_tail_hashes: Optional[Sequence[Any]] = None
                         ) -> Union[Optional[int], SWAPutChainOpIds]:
         """Build the PUT-side SWA store chain into ``graph``; return the SWA
         ``D2H`` op_id (to be appended to the graph's finished_ops_ids).
