@@ -2982,10 +2982,28 @@ class FlexKVConnector:
         if len(starts) != len(stores):
             raise RuntimeError("[FlexKV] store-start batch length mismatch")
         result = []
-        for store, prepared_store, context, start in zip(stores, prepared, contexts, starts):
+
+        def _abort_remaining_pp_tasks(from_idx: int, reason: str) -> None:
+            if not (
+                self._uses_pp_stage_mapping()
+                and self._sync_ctx.is_pp_stage_leader
+                and not self._sync_ctx.is_sync_leader
+            ):
+                return
+            for rem in starts[from_idx:]:
+                rem_tid = int(rem.get("task_id", -1))
+                if rem.get("active") and rem_tid >= 0:
+                    self._report_pp_stage_mapping(
+                        rem_tid, None, None, failed=True, error=reason
+                    )
+
+        for idx, (store, prepared_store, context, start) in enumerate(
+            zip(stores, prepared, contexts, starts)
+        ):
             rid = store["rid"]
             slots, swa, n = prepared_store
             if start["rid"] != rid:
+                _abort_remaining_pp_tasks(idx, f"store-start rid mismatch: leader={start['rid']!r} local={rid!r}")
                 raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
             if not start["active"]:
                 self._log_cache_op(
@@ -2999,15 +3017,10 @@ class FlexKVConnector:
             if task_id < 0:
                 raise RuntimeError("[FlexKV] invalid store task id")
             if not batch.local_error and start["slot_count"] != n:
-                if (
-                    self._uses_pp_stage_mapping()
-                    and self._sync_ctx.is_pp_stage_leader
-                    and not self._sync_ctx.is_sync_leader
-                ):
-                    self._report_pp_stage_mapping(
-                        task_id, None, None, failed=True,
-                        error=f"store-start slot_count mismatch: leader={start['slot_count']} local={n}",
-                    )
+                _abort_remaining_pp_tasks(
+                    idx,
+                    f"store-start slot_count mismatch: leader={start['slot_count']} local={n}",
+                )
                 raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
             if batch.local_error and self._uses_pp_stage_mapping():
                 if self._sync_ctx.is_pp_stage_leader and not self._sync_ctx.is_sync_leader:
@@ -3020,9 +3033,9 @@ class FlexKVConnector:
             elif self._uses_pp_stage_mapping() and self._sync_ctx.is_pp_stage_leader and not self._sync_ctx.is_sync_leader:
                 mask = np.asarray(start["unmatched_mask"], dtype=np.bool_)
                 if len(mask) != n:
-                    self._report_pp_stage_mapping(
-                        task_id, None, None, failed=True,
-                        error=f"invalid per-PP store mask length: mask={len(mask)} local={n}",
+                    _abort_remaining_pp_tasks(
+                        idx,
+                        f"invalid per-PP store mask length: mask={len(mask)} local={n}",
                     )
                     raise RuntimeError("[FlexKV] invalid per-PP store mask")
                 self._report_pp_stage_mapping(

@@ -1654,3 +1654,95 @@ def test_non_pp_store_reject_still_raises_value_error():
             kv_indices=torch.arange(256, dtype=torch.int64),
             validation_error="bad snapshot",
         )])
+
+
+def test_pp_store_same_batch_mismatch_aborts_remaining_tasks():
+    """When item A in a same-batch [A, B] fails slot_count validation on PP1,
+    PP1 must report failed=True for BOTH A and B so B does not hang in coordinator."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+    from flexkv.kvtask import PPStageMappingCoordinator
+
+    launched = []
+    aborted = []
+    coord = PPStageMappingCoordinator(
+        pp_size=2,
+        on_ready=lambda tid, fm, mm: launched.append((tid, fm, mm)),
+        on_abort=lambda tid, reason: aborted.append((tid, reason)),
+    )
+    scattered = {}
+
+    def _make_connector(pp_rank: int):
+        conn = FlexKVConnector.__new__(FlexKVConnector)
+        conn.page_size = 256
+        conn._mamba_state_groups = (object(),)
+        conn._inflight_stores = {}
+        conn._inflight_store_contexts = {}
+        conn._pending_store_batch = None
+        conn.rank_info = SimpleNamespace(pp_rank=pp_rank)
+        conn._uses_pp_stage_mapping = lambda: True
+        conn._new_op_context = lambda op, rid, srid=None: SimpleNamespace(op=op, rid=rid, task_id=-1)
+        conn._log_cache_op = lambda *a, **kw: None
+        conn._note_store_launched = lambda: None
+        conn._mamba_slot_mapping = lambda s: None if s is None else np.array([int(s)], dtype=np.int64)
+        conn._report_pp_stage_mapping = lambda tid, sm, msm=None, failed=False, error=None: coord.report(
+            task_id=tid, pp_rank=pp_rank, slot_mapping=sm, mamba_slot_mapping=msm,
+            failed=failed, error=error,
+        )
+
+        class _FakeSync:
+            is_sync_leader = (pp_rank == 0)
+            is_pp_stage_leader = True
+            needs_sync = True
+            needs_sync_without_pp = False
+            should_send_slot_mapping_to_remote = False
+            is_cross_node_pp = False
+            pp_size = 2
+
+            @staticmethod
+            def scatter(payload, channel=None, **kw):
+                if pp_rank == 0:
+                    scattered["payload"] = payload
+                return scattered["payload"]
+
+        conn._sync_ctx = _FakeSync()
+        if pp_rank == 0:
+            class _FakeKVM:
+                @staticmethod
+                def put_match_batch(reqs, validate_slots=None):
+                    return [
+                        (201, np.ones(len(reqs[0]["token_ids"]), dtype=np.bool_), True),
+                        (202, np.ones(len(reqs[1]["token_ids"]), dtype=np.bool_), True),
+                    ]
+
+                @staticmethod
+                def cancel(tids):
+                    pass
+
+            conn.kv_manager = _FakeKVM()
+        else:
+            conn.kv_manager = None
+        return conn
+
+    pp0 = _make_connector(0)
+    pp1 = _make_connector(1)
+
+    t256 = np.arange(256, dtype=np.int64)
+    s256 = torch.arange(256, dtype=torch.int64)
+    t512 = np.arange(512, dtype=np.int64)
+    s512 = torch.arange(512, dtype=torch.int64)
+
+    res0 = pp0.store_kv_batch([
+        dict(rid="A", token_ids=t512, kv_indices=s512, state_slot=1),
+        dict(rid="B", token_ids=t256, kv_indices=s256, state_slot=2),
+    ])
+    assert res0 == [201, 202]
+
+    # PP1 has mismatched slot_count for A (256 vs 512) -> must abort BOTH 201 and 202
+    with pytest.raises(RuntimeError, match="rid/slot mismatch"):
+        pp1.store_kv_batch([
+            dict(rid="A", token_ids=t256, kv_indices=s256, state_slot=1),
+            dict(rid="B", token_ids=t256, kv_indices=s256, state_slot=2),
+        ])
+    assert launched == []
+    assert [tid for tid, _ in aborted] == [201, 202]
