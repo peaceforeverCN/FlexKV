@@ -1515,10 +1515,14 @@ def test_pp_store_non_leader_stage_reject_aborts_coordinator_without_hang():
 
         conn._sync_ctx = _FakeSync()
         if pp_rank == 0:
+            next_tid = {"v": 99}
+
             class _FakeKVM:
                 @staticmethod
                 def put_match_batch(reqs, validate_slots=None):
-                    return [(99, np.ones(len(reqs[0]["token_ids"]), dtype=np.bool_), True)]
+                    tid = next_tid["v"]
+                    next_tid["v"] += 1
+                    return [(tid, np.ones(len(reqs[0]["token_ids"]), dtype=np.bool_), True)]
 
                 @staticmethod
                 def cancel(tids):
@@ -1534,6 +1538,7 @@ def test_pp_store_non_leader_stage_reject_aborts_coordinator_without_hang():
 
     tokens = np.arange(256, dtype=np.int64)
     slots = torch.arange(256, dtype=torch.int64)
+    # 1) Batch A: PP1 is missing its local snapshot -> coordinator aborts task 99
     res0 = pp0.store_kv_batch([dict(rid="r1", token_ids=tokens, kv_indices=slots, state_slot=5)])
     res1 = pp1.store_kv_batch([dict(
         rid="r1", token_ids=tokens, kv_indices=slots, state_slot=5,
@@ -1548,6 +1553,17 @@ def test_pp_store_non_leader_stage_reject_aborts_coordinator_without_hang():
     assert "missing local store snapshot" in aborted[0][1]
     assert pp0._inflight_stores == {"r1": 99}
     assert pp1._inflight_stores == {"r1": 99}
+
+    # 2) Batch B: subsequent request succeeds on both stages and launches D2H cleanly
+    res0_b = pp0.store_kv_batch([dict(rid="r2", token_ids=tokens, kv_indices=slots, state_slot=6)])
+    res1_b = pp1.store_kv_batch([dict(rid="r2", token_ids=tokens, kv_indices=slots + 256, state_slot=9)])
+    assert res0_b == [100]
+    assert res1_b == [100]
+    assert len(launched) == 1
+    assert launched[0][0] == 100
+    assert sorted(launched[0][1].keys()) == [0, 1]
+    assert int(launched[0][2][0][0]) == 6
+    assert int(launched[0][2][1][0]) == 9
 
 
 def test_pp_store_leader_stage_reject_skips_match_and_returns_minus_one():
