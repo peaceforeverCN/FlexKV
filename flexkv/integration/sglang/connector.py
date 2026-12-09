@@ -248,7 +248,7 @@ class _PrefetchLookup:
 
 @dataclass(frozen=True)
 class _IndexerBufferGroup:
-    """Physical indexer buffers plus their original layer ids."""
+    """Physical Index-K buffers and their positions in the Full attention pool."""
 
     buffers: Tuple[torch.Tensor, ...]
     layer_indices: Tuple[int, ...]
@@ -365,6 +365,8 @@ class FlexKVConnector:
       * ``reset`` / ``shutdown``.
     """
 
+    supports_draft_cache = True
+    supports_mamba_draft_cache = True
     _chunked_namespace_supported = True
 
     @property
@@ -401,6 +403,7 @@ class FlexKVConnector:
         attn_cp_group: Any = None,
         state_groups: Optional[List[Dict[str, Any]]] = None,
         attention_layer_ids: Optional[List[int]] = None,
+        draft_kv_pools: Tuple[Any, ...] = (),
     ) -> None:
         self.page_size = int(page_size)
         self._mamba_state_groups = list(state_groups or [])
@@ -502,6 +505,9 @@ class FlexKVConnector:
         self._is_dsv4 = getattr(sgl_model_config, "is_deepseek_v4_arch", False)
         self._dsv4_layer_groups: List[Dict[str, Any]] = []
         self._dsv4_state_groups: List[Dict[str, Any]] = []
+        self._draft_cache_plan = None
+        self._draft_kv_pools = tuple(draft_kv_pools)
+        self.cache_format_namespace = None
         self._deduplicate_indexer_group = os.getenv(
             "FLEXKV_DEDUP_INDEXER_GROUP", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}
@@ -521,6 +527,55 @@ class FlexKVConnector:
             )
 
         kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
+        if self._draft_kv_pools:
+            if self.model_config.pp_size != 1 or self.model_config.kv_dim != 1:
+                raise NotImplementedError("FlexKV draft caches currently require PP1 MLA/DeepSeek pools")
+            from flexkv.integration.sglang.draft_cache import (
+                build_draft_cache_plan, standard_target_groups,
+            )
+            attention_ids = self._attention_layer_ids if self.has_mamba else None
+            target_pool = kvcache
+            draft_layer_start = None
+            if self.has_mamba:
+                if not attention_ids or indexer_group is None or self._is_dsv4:
+                    raise NotImplementedError("FlexKV Mamba draft requires a hybrid DSA target")
+                target_pool = kvcache.full_kv_pool
+                draft_layer_start = self.model_config.num_layers
+            target_layers = len(attention_ids) if attention_ids else self.rank_info.num_layers_per_pp_stage
+            target_groups = (self._dsv4_layer_groups if self._is_dsv4 else
+                             standard_target_groups(target_pool, self.page_size, target_layers,
+                                                    indexer_group, target_layer_ids=attention_ids))
+            self._draft_cache_plan = build_draft_cache_plan(
+                target_pool=target_pool, draft_pools=self._draft_kv_pools,
+                target_layers=target_layers, page_size=self.page_size,
+                target_groups=target_groups, is_dsv4=self._is_dsv4,
+                draft_layer_start=draft_layer_start,
+                identity={key: getattr(server_args, key, None) for key in (
+                    "model_path", "revision", "speculative_algorithm",
+                    "speculative_draft_model_path", "speculative_draft_model_revision",
+                    "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
+                    "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
+                    "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size")},
+            )
+            self.cache_format_namespace = "sglang-draft-cache-v1:" + self._draft_cache_plan.fingerprint
+            self._dsv4_layer_groups = self._draft_cache_plan.full_groups
+            if not self.has_mamba:
+                kv_caches = [buffer for group in self._dsv4_layer_groups for buffer in group["buffers"]]
+                indexer_group = None
+            model_config = replace(self.model_config,
+                num_layers=self._draft_cache_plan.transfer_layers, layer_groups=None)
+            model_config.freeze()
+            self.model_config = self.flexkv_config.model_config = model_config
+            self.rank_info = replace(self.rank_info, model_config=model_config,
+                                     pp_end_layer=self._draft_cache_plan.transfer_layers)
+            self.cache_config._num_layers_per_pp_stage = self._draft_cache_plan.transfer_layers
+            if self.cache_config.swa is not None:
+                self.cache_config.swa.num_swa_layers = self._draft_cache_plan.transfer_layers
+                if len(self._draft_cache_plan.swa_groups) > 1:
+                    self.cache_config.swa.multi_group = True
+            logger.info("[FlexKV] draft cache modes=%s target_layers=%d transfer_layers=%d format=%s",
+                        self._draft_cache_plan.modes, target_layers,
+                        self._draft_cache_plan.transfer_layers, self.cache_format_namespace)
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
             buffers = self._swa_kv_pool.kv_buffer
             snapshot_bytes = sum(
@@ -531,6 +586,11 @@ class FlexKVConnector:
                     int(group["sub_page_size"]) * buffer[0].numel() * buffer.element_size()
                     for buffer in group["buffers"]
                 )
+            if getattr(self, "_draft_cache_plan", None) is not None:
+                snapshot_bytes += sum(buffer[0].numel() * buffer.element_size()
+                    for group in self._draft_cache_plan.swa_groups
+                    for buffer in group["buffers"]
+                    if not any(buffer is target for target in buffers))
             self.cache_config.swa.snapshot_bytes = snapshot_bytes
             # Replace the bootstrap estimate with the width the GPU pool really
             # has. The estimate assumed the V4 paged layout (584 B/token padded
@@ -550,6 +610,8 @@ class FlexKVConnector:
         )
         if has_any_mamba:
             self._configure_mamba_registration(kv_caches, indexer_group)
+            if self._draft_cache_plan is not None:
+                kv_caches = [buffer for group in self._draft_cache_plan.full_groups for buffer in group["buffers"]]
         self._apply_layer_groups_for_cache_sizing(kv_caches, indexer_group)
         if self._is_dsv4 and self.cache_config.swa is not None:
             swa_caches, _, swa_layer_groups, _, _ = self._build_dsv4_swa_registration()
@@ -4362,7 +4424,18 @@ class FlexKVConnector:
             or not hasattr(kvcache, "register_layer_transfer_counter")
         ):
             return
-        kvcache.register_layer_transfer_counter(self.layer_done_counter)
+        if getattr(self, "_draft_cache_plan", None) is None:
+            kvcache.register_layer_transfer_counter(self.layer_done_counter)
+            return
+        from flexkv.integration.sglang.draft_cache import (
+            DraftTransferCounter, TargetDraftTransferCounter,
+        )
+        plan = self._draft_cache_plan
+        kvcache.register_layer_transfer_counter(TargetDraftTransferCounter(
+            self.layer_done_counter, plan.target_layers, plan.transfer_layers))
+        for pool in self._draft_kv_pools:
+            pool.register_layer_transfer_counter(DraftTransferCounter(
+                self.layer_done_counter, plan.transfer_layers))
 
     @property
     def layerwise_pipelined(self) -> bool:
@@ -4832,14 +4905,17 @@ class FlexKVConnector:
         self, kvcache: Any
     ) -> Tuple[List[torch.Tensor], Optional[_IndexerBufferGroup]]:
         """Resolve the GPU buffers and describe heterogeneous DSv4 pools."""
+        hybrid_dsa = self.has_mamba and getattr(kvcache, "use_dsa", False)
         if self.has_mamba:
-            # HybridLinearKVPool owns Mamba and Full pools separately. Only
-            # unwrap the local buffer source: self._kvcache must retain the
-            # hybrid pool for registration guards and lifecycle callbacks.
+            # Keep the hybrid owner intact; only resolve buffers from its Full pool.
             kvcache = getattr(kvcache, "full_kv_pool", kvcache)
         indexer_buffers = getattr(kvcache, "index_k_with_scale_buffer", None)
+        if hybrid_dsa and not indexer_buffers:
+            raise ValueError("Mamba + DSA requires live Index-K buffers from the Full pool")
         if indexer_buffers:
-            if self._deduplicate_indexer_group:
+            # In the hybrid path, only register real Index-K owners: skip-topk
+            # placeholders must not become duplicate destinations for a restore.
+            if self.has_mamba or self._deduplicate_indexer_group:
                 indexer_group = self._compact_indexer_buffers(
                     indexer_buffers,
                     getattr(kvcache, "skip_topk_layers", ()),
@@ -5170,34 +5246,39 @@ class FlexKVConnector:
         self,
         kv_caches: List[torch.Tensor],
         indexer_group: _IndexerBufferGroup,
+        *,
+        attention_layer_ids: Optional[List[int]] = None,
     ) -> List[LayerGroupSpec]:
         _, num_kv_heads, head_size = kv_caches[0].shape
-        if indexer_group.logical_layer_count != self.rank_info.num_layers_per_pp_stage:
+        if attention_layer_ids is None:
+            attention_layer_ids = list(range(self.rank_info.num_layers_per_pp_stage))
+        indexer_buffers = indexer_group.buffers
+        indexer_indices = indexer_group.layer_indices
+        if indexer_group.logical_layer_count != len(attention_layer_ids):
             raise RuntimeError(
                 "FlexKV indexer logical layer count mismatch: "
                 f"indexer={indexer_group.logical_layer_count} "
-                f"pp_stage={self.rank_info.num_layers_per_pp_stage}"
+                f"attention_layers={len(attention_layer_ids)}"
             )
-        indexer_buffers = indexer_group.buffers
+        if (not indexer_buffers or len(indexer_buffers) != len(indexer_indices)
+                or any(i < 0 or i >= len(attention_layer_ids) for i in indexer_indices)):
+            raise ValueError("FlexKV indexer buffers must map to valid attention layer IDs")
         return [
             LayerGroupSpec(
-                num_layers=self.rank_info.num_layers_per_pp_stage,
+                num_layers=len(attention_layer_ids),
                 num_kv_heads=num_kv_heads,
                 head_size=head_size,
-                layer_indices=list(range(self.rank_info.num_layers_per_pp_stage)),
+                layer_indices=list(attention_layer_ids),
                 compress_ratio=1,
                 dtype=kv_caches[0].dtype,
             ),
             LayerGroupSpec(
                 num_layers=len(indexer_buffers),
                 num_kv_heads=1,
-                # GLM DSA stores one flattened index+scale row per complete
-                # KV page: [num_pages, page_size * (head + scale)]. The
-                # physical GPU layout therefore has tokens_per_block=1.
-                # Describe that row as one page so the worker does not
-                # multiply it by page_size a second time.
+                # Each row already packs index keys and scales for one entire
+                # Full KV page, regardless of the DSA pooling factor.
                 head_size=indexer_buffers[0].shape[1],
-                layer_indices=list(indexer_group.layer_indices),
+                layer_indices=[attention_layer_ids[i] for i in indexer_indices],
                 compress_ratio=self.page_size,
                 dtype=indexer_buffers[0].dtype,
             ),
@@ -5546,6 +5627,12 @@ class FlexKVConnector:
         if (self._is_dsv4 or getattr(self._kvcache, "swa_kv_pool", None) is not None
                 or self._swa_kv_pool is not None):
             raise ValueError("Mamba currently supports plain FULL/DSA + MAMBA without SWA")
+        draft_plan = getattr(self, "_draft_cache_plan", None)
+        if draft_plan is not None:
+            if self.cache_config.enable_ssd or self.cache_config.enable_remote:
+                raise ValueError("Mamba + DSA draft currently supports only the CPU cache tier")
+            if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
+                raise ValueError("Mamba + DSA draft requires non-layerwise restore")
         if os.getenv("FLEXKV_SERVER_LAUNCH_MODE", "embedded").lower() == "external":
             raise ValueError("Mamba external server registration requires layout negotiation (not supported)")
         if self.model_config.tp_size > 1 and not self._sync_ctx.needs_sync:
@@ -5556,13 +5643,16 @@ class FlexKVConnector:
                 or any(i < 0 or i >= self.model_config.num_layers for i in ids)):
             raise ValueError("Mamba requires exact attention_layer_ids matching the Full KV buffers")
         sample = kv_caches[0]
+        # SGLang can export live FP8 storage as uint8, not a converted copy.
+        full_dtypes = (torch.float32, torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.uint8)
         if (self.model_config.kv_dim not in (1, 2) or sample.ndim != 3
                 or any(dim <= 0 for dim in sample.shape)
-                or sample.dtype not in (torch.float32, torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.uint8)
+                or sample.dtype not in full_dtypes
                 or any(b.shape != sample.shape or b.dtype != sample.dtype
+                       or b.device != sample.device
                        or not b[0].is_contiguous() or b.stride(0) != b[0].numel()
                        for b in kv_caches)):
-            raise ValueError("Mamba Full KV buffers require uniform contiguous 3D rows")
+            raise ValueError("Mamba Full KV buffers require uniform contiguous 3D storage rows")
         if ((self.page_size * sample[0].numel() * sample.element_size()) % 8
                 or any(b.data_ptr() % 8 for b in kv_caches)):
             raise ValueError("Mamba Full KV blocks must be 8-byte aligned for native transfer")
@@ -5576,28 +5666,48 @@ class FlexKVConnector:
         # num_layers remains L, while its layout has kv_dim=2 and 2L handles;
         # the native SGLANG backend indexes kv_idx * num_layers + layer_idx.
         stage_offset = self.rank_info.pp_start_layer if self._uses_pp_stage_layout() else 0
-        full_specs = [LayerGroupSpec(
-            num_layers=len(ids), num_kv_heads=int(sample.shape[1]), head_size=int(sample.shape[2]),
-            layer_indices=[i - stage_offset for i in ids], dtype=sample.dtype,
-        )]
-        if indexer_group is not None:
-            idx_bufs = list(indexer_group.buffers)
-            if indexer_group.logical_layer_count != len(ids):
-                raise ValueError(
-                    "Mamba indexer logical layer count must match Full KV layers: "
-                    f"indexer={indexer_group.logical_layer_count} vs full={len(ids)}"
-                )
-            indexer_layer_indices = [
-                ids[idx] - stage_offset for idx in indexer_group.layer_indices
-            ]
-            full_specs.append(LayerGroupSpec(
-                num_layers=len(idx_bufs),
-                num_kv_heads=1,
-                head_size=int(idx_bufs[0].shape[1]),
-                layer_indices=indexer_layer_indices,
-                compress_ratio=self.page_size,
-                dtype=idx_bufs[0].dtype,
-            ))
+        stage_ids = [i - stage_offset for i in ids]
+        if indexer_group is None:
+            full_specs = [LayerGroupSpec(
+                num_layers=len(ids), num_kv_heads=int(sample.shape[1]), head_size=int(sample.shape[2]),
+                layer_indices=stage_ids, dtype=sample.dtype,
+            )]
+        else:
+            full_pool = getattr(self._kvcache, "full_kv_pool", self._kvcache)
+            kpool = int(getattr(full_pool, "index_kpool", 1))
+            # A cached prefix ends on a page boundary, so it cannot need
+            # request-private entries from an unfinished Index-K pool.
+            if (self.model_config.kv_dim != 1 or global_heads != 1
+                    or sample.shape[0] < self.page_size
+                    or getattr(full_pool, "dcp_replicated", False)
+                    or getattr(full_pool, "page_size", self.page_size) != self.page_size
+                    or kpool <= 0 or self.page_size % kpool):
+                raise ValueError("Mamba + DSA requires replicated combined KV and whole Index-K pages")
+            buffers = indexer_group.buffers
+            if (not buffers or any(
+                    b.ndim != 2 or b.shape != buffers[0].shape
+                    or b.shape[0] < sample.shape[0] // self.page_size
+                    or b.shape[1] <= 0 or b.shape[1] % 8 or b.data_ptr() % 8
+                    or b.dtype != torch.uint8 or b.device != sample.device
+                    or not b.is_contiguous() for b in buffers)):
+                raise ValueError("Mamba + DSA requires contiguous, 8-byte aligned uint8 Index-K page rows")
+            if (tp_size > 1 and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
+                    and any(nbytes % (8 * tp_size) for nbytes in (
+                        self.page_size * sample[0].numel() * sample.element_size(), buffers[0].shape[1],
+                    ))):
+                raise ValueError("Mamba + DSA sharded TP requires 8-byte aligned shards; use rank0_only")
+            full_specs = self._build_indexer_layer_group_specs(
+                kv_caches, indexer_group, attention_layer_ids=stage_ids,
+            )
+        state_excluded_ids = set(ids)
+        if draft_plan is not None:
+            full_specs = self._build_dsv4_layer_group_specs()
+            divisor = (tp_size if GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded" else 1)
+            for group in draft_plan.full_groups:
+                for buffer in group["buffers"]:
+                    if buffer.data_ptr() % 8 or buffer.shape[1] * buffer.element_size() % (8 * divisor):
+                        raise ValueError("Mamba draft KV requires 8-byte aligned page rows and TP shards")
+            state_excluded_ids.update(i for spec in full_specs for i in spec.layer_indices)
         specs, layouts, handles = [], [], []
         state_slots = None
         names = set()
@@ -5606,8 +5716,8 @@ class FlexKVConnector:
             if not buffers or len(buffers) != len(layer_ids) or group["name"] in names:
                 raise ValueError("Mamba groups need unique names and one buffer per layer")
             names.add(group["name"])
-            if set(layer_ids) & set(ids):
-                raise ValueError("Mamba and Full attention layer ids must be disjoint")
+            if state_excluded_ids.intersection(layer_ids):
+                raise ValueError("Mamba and Full/draft attention layer ids must be disjoint")
             sample = buffers[0]
             if sample.ndim < 2 or sample.shape[0] <= 0 or sample.dtype not in (torch.float32, torch.float16, torch.bfloat16):
                 raise ValueError("Mamba state must use non-empty, full-precision slot rows")
@@ -5686,7 +5796,7 @@ class FlexKVConnector:
     ) -> None:
         if self.model_config.layer_groups is None:
             layer_groups = None
-            if self._is_dsv4:
+            if self._is_dsv4 or getattr(self, "_draft_cache_plan", None) is not None:
                 layer_groups = self._build_dsv4_layer_group_specs()
             elif indexer_group is not None:
                 layer_groups = self._build_indexer_layer_group_specs(
@@ -5890,7 +6000,7 @@ class FlexKVConnector:
         indexer_group: Optional[_IndexerBufferGroup] = None,
     ) -> None:
         assert len(kv_caches) > 0
-        if self._is_dsv4:
+        if self._is_dsv4 or getattr(self, "_draft_cache_plan", None) is not None:
             self._register_dsv4_to_server(kv_caches)
         else:
             self._register_standard_to_server(kv_caches, indexer_group)
@@ -5910,6 +6020,7 @@ class FlexKVConnector:
         # FlexKV uses num_kv_heads == 1 for KV shared across all TP ranks.
         # TODO: represent partial KV-head replication when 1 < global heads < TP.
 
+        has_mamba = self.has_mamba
         gpu_layout = KVCacheLayout(
             type=KVCacheLayoutType.LAYERFIRST,
             num_layer=self.rank_info.num_layers_per_pp_stage,
@@ -5941,54 +6052,36 @@ class FlexKVConnector:
                 num_kv_heads=1,
             )
 
-        if indexer_group is not None and indexer_layout is not None:
-            indexer_buffers = indexer_group.buffers
-            if self.has_mamba:
-                local_full_groups = (
+        registration = {}
+        if has_mamba or indexer_layout is not None:
+            if has_mamba:
+                full_layout = replace(gpu_layout, num_layer=len(self._attention_layer_ids))
+                layer_groups = (
                     self.model_config.pp_stage_layer_groups(self.rank_info.pp_rank)
                     if self.model_config.has_pp_stage_layout
                     else self.model_config.layer_groups
-                )
-                self.tp_client.register_to_server(
-                    kv_caches=list(kv_caches) + list(indexer_buffers),
-                    kv_layout=gpu_layout,
-                    layer_groups=local_full_groups,
-                    gpu_layouts=[
-                        replace(gpu_layout, num_layer=len(self._attention_layer_ids)),
-                        indexer_layout,
-                    ],
-                    handles_per_group=[list(kv_caches), list(indexer_buffers)],
-                    **self._mamba_registration,
                 )
             else:
-                self.tp_client.register_to_server(
-                    kv_caches=list(kv_caches) + list(indexer_buffers),
-                    kv_layout=gpu_layout,
-                    layer_groups=self._build_indexer_layer_group_specs(
-                        kv_caches, indexer_group
-                    ),
-                    gpu_layouts=[gpu_layout, indexer_layout],
-                    handles_per_group=[list(kv_caches), list(indexer_buffers)],
-                )
-        else:
-            full_registration = {}
-            if self.has_mamba:
-                local_full_groups = (
-                    self.model_config.pp_stage_layer_groups(self.rank_info.pp_rank)
-                    if self.model_config.has_pp_stage_layout
-                    else self.model_config.layer_groups
-                )
-                full_registration = dict(
-                    layer_groups=local_full_groups,
-                    gpu_layouts=[replace(gpu_layout, num_layer=len(self._attention_layer_ids))],
-                    handles_per_group=[list(kv_caches)],
-                    **self._mamba_registration,
-                )
-            self.tp_client.register_to_server(
-                kv_caches=kv_caches,
-                kv_layout=gpu_layout,
-                **full_registration,
+                full_layout = gpu_layout
+                layer_groups = self._build_indexer_layer_group_specs(kv_caches, indexer_group)
+            layouts = [full_layout]
+            handles = [list(kv_caches)]
+            if indexer_layout is not None:
+                layouts.append(indexer_layout)
+                handles.append(list(indexer_buffers))
+                kv_caches = handles[0] + handles[1]
+            registration = dict(
+                layer_groups=layer_groups,
+                gpu_layouts=layouts,
+                handles_per_group=handles,
             )
+            if has_mamba:
+                registration.update(self._mamba_registration)
+        self.tp_client.register_to_server(
+            kv_caches=kv_caches,
+            kv_layout=gpu_layout,
+            **registration,
+        )
         logger.info("[FlexKV] Registered KV caches to server %s", self._label)
 
     @staticmethod
@@ -6074,6 +6167,8 @@ class FlexKVConnector:
             or not self.cache_config.enable_swa_transfer
         ):
             return (None, None, None, None, None)
+        if getattr(self, "_draft_cache_plan", None) is not None and self._draft_cache_plan.swa_groups:
+            return self._build_draft_swa_registration()
         swa_pool = self._swa_kv_pool
         swa_buffers = list(getattr(swa_pool, "kv_buffer", []))
         if swa_buffers:
@@ -6153,6 +6248,35 @@ class FlexKVConnector:
 
         return (swa_caches, swa_layout, swa_layer_groups, swa_gpu_layouts,
                 swa_handles_per_group)
+
+    def _build_draft_swa_registration(self):
+        """Native groups for one atomic target/draft SWA snapshot."""
+        if getattr(self, "_draft_cache_plan", None) is not None and self._draft_cache_plan.swa_groups:
+            groups = list(self._draft_cache_plan.swa_groups)
+            for state in self._dsv4_state_groups:
+                groups.append(dict(state, sub_page_size=state["sub_page_size"]))
+            layouts, specs, handles = [], [], []
+            for group in groups:
+                sample = group["buffers"][0]
+                page = int(group["sub_page_size"])
+                # Paged state groups store one ring row per token; their raw
+                # tensors have not yet been viewed as page rows.
+                is_state = "head_size" in group
+                width = int(group["head_size"]) if is_state else sample.shape[1] // page
+                pages = sample.shape[0] // page if is_state else sample.shape[0]
+                layouts.append(KVCacheLayout(type=KVCacheLayoutType.LAYERFIRST,
+                    num_layer=len(group["buffers"]), num_block=pages,
+                    tokens_per_block=page, num_head=1, head_size=width,
+                    kv_dim=1, num_kv_heads=1))
+                specs.append(LayerGroupSpec(num_layers=len(group["layer_ids"]),
+                    num_kv_heads=1, head_size=width, layer_indices=list(group["layer_ids"]),
+                    compress_ratio=int(group["ratio"]), dtype=sample.dtype))
+                handles.append(list(group["buffers"]))
+            first = layouts[0]
+            primary = KVCacheLayout(type=first.type, num_layer=self._draft_cache_plan.transfer_layers,
+                num_block=first.num_block, tokens_per_block=first.tokens_per_block,
+                num_head=first.num_head, head_size=first.head_size, kv_dim=1, num_kv_heads=1)
+            return ([b for group in handles for b in group], primary, specs, layouts, handles)
 
     def _register_dsv4_to_server(self, kv_caches: List[torch.Tensor]) -> None:
         """Register DSv4 main KV groups plus SWA/state sidecars."""
@@ -6244,9 +6368,10 @@ class FlexKVConnector:
             swa_layer_groups=swa_layer_groups,
             swa_gpu_layouts=swa_gpu_layouts,
             swa_handles_per_group=swa_handles_per_group,
+            **(self._mamba_registration if self.has_mamba else {}),
         )
         logger.info(
-            "[FlexKV-DSv4] registered %d main groups, SWA=%s, state_groups=%d",
+            "[FlexKV] registered %d main groups, SWA=%s, state_groups=%d",
             len(layer_groups),
             swa_caches is not None,
             len(self._dsv4_state_groups),

@@ -777,6 +777,8 @@ class HugePageAllocator(BaseStorageAllocator):
         except Exception as e:  # noqa: BLE001
             if physical_tensor is not None:
                 free_hugepage_tensor(physical_tensor)
+            if os.getenv("FLEXKV_REQUIRE_HUGEPAGE_CPU_BUFFER", "0") == "1":
+                raise RuntimeError("Required hugepage CPU buffer could not be allocated") from e
             flexkv_logger.warning(
                 f"HugePage allocation failed ({e}); falling back to regular CPU memory."
             )

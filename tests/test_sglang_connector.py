@@ -12,6 +12,38 @@ from flexkv.integration.sglang.connector import FlexKVConnector
 pytestmark = pytest.mark.unit
 
 
+def test_draft_swa_registration_keeps_native_dtype_and_state_page_rows():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    target = [torch.zeros(4, 32, dtype=torch.uint8) for _ in range(2)]
+    draft = [torch.zeros(4, 32, dtype=torch.bfloat16)]
+    state = [torch.zeros(16, 8, dtype=torch.float32)]
+    connector._draft_cache_plan = SimpleNamespace(
+        transfer_layers=3,
+        swa_groups=[
+            dict(buffers=target, sub_page_size=4, layer_ids=[0, 1], ratio=1),
+            dict(buffers=draft, sub_page_size=4, layer_ids=[2], ratio=1),
+        ],
+    )
+    connector._dsv4_state_groups = [
+        dict(buffers=state, sub_page_size=4, head_size=8, layer_ids=[1], ratio=4)
+    ]
+    buffers, primary, specs, layouts, handles = connector._build_draft_swa_registration()
+    assert primary.num_layer == 3
+    assert [spec.dtype for spec in specs] == [torch.uint8, torch.bfloat16, torch.float32]
+    assert [spec.layer_indices for spec in specs] == [[0, 1], [2], [1]]
+    assert [(layout.num_block, layout.tokens_per_block, layout.head_size) for layout in layouts] == [
+        (4, 4, 8), (4, 4, 8), (4, 4, 8)
+    ]
+    assert [[tensor.data_ptr() for tensor in group] for group in handles] == [
+        [tensor.data_ptr() for tensor in target],
+        [tensor.data_ptr() for tensor in draft],
+        [tensor.data_ptr() for tensor in state],
+    ]
+    assert [tensor.data_ptr() for tensor in buffers] == [
+        tensor.data_ptr() for tensor in target + draft + state
+    ]
+
+
 def test_lookup_accepts_sglang_array_token_ids():
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
@@ -211,6 +243,7 @@ def test_restore_mappings_land_in_pinned_memory_on_one_host_wait():
 
 def _retrieve_connector(defer_wait):
     connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.model_config = SimpleNamespace(pp_size=1, nnodes=1)
     connector.defer_retrieve_wait = defer_wait
     connector._pending_lookups = {"r": 7}
     connector._pending_retrieves = []
@@ -219,7 +252,7 @@ def _retrieve_connector(defer_wait):
         is_sync_leader=True, needs_sync=False,
         should_send_slot_mapping_to_remote=False,
         scatter=MagicMock(side_effect=lambda value, **_: value),
-        all_reduce_min=MagicMock(side_effect=lambda value: value),
+        all_reduce_min=MagicMock(side_effect=lambda value, **_: value),
     )
     connector.kv_manager = MagicMock()
     connector.kv_manager.launch.side_effect = lambda **kwargs: kwargs["task_ids"]
@@ -305,10 +338,10 @@ def _batched_restore_connector(*, pipelined=True, synchronized=False, leader=Tru
     connector._layerwise_batch_launch_error = None
     connector._layerwise_generation = 0
     connector._sync_ctx = SimpleNamespace(
-        is_sync_leader=leader, needs_sync=synchronized,
+        is_sync_leader=leader, needs_sync=synchronized, needs_sync_without_pp=synchronized,
         should_send_slot_mapping_to_remote=False, world_rank=0,
         scatter=MagicMock(side_effect=lambda value, **_: value),
-        all_reduce_min=MagicMock(side_effect=lambda value: value),
+        all_reduce_min=MagicMock(side_effect=lambda value, **_: value),
     )
     connector.kv_manager = MagicMock()
     connector.kv_manager.server_client_mode = False
@@ -361,7 +394,7 @@ def test_owned_cpu_receipts_skip_readbacks_and_keep_c_producer_seal(monkeypatch)
     assert launch["swa_slot_mappings"][0].data_ptr() == swa.data_ptr()
     assert launch["as_batch"] and launch["layerwise_transfer"]
     assert connector._sync_ctx.scatter.call_count == 2
-    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is True
+    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is False
     slot = connector.seal_layerwise_batch()
     assert slot == 0
     connector.activate_layerwise_consumer(slot)
@@ -520,7 +553,7 @@ def test_empty_batch_still_participates_in_rank_agreement():
     connector = _batched_restore_connector(synchronized=True)
     connector.flush_layerwise_loads([])
     connector._sync_ctx.scatter.assert_called_once()
-    connector._sync_ctx.all_reduce_min.assert_called_once_with(1)
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(1, skip_pp=True)
     connector.kv_manager.launch.assert_not_called()
     assert connector.seal_layerwise_batch() == -1
 
@@ -904,7 +937,7 @@ def test_nonlayerwise_rank_ack_failure_preserves_ledger(phase):
             connector.flush_pending_retrieves()
         assert connector._pending_retrieves[0].drain_status == "success"
         connector._sync_ctx.scatter.side_effect = lambda value, **_: value
-        connector._sync_ctx.all_reduce_min.side_effect = lambda value: value
+        connector._sync_ctx.all_reduce_min.side_effect = lambda value, **_: value
         assert connector.flush_pending_retrieves() == 0
         connector.kv_manager.wait.assert_called_once()
     assert connector.kv_manager.launch.call_count == 1
@@ -1015,8 +1048,8 @@ def test_nonlayerwise_leader_wait_exception_still_enters_rank_agreement():
     with pytest.raises(RuntimeError, match="leader wait failed"):
         connector.flush_pending_retrieves()
     connector._sync_ctx.scatter.assert_called_once()
-    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is True
-    connector._sync_ctx.all_reduce_min.assert_called_once_with(0)
+    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is False
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(0, skip_pp=True)
     assert len(connector._pending_retrieves) == 1
 
 

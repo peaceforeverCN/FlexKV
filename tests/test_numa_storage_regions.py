@@ -105,8 +105,10 @@ def test_regular_allocator_publishes_only_successful_regions(monkeypatch, failur
     assert closed == ["mapping", 123]
 
 
+@pytest.mark.parametrize("required", [False, True])
 @pytest.mark.parametrize("failure", [None, "bind", "prefault", "allocate"])
-def test_hugepage_allocator_metadata_and_safe_fallback(monkeypatch, failure):
+def test_hugepage_allocator_metadata_and_safe_fallback(monkeypatch, failure, required):
+    monkeypatch.setenv("FLEXKV_REQUIRE_HUGEPAGE_CPU_BUFFER", "1" if required else "0")
     tensor = torch.empty(layout().get_total_elements(), dtype=torch.uint8)
     regions = install_mock_plan(monkeypatch, tensor, tensor.numel() + 32)
     freed = []
@@ -125,6 +127,12 @@ def test_hugepage_allocator_metadata_and_safe_fallback(monkeypatch, failure):
         monkeypatch.setattr(numa, "bind_range", fail)
     if failure == "prefault":
         monkeypatch.setattr(numa, "prefault_cpu_pool", fail)
+    if required and failure in {"prefault", "allocate"}:
+        with pytest.raises(RuntimeError, match="Required hugepage CPU buffer") as raised:
+            alloc.HugePageAllocator.allocate(layout(), torch.uint8)
+        assert isinstance(raised.value.__cause__, OSError)
+        assert freed == ([tensor] if failure == "prefault" else [])
+        return
     handle = alloc.HugePageAllocator.allocate(layout(), torch.uint8)
     if failure in {"prefault", "allocate"}:
         assert handle is fallback
@@ -238,7 +246,7 @@ def test_every_remote_worker_creation_forwards_its_pool_metadata():
              and isinstance(node.func.value, ast.Name)
              and node.func.value.id == "CPURemoteTransferWorker"
              and node.func.attr == "create_worker"]
-    assert len(calls) == 6
+    assert len(calls) == 8  # Full, SWA and Mamba remote staging.
     for call in calls:
         kwargs = {kw.arg: kw.value for kw in call.keywords}
         pool = kwargs["cpu_blocks"].func.value
