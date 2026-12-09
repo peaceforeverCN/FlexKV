@@ -1461,3 +1461,180 @@ def test_layerwise_pp_stage_load_rejects_remote2h(monkeypatch):
             15, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64),
             mamba_slot_mapping=np.array([1]), layerwise_transfer=True, counter_id=0,
         )
+
+
+def test_pp_store_non_leader_stage_reject_aborts_coordinator_without_hang():
+    """When a non-leader PP stage rejects a store batch (e.g. missing snapshot),
+    it must stay aligned through STORE_START and report failed=True so
+    PPStageMappingCoordinator aborts the task cleanly instead of stranding peers."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+    from flexkv.kvtask import PPStageMappingCoordinator
+
+    launched = []
+    aborted = []
+    coord = PPStageMappingCoordinator(
+        pp_size=2,
+        on_ready=lambda tid, fm, mm: launched.append((tid, fm, mm)),
+        on_abort=lambda tid, reason: aborted.append((tid, reason)),
+    )
+    scattered = {}
+
+    def _make_connector(pp_rank: int):
+        conn = FlexKVConnector.__new__(FlexKVConnector)
+        conn.page_size = 256
+        conn._mamba_state_groups = (object(),)
+        conn._inflight_stores = {}
+        conn._inflight_store_contexts = {}
+        conn._pending_store_batch = None
+        conn.rank_info = SimpleNamespace(pp_rank=pp_rank)
+        conn._uses_pp_stage_mapping = lambda: True
+        conn._new_op_context = lambda op, rid, srid=None: SimpleNamespace(op=op, rid=rid, task_id=-1)
+        conn._log_cache_op = lambda *a, **kw: None
+        conn._note_store_launched = lambda: None
+        conn._mamba_slot_mapping = lambda s: None if s is None else np.array([int(s)], dtype=np.int64)
+        conn._report_pp_stage_mapping = lambda tid, sm, msm=None, failed=False, error=None: coord.report(
+            task_id=tid, pp_rank=pp_rank, slot_mapping=sm, mamba_slot_mapping=msm,
+            failed=failed, error=error,
+        )
+
+        class _FakeSync:
+            is_sync_leader = (pp_rank == 0)
+            is_pp_stage_leader = True
+            needs_sync = True
+            needs_sync_without_pp = False
+            should_send_slot_mapping_to_remote = False
+            is_cross_node_pp = False
+            pp_size = 2
+
+            @staticmethod
+            def scatter(payload, channel=None, **kw):
+                if pp_rank == 0:
+                    scattered["payload"] = payload
+                return scattered["payload"]
+
+        conn._sync_ctx = _FakeSync()
+        if pp_rank == 0:
+            class _FakeKVM:
+                @staticmethod
+                def put_match_batch(reqs, validate_slots=None):
+                    return [(99, np.ones(len(reqs[0]["token_ids"]), dtype=np.bool_), True)]
+
+                @staticmethod
+                def cancel(tids):
+                    pass
+
+            conn.kv_manager = _FakeKVM()
+        else:
+            conn.kv_manager = None
+        return conn
+
+    pp0 = _make_connector(0)
+    pp1 = _make_connector(1)
+
+    tokens = np.arange(256, dtype=np.int64)
+    slots = torch.arange(256, dtype=torch.int64)
+    res0 = pp0.store_kv_batch([dict(rid="r1", token_ids=tokens, kv_indices=slots, state_slot=5)])
+    res1 = pp1.store_kv_batch([dict(
+        rid="r1", token_ids=tokens, kv_indices=slots, state_slot=5,
+        validation_error="missing local store snapshot",
+    )])
+
+    assert res0 == [99]
+    assert res1 == [99]
+    assert launched == []
+    assert len(aborted) == 1
+    assert aborted[0][0] == 99
+    assert "missing local store snapshot" in aborted[0][1]
+    assert pp0._inflight_stores == {"r1": 99}
+    assert pp1._inflight_stores == {"r1": 99}
+
+
+def test_pp_store_leader_stage_reject_skips_match_and_returns_minus_one():
+    """When PP0 (global leader) rejects a store batch under PP, it skips put_match_batch
+    and scatters active=False so all PP stages return [-1] cleanly without deadlock."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    scattered = {}
+    match_calls = []
+
+    def _make_connector(pp_rank: int):
+        conn = FlexKVConnector.__new__(FlexKVConnector)
+        conn.page_size = 256
+        conn._mamba_state_groups = (object(),)
+        conn._inflight_stores = {}
+        conn._inflight_store_contexts = {}
+        conn._pending_store_batch = None
+        conn.rank_info = SimpleNamespace(pp_rank=pp_rank)
+        conn._uses_pp_stage_mapping = lambda: True
+        conn._new_op_context = lambda op, rid, srid=None: SimpleNamespace(op=op, rid=rid, task_id=-1)
+        conn._log_cache_op = lambda *a, **kw: None
+        conn._note_store_launched = lambda: None
+        conn._mamba_slot_mapping = lambda s: None if s is None else np.array([int(s)], dtype=np.int64)
+
+        class _FakeSync:
+            is_sync_leader = (pp_rank == 0)
+            is_pp_stage_leader = True
+            needs_sync = True
+            needs_sync_without_pp = False
+            should_send_slot_mapping_to_remote = False
+            is_cross_node_pp = False
+            pp_size = 2
+
+            @staticmethod
+            def scatter(payload, channel=None, **kw):
+                if pp_rank == 0:
+                    scattered["payload"] = payload
+                return scattered["payload"]
+
+        conn._sync_ctx = _FakeSync()
+        if pp_rank == 0:
+            class _FakeKVM:
+                @staticmethod
+                def put_match_batch(reqs, validate_slots=None):
+                    match_calls.append(reqs)
+                    return []
+
+            conn.kv_manager = _FakeKVM()
+        else:
+            conn.kv_manager = None
+        return conn
+
+    pp0 = _make_connector(0)
+    pp1 = _make_connector(1)
+
+    tokens = np.arange(256, dtype=np.int64)
+    slots = torch.arange(256, dtype=torch.int64)
+    res0 = pp0.store_kv_batch([dict(
+        rid="r2", token_ids=tokens, kv_indices=slots, state_slot=5,
+        validation_error="missing local store snapshot",
+    )])
+    res1 = pp1.store_kv_batch([dict(rid="r2", token_ids=tokens, kv_indices=slots, state_slot=5)])
+
+    assert match_calls == []
+    assert res0 == [-1]
+    assert res1 == [-1]
+    assert pp0._inflight_stores == {}
+    assert pp1._inflight_stores == {}
+
+
+def test_non_pp_store_reject_still_raises_value_error():
+    """Without PP stage mapping, store validation failure still raises ValueError immediately."""
+    from types import SimpleNamespace
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn.page_size = 256
+    conn._mamba_state_groups = ()
+    conn._inflight_stores = {}
+    conn._pending_store_batch = None
+    conn._uses_pp_stage_mapping = lambda: False
+    conn._sync_ctx = SimpleNamespace(needs_sync=False, needs_sync_without_pp=False, is_sync_leader=True)
+
+    with pytest.raises(ValueError, match="bad snapshot"):
+        conn._prepare_store_batch([dict(
+            rid="r3", token_ids=np.arange(256, dtype=np.int64),
+            kv_indices=torch.arange(256, dtype=torch.int64),
+            validation_error="bad snapshot",
+        )])

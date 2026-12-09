@@ -230,6 +230,7 @@ class _StoreAdmission:
     resetting: bool = False
     result: Optional[List[int]] = None
     error: str = ""
+    local_error: str = ""
     retain_slots: bool = False
     reset: bool = False
 
@@ -2640,13 +2641,13 @@ class FlexKVConnector:
         return self._complete_store_batch(batch)
 
     def _prepare_store_batch(self, stores: Sequence[dict]) -> _StoreAdmission:
+        if getattr(self, "_pending_store_batch", None) is not None:
+            raise ValueError("a store admission is already pending")
         contexts = []
         prepared = []
         snapshots = []
         local_error = ""
         try:
-            if getattr(self, "_pending_store_batch", None) is not None:
-                raise ValueError("a store admission is already pending")
             seen = set()
             for store in stores:
                 if store.get("validation_error"):
@@ -2689,14 +2690,40 @@ class FlexKVConnector:
             valid = self._sync_ctx.all_reduce_min(int(not local_error), skip_pp=True)
         else:
             valid = int(not local_error)
+        stage_error = ""
         if not valid:
-            raise ValueError(local_error or "another rank rejected the store batch")
-        if self.has_mamba and getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
+            stage_error = local_error or "another rank rejected the store batch"
+        elif self.has_mamba and getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
             local_slots = [int(s["mamba_slot_mapping"][0]) if s["mamba_slot_mapping"] is not None else -1
                            for s in snapshots]
             minimum, maximum = self._sync_ctx.all_reduce_minmax_values(local_slots, skip_pp=True)
             if minimum != maximum:
-                raise ValueError("Mamba store state_slot differs across TP ranks")
+                stage_error = "Mamba store state_slot differs across TP ranks"
+        if stage_error:
+            if not self._uses_pp_stage_mapping():
+                raise ValueError(stage_error)
+            # Under PP independent-slot mapping, raising here would skip
+            # scatter(STORE_START) and strand peer PP stages. Keep the batch
+            # aligned through STORE_START: if this is the global leader, it
+            # skips put_match_batch and broadcasts active=False; if a non-leader
+            # stage failed, its stage leader reports failed=True for each active
+            # task_id so PPStageMappingCoordinator aborts it cleanly.
+            pp_rank = getattr(getattr(self, "rank_info", None), "pp_rank", -1)
+            logger.warning(
+                "[FlexKV-PP] store batch rejected on pp_rank=%s; deferring abort through STORE_START: %s",
+                pp_rank,
+                stage_error,
+            )
+            stub_snapshots = [dict(s) for s in stores]
+            stub_prepared = [(None, None, 0) for _ in stores]
+            stub_contexts = [
+                self._new_op_context("store", s["rid"], s.get("sglang_req_id", _SGLANG_REQ_ID_UNSET))
+                for s in stores
+            ]
+            return _StoreAdmission(
+                stub_snapshots, stub_prepared, stub_contexts, [], [],
+                local_error=stage_error,
+            )
         if getattr(self, "_arrival_lookup_enabled", False) and self._sync_ctx.is_sync_leader:
             self._guard_arrival_lookups(snapshots, prepared)
         return _StoreAdmission(
@@ -2958,19 +2985,28 @@ class FlexKVConnector:
         for store, prepared_store, context, start in zip(stores, prepared, contexts, starts):
             rid = store["rid"]
             slots, swa, n = prepared_store
-            if start["rid"] != rid or start["slot_count"] != n:
+            if start["rid"] != rid or (start["active"] and not batch.local_error and start["slot_count"] != n):
                 raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
             if not start["active"]:
                 self._log_cache_op(
                     context, "complete", "skipped", direction="D2H",
-                    reason="already_cached" if n else "partial_block", tokens=0,
+                    reason="pp_stage_rejected" if batch.local_error else ("already_cached" if n else "partial_block"),
+                    tokens=0,
                 )
                 result.append(-1)
                 continue
             task_id = int(start["task_id"])
             if task_id < 0:
                 raise RuntimeError("[FlexKV] invalid store task id")
-            if self._uses_pp_stage_mapping() and self._sync_ctx.is_pp_stage_leader and not self._sync_ctx.is_sync_leader:
+            if batch.local_error and self._uses_pp_stage_mapping():
+                if self._sync_ctx.is_pp_stage_leader and not self._sync_ctx.is_sync_leader:
+                    self._report_pp_stage_mapping(
+                        task_id, None, None, failed=True, error=batch.local_error
+                    )
+                if rid in self._inflight_stores:
+                    result.append(-1)
+                    continue
+            elif self._uses_pp_stage_mapping() and self._sync_ctx.is_pp_stage_leader and not self._sync_ctx.is_sync_leader:
                 mask = np.asarray(start["unmatched_mask"], dtype=np.bool_)
                 if len(mask) != n:
                     raise RuntimeError("[FlexKV] invalid per-PP store mask")
