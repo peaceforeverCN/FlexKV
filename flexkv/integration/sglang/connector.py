@@ -367,6 +367,7 @@ class FlexKVConnector:
 
     supports_draft_cache = True
     supports_mamba_draft_cache = True
+    supports_pp_mamba_draft_cache = True
     _chunked_namespace_supported = True
 
     @property
@@ -404,7 +405,9 @@ class FlexKVConnector:
         state_groups: Optional[List[Dict[str, Any]]] = None,
         attention_layer_ids: Optional[List[int]] = None,
         draft_kv_pools: Tuple[Any, ...] = (),
+        pp_mamba_draft_cache: bool = False,
     ) -> None:
+        self._pp_mamba_draft_cache = pp_mamba_draft_cache
         self.page_size = int(page_size)
         self._mamba_state_groups = list(state_groups or [])
         self._attention_layer_ids = attention_layer_ids
@@ -527,54 +530,39 @@ class FlexKVConnector:
             )
 
         kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
+        if self._pp_mamba_draft_cache:
+            self._validate_pp_mamba_draft_cache()
+        plan_error = None
         if self._draft_kv_pools:
-            if self.model_config.pp_size != 1 or self.model_config.kv_dim != 1:
-                raise NotImplementedError("FlexKV draft caches currently require PP1 MLA/DeepSeek pools")
-            from flexkv.integration.sglang.draft_cache import (
-                build_draft_cache_plan, standard_target_groups,
-            )
-            attention_ids = self._attention_layer_ids if self.has_mamba else None
-            target_pool = kvcache
-            draft_layer_start = None
-            if self.has_mamba:
-                if not attention_ids or indexer_group is None or self._is_dsv4:
-                    raise NotImplementedError("FlexKV Mamba draft requires a hybrid DSA target")
-                target_pool = kvcache.full_kv_pool
-                draft_layer_start = self.model_config.num_layers
-            target_layers = len(attention_ids) if attention_ids else self.rank_info.num_layers_per_pp_stage
-            target_groups = (self._dsv4_layer_groups if self._is_dsv4 else
-                             standard_target_groups(target_pool, self.page_size, target_layers,
-                                                    indexer_group, target_layer_ids=attention_ids))
-            self._draft_cache_plan = build_draft_cache_plan(
-                target_pool=target_pool, draft_pools=self._draft_kv_pools,
-                target_layers=target_layers, page_size=self.page_size,
-                target_groups=target_groups, is_dsv4=self._is_dsv4,
-                draft_layer_start=draft_layer_start,
-                identity={key: getattr(server_args, key, None) for key in (
-                    "model_path", "revision", "speculative_algorithm",
-                    "speculative_draft_model_path", "speculative_draft_model_revision",
-                    "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
-                    "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
-                    "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size")},
-            )
-            self.cache_format_namespace = "sglang-draft-cache-v1:" + self._draft_cache_plan.fingerprint
+            try:
+                self._draft_cache_plan = self._build_local_draft_cache_plan(server_args, indexer_group)
+            except (AttributeError, ValueError, RuntimeError) as exc:
+                if not self._pp_mamba_draft_cache:
+                    raise
+                plan_error = exc
+        if self._pp_mamba_draft_cache and not self._sync_ctx.all_reduce_min(int(plan_error is None)):
+            raise ValueError("Invalid FlexKV PP tail draft cache layout") from plan_error
+        if self._draft_cache_plan is not None:
+            if not self._pp_mamba_draft_cache:
+                self.cache_format_namespace = "sglang-draft-cache-v1:" + self._draft_cache_plan.fingerprint
             self._dsv4_layer_groups = self._draft_cache_plan.full_groups
             if not self.has_mamba:
                 kv_caches = [buffer for group in self._dsv4_layer_groups for buffer in group["buffers"]]
                 indexer_group = None
-            model_config = replace(self.model_config,
-                num_layers=self._draft_cache_plan.transfer_layers, layer_groups=None)
-            model_config.freeze()
-            self.model_config = self.flexkv_config.model_config = model_config
-            self.rank_info = replace(self.rank_info, model_config=model_config,
-                                     pp_end_layer=self._draft_cache_plan.transfer_layers)
-            self.cache_config._num_layers_per_pp_stage = self._draft_cache_plan.transfer_layers
+            if not self._pp_mamba_draft_cache:
+                model_config = replace(self.model_config,
+                    num_layers=self._draft_cache_plan.transfer_layers, layer_groups=None)
+                model_config.freeze()
+                self.model_config = self.flexkv_config.model_config = model_config
+                self.rank_info = replace(self.rank_info, model_config=model_config,
+                                         pp_end_layer=self._draft_cache_plan.transfer_layers)
+                self.cache_config._num_layers_per_pp_stage = self._draft_cache_plan.transfer_layers
             if self.cache_config.swa is not None:
                 self.cache_config.swa.num_swa_layers = self._draft_cache_plan.transfer_layers
                 if len(self._draft_cache_plan.swa_groups) > 1:
                     self.cache_config.swa.multi_group = True
             logger.info("[FlexKV] draft cache modes=%s target_layers=%d transfer_layers=%d format=%s",
-                        self._draft_cache_plan.modes, target_layers,
+                        self._draft_cache_plan.modes, self._draft_cache_plan.target_layers,
                         self._draft_cache_plan.transfer_layers, self.cache_format_namespace)
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
             buffers = self._swa_kv_pool.kv_buffer
@@ -5299,6 +5287,70 @@ class FlexKVConnector:
             and bool(getattr(self.flexkv_config, "server_recv_port", None))
         )
 
+    def _build_local_draft_cache_plan(self, server_args, indexer_group):
+        from flexkv.integration.sglang.draft_cache import (
+            build_draft_cache_plan, standard_target_groups,
+        )
+
+        pp_draft = self._pp_mamba_draft_cache
+        if self.model_config.kv_dim != 1 or (self.model_config.pp_size != 1 and not pp_draft):
+            raise NotImplementedError("FlexKV draft caches require PP1 or the PP Mamba draft path")
+        attention_ids = self._attention_layer_ids if self.has_mamba else None
+        target_pool = self._kvcache
+        draft_layer_start = None
+        if self.has_mamba:
+            if not attention_ids or indexer_group is None or self._is_dsv4:
+                raise NotImplementedError("FlexKV Mamba draft requires a hybrid DSA target")
+            target_pool = target_pool.full_kv_pool
+            draft_layer_start = self.model_config.num_layers
+            if pp_draft:
+                offset = self.rank_info.pp_start_layer
+                attention_ids = [i - offset for i in attention_ids]
+                draft_layer_start = self.rank_info.num_layers_per_pp_stage
+                if any(not 0 <= i < draft_layer_start for i in attention_ids):
+                    raise ValueError("Target layers must belong to the draft-owning PP stage")
+                draft, = self._draft_kv_pools
+                if draft.layer_num != 1:
+                    raise ValueError("PP Mamba draft requires a single NextN layer")
+        target_layers = len(attention_ids) if attention_ids else self.rank_info.num_layers_per_pp_stage
+        target_groups = (self._dsv4_layer_groups if self._is_dsv4 else
+                         standard_target_groups(target_pool, self.page_size, target_layers,
+                                                indexer_group, target_layer_ids=attention_ids))
+        return build_draft_cache_plan(
+            target_pool=target_pool, draft_pools=self._draft_kv_pools,
+            target_layers=target_layers, page_size=self.page_size,
+            target_groups=target_groups, is_dsv4=self._is_dsv4,
+            draft_layer_start=draft_layer_start,
+            identity={key: getattr(server_args, key, None) for key in (
+                "model_path", "revision", "speculative_algorithm",
+                "speculative_draft_model_path", "speculative_draft_model_revision",
+                "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
+                "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
+                "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size")},
+        )
+
+    def _validate_pp_mamba_draft_cache(self) -> None:
+        if not self._uses_pp_stage_layout() or self._sync_ctx.pp_cpu_group is None:
+            raise ValueError("PP Mamba draft requires a single-node PP group")
+        if not self._sync_ctx.needs_sync:
+            raise ValueError("PP Mamba draft requires FlexKV collective synchronization")
+        if not self.flexkv_config.server_recv_port:
+            raise ValueError("PP Mamba draft requires an independent stage mapping relay")
+        if (self.cache_config.enable_ssd or self.cache_config.enable_remote
+                or self.cache_config.enable_kv_sharing or self._chunked_prefetch
+                or GLOBAL_CONFIG_FROM_ENV.enable_radixshmem
+                or GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
+                or int(os.environ.get("FLEXKV_RESTORE_DEFER_WAIT", "0"))
+                or _arrival_lookup_opt_in(False)):
+            raise ValueError("PP Mamba draft requires synchronous CPU-only cache without prefetch")
+        expected_pools = int(self.rank_info.pp_rank == self.model_config.pp_size - 1)
+        local_ok = (
+            self.model_config.kv_dim == 1 and bool(self._mamba_state_groups)
+            and not self._is_dsv4 and len(self._draft_kv_pools) == expected_pools
+        )
+        if not self._sync_ctx.all_reduce_min(int(local_ok)):
+            raise ValueError("PP Mamba draft requires hybrid MLA stages and exactly one tail draft pool")
+
     def _pp_stage_relay_endpoint(self) -> str:
         base = self.flexkv_config.server_recv_port
         if GLOBAL_CONFIG_FROM_ENV.server_client_mode:
@@ -5699,7 +5751,7 @@ class FlexKVConnector:
             full_specs = self._build_indexer_layer_group_specs(
                 kv_caches, indexer_group, attention_layer_ids=stage_ids,
             )
-        state_excluded_ids = set(ids)
+        state_excluded_ids = set(stage_ids)
         if draft_plan is not None:
             full_specs = self._build_dsv4_layer_group_specs()
             divisor = (tp_size if GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded" else 1)
@@ -5716,7 +5768,8 @@ class FlexKVConnector:
             if not buffers or len(buffers) != len(layer_ids) or group["name"] in names:
                 raise ValueError("Mamba groups need unique names and one buffer per layer")
             names.add(group["name"])
-            if state_excluded_ids.intersection(layer_ids):
+            local_layer_ids = [i - stage_offset for i in layer_ids]
+            if state_excluded_ids.intersection(local_layer_ids):
                 raise ValueError("Mamba and Full/draft attention layer ids must be disjoint")
             sample = buffers[0]
             if sample.ndim < 2 or sample.shape[0] <= 0 or sample.dtype not in (torch.float32, torch.float16, torch.bfloat16):
@@ -5732,7 +5785,7 @@ class FlexKVConnector:
             width = int(sample[0].numel())
             specs.append(LayerGroupSpec(num_layers=len(buffers), num_kv_heads=1,
                                        head_size=width,
-                                       layer_indices=[i - stage_offset for i in layer_ids],
+                                       layer_indices=local_layer_ids,
                                        dtype=sample.dtype))
             layouts.append(KVCacheLayout(type=KVCacheLayoutType.LAYERFIRST,
                                          num_layer=len(buffers), num_block=state_slots,
@@ -5741,16 +5794,31 @@ class FlexKVConnector:
             # Views only: no copy of a live checkpoint during registration.
             handles.append([b.view(state_slots, 1, width) for b in buffers])
         if self._uses_pp_stage_layout():
-            gathered = self._sync_ctx.all_gather_pp(
-                (full_specs, specs, int(self.rank_info.num_layers_per_pp_stage))
-            )
-            all_full_specs = [g for f_specs, _, _ in gathered for g in f_specs]
-            full_pp_counts = tuple(len(f_specs) for f_specs, _, _ in gathered)
-            full_pp_layers = tuple(int(n_layers) for _, _, n_layers in gathered)
-            all_mamba_specs = [g for _, m_specs, _ in gathered for g in m_specs]
-            mamba_pp_counts = tuple(len(m_specs) for _, m_specs, _ in gathered)
+            stage_layers = int(self.rank_info.num_layers_per_pp_stage)
+            pp_draft = getattr(self, "_pp_mamba_draft_cache", False)
+            local = (full_specs, specs, stage_layers)
+            if pp_draft:
+                local += (draft_plan.fingerprint if draft_plan is not None else None,)
+            gathered = self._sync_ctx.all_gather_pp(local)
+            all_full_specs = [g for stage in gathered for g in stage[0]]
+            full_pp_counts = tuple(len(stage[0]) for stage in gathered)
+            full_pp_layers = tuple(int(stage[2]) for stage in gathered)
+            all_mamba_specs = [g for stage in gathered for g in stage[1]]
+            mamba_pp_counts = tuple(len(stage[1]) for stage in gathered)
+            model_layers = self.model_config.num_layers
+            if pp_draft:
+                fingerprints = [stage[3] for stage in gathered]
+                tail_fingerprint = fingerprints[-1]
+                if (not tail_fingerprint or any(fingerprints[:-1])
+                        or (draft_plan is not None and draft_plan.fingerprint != tail_fingerprint)):
+                    raise RuntimeError("PP Mamba draft layout must agree with the tail stage")
+                if draft_plan is not None and draft_plan.transfer_layers != stage_layers + 1:
+                    raise ValueError("PP Mamba draft requires a single NextN layer")
+                full_pp_layers = (*full_pp_layers[:-1], full_pp_layers[-1] + 1)
+                model_layers += 1
             model_config = replace(
                 self.model_config,
+                num_layers=model_layers,
                 layer_groups=all_full_specs,
                 pp_stage_group_counts=full_pp_counts,
                 pp_stage_num_layers=full_pp_layers,
@@ -5758,13 +5826,24 @@ class FlexKVConnector:
             model_config.freeze()
             self.model_config = model_config
             self.flexkv_config.model_config = model_config
-            self.rank_info = replace(self.rank_info, model_config=model_config)
+            if pp_draft:
+                transfer_layers = full_pp_layers[self.rank_info.pp_rank]
+                self.rank_info = replace(self.rank_info, model_config=model_config,
+                    pp_end_layer=self.rank_info.pp_start_layer + transfer_layers)
+                self.cache_config._num_layers_per_pp_stage = transfer_layers
+            else:
+                self.rank_info = replace(self.rank_info, model_config=model_config)
             configure_mamba_pool(
                 model_config,
                 self.cache_config,
                 all_mamba_specs,
                 pp_stage_group_counts=mamba_pp_counts,
             )
+            if pp_draft:
+                from flexkv.external.mooncake_store_keys import build_layout_fingerprint
+
+                layout = build_layout_fingerprint(model_config, self.cache_config)
+                self.cache_format_namespace = f"sglang-pp-draft-cache-v1:{layout}:{tail_fingerprint}"
         else:
             model_config = replace(self.model_config, layer_groups=full_specs)
             model_config.freeze()

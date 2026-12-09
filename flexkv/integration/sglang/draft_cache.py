@@ -96,8 +96,9 @@ class DraftCachePlan:
 
 def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size, target_groups, is_dsv4, identity,
                            draft_layer_start=None):
-    """Build a PP1 plan for MLA and DeepSeek split pools with shared slot maps.
+    """Build a rank-local plan for MLA and DeepSeek split pools sharing slot maps.
 
+    In PP, target and draft layer IDs are local to the draft-owning stage.
     Request rings and unified/fused arenas have different lifetimes. They are
     rejected here until their owning reconstruction/alias contract is passed
     explicitly, instead of serializing request-scoped state as prefix pages.

@@ -111,19 +111,21 @@ def environment():
         kv_shared_across_ranks_mode="sharded")
     load("flexkv/common/config.py", env, {
         "LayerGroupSpec", "LayerMemberMap", "build_layer_member_map", "is_multi_group",
-        "ModelConfig", "MambaPoolConfig", "CacheConfig", "configure_mamba_pool",
+        "ModelConfig", "RankInfo", "MambaPoolConfig", "CacheConfig", "configure_mamba_pool",
         "block_size_in_bytes_for_cache", "recompute_cache_block_counts"})
     load("flexkv/common/pool.py", env, {"PoolId", "PoolEndpoint"})
     load("flexkv/common/transfer.py", env)
     load("flexkv/common/type.py", env, {"PutTokenRange"})
     load("flexkv/storage/storage_engine.py", env, {"StorageEngine", "_resolve_layer_groups", "_resolve_pool", "_pool_from_kwargs"})
     load("flexkv/transfer/template.py", env, {"HostRegion", "GpuRegion", "group_dtype_size",
-        "group_chunk_bytes", "compile_host_regions", "gpu_strides_from_tensor", "compile_gpu_regions"})
+        "group_chunk_bytes", "compile_host_regions", "compile_stage_host_regions",
+        "gpu_strides_from_tensor", "compile_gpu_regions"})
     load("flexkv/transfer/region_batch.py", env, {"RegionSpec"})
     load("flexkv/transfer/workers/gpu_cpu.py", env, {"_Pool", "GPUCPUTransferWorker", "_validate_multi_group_chunk_layout"})
     load("flexkv/transfer/worker_op.py", env, {"WorkerTransferOp"})
     load("flexkv/integration/sglang/connector.py", env, {"FlexKVConnector", "_PendingRetrieve",
-        "_CacheOpContext", "_StoreAdmission", "_IndexerBufferGroup", "_status_value", "_is_terminal_status"})
+        "_CacheOpContext", "_StoreAdmission", "_IndexerBufferGroup", "_status_value", "_is_terminal_status",
+        "_arrival_lookup_opt_in"})
     return env
 
 
@@ -1066,6 +1068,122 @@ class MambaConnectorTests(unittest.TestCase):
         self.assertEqual([g.layer_indices for g in registration["layer_groups"]], [[0, 2, 5], [0, 5]])
         self.assertEqual(registration["mamba_layer_groups"][0].layer_indices, [1, 3])
         self.assertTrue(c.cache_config.enable_remote)
+
+    def test_pp4_nextn_registers_tail_only_and_roundtrips_stage_slots(self):
+        from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
+        from flexkv.external.mooncake_store_keys import build_layout_fingerprint
+
+        dtype = np.dtype("uint8")
+        stages = []
+        contributions = [None] * 4
+        args = types.SimpleNamespace(model_path="glm", speculative_algorithm="EAGLE", pp_size=4)
+
+        def capture(rank, contribution):
+            contributions[rank] = contribution
+            raise StopIteration
+
+        for rank, (start, width) in enumerate(zip((0, 6, 12, 18), (6, 6, 6, 7))):
+            c, _, _ = self.dsa_registration_connector(0, 1, dtype)
+            c.model_config = replace(c.model_config, pp_size=4, num_layers=25)
+            c.rank_info = E["RankInfo"](c.model_config, pp_rank=rank,
+                                       pp_start_layer=start, pp_end_layer=start + width)
+            c.flexkv_config.server_recv_port = "ipc:///pp-draft-test"
+            c._pp_mamba_draft_cache = True
+            c._sync_ctx.pp_cpu_group = object()
+            c._sync_ctx.all_reduce_min = lambda value: value
+            c._attention_layer_ids = [start + i for i in (0, 2, 5)]
+            c._mamba_state_groups[0]["layer_ids"] = [start + i for i in (1, 3)]
+            c.cache_config._user_cpu_cache_gb = 32 / 1024
+            c._draft_cache_plan = None
+            c._dsv4_state_groups = []
+            c._draft_kv_pools = ()
+            if rank == 3:
+                c._draft_kv_pools = (types.SimpleNamespace(
+                    layer_num=1, page_size=c.page_size,
+                    kv_buffer=[Tensor(np.full((768, 1, 512), 47, dtype=np.float16))],
+                    index_k_with_scale_buffer=[Tensor(np.full((3, 8448), 97, dtype=dtype))],
+                ),)
+            kv, indexer = c._resolve_kv_buffers(c._kvcache)
+            c._validate_pp_mamba_draft_cache()
+            if rank == 3:
+                with self.assertRaisesRegex(ValueError, "tail draft pool"):
+                    with patch.object(c, "_draft_kv_pools", ()):
+                        c._validate_pp_mamba_draft_cache()
+                with patch.dict(E, {"build_draft_cache_plan": build_draft_cache_plan,
+                                    "standard_target_groups": standard_target_groups}):
+                    c._draft_cache_plan = c._build_local_draft_cache_plan(args, indexer)
+                c._dsv4_layer_groups = c._draft_cache_plan.full_groups
+            c._sync_ctx.all_gather_pp = lambda local, rank=rank: capture(rank, local)
+            with self.assertRaises(StopIteration):
+                c._configure_mamba_registration(kv, indexer)
+            stages.append((c, kv, indexer))
+
+        namespaces = set()
+        registrations = []
+        for rank, (c, kv, indexer) in enumerate(stages):
+            c._sync_ctx.all_gather_pp = lambda local: contributions
+            with patch.dict(E, {"build_layout_fingerprint": build_layout_fingerprint}):
+                c._configure_mamba_registration(kv, indexer)
+            self.assertEqual(c.model_config.pp_stage_num_layers, (6, 6, 6, 8))
+            self.assertEqual(c.model_config.num_layers, 26)
+            self.assertEqual(c.rank_info.num_layers_per_pp_stage, 8 if rank == 3 else 6)
+            namespaces.add(c.cache_format_namespace)
+            if c._draft_cache_plan is not None:
+                kv = [b for g in c._draft_cache_plan.full_groups for b in g["buffers"]]
+            c._register_to_server(kv, indexer)
+            reg = c.tp_client.register_to_server.call_args.kwargs
+            self.assertEqual(reg["layer_groups"], c.model_config.pp_stage_layer_groups(rank))
+            self.assertEqual(reg["mamba_layer_groups"][0].layer_indices, [1, 3])
+            registrations.append(reg)
+        self.assertEqual(len(namespaces), 1)
+        self.assertTrue(namespaces.pop().startswith("sglang-pp-draft-cache-v1:"))
+        self.assertEqual([len(r["layer_groups"]) for r in registrations], [2, 2, 2, 3])
+        self.assertEqual([g.layer_indices for g in registrations[3]["layer_groups"]],
+                         [[0, 2, 5], [0, 5, 7], [7]])
+
+        for is_state in (False, True):
+            cfg = c.cache_config.mamba if is_state else c.model_config
+            host_layout = E["KVCacheLayout"](
+                type=E["KVCacheLayoutType"].BLOCKFIRST, num_layer=26, num_block=2,
+                tokens_per_block=1 if is_state else c.page_size, num_head=1,
+                head_size=1, kv_dim=1, num_kv_heads=2 if is_state else 1,
+                layer_groups=cfg.layer_groups, tp_size=1,
+            )
+            host = Tensor(np.zeros(host_layout.kv_shape, dtype=np.uint8))
+            prefix = "mamba_" if is_state else ""
+            for rank, reg in enumerate(registrations):
+                groups = reg[prefix + "layer_groups"]
+                host_regions = E["compile_stage_host_regions"](
+                    cfg.layer_groups, cfg.pp_stage_group_slice(rank), host_layout, 1, dtype,
+                )
+                worker = E["GPUCPUTransferWorker"].__new__(E["GPUCPUTransferWorker"])
+                worker.num_gpus = worker.tp_group_size = worker.num_kv_heads = worker.kv_dim = 1
+                worker._num_original_layers = c.model_config.pp_stage_num_layers[rank]
+                worker._import_tensor_handles = lambda handles: handles
+                pool = worker._init_tp_multi_group(
+                    [[h] for h in reg[prefix + "handles_per_group"]],
+                    [[l] for l in reg[prefix + "gpu_layouts"]], host_layout, groups,
+                    pool_id=PoolId.MAMBA if is_state else PoolId.FULL_KV,
+                    cpu_tensor=host, dtype=dtype, host_regions_override=host_regions,
+                )
+                for region_index, region in enumerate(pool.regions):
+                    for layer, base in enumerate(region.gpu_block_ptrs_flat):
+                        src_slot, dst_slot = rank % 2, (rank + 1) % 2 + 1
+                        src = base + src_slot * region.gpu_block_strides[0]
+                        dst = base + dst_slot * region.gpu_block_strides[0]
+                        size = region.gpu_chunk_sizes[0]
+                        cpu = region.cpu_ptr + region.cpu_block_stride + layer * region.cpu_layer_stride
+                        # Unique bytes expose accidental cross-stage/group aliasing.
+                        pattern = 1 + rank * 37 + region_index * 7 + layer
+                        ctypes.memset(src, pattern, size)
+                        ctypes.memmove(cpu, src, size)
+                        ctypes.memset(dst, 0, size)
+                        registrations[rank].setdefault("copies", []).append((dst, cpu, size, pattern))
+            for reg in registrations:
+                for dst, cpu, size, pattern in reg.pop("copies"):
+                    ctypes.memmove(dst, cpu, size)
+                    self.assertEqual(ctypes.string_at(dst, size), bytes([pattern]) * size)
+            self.assertFalse(np.any(host.data[0]))
 
     def test_joint_draft_registration_reduces_full_capacity_but_preserves_state_slots(self):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups

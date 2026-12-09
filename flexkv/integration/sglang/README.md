@@ -134,3 +134,9 @@ The SDK retains the logical IDs of active Index-K layers. Skip-topk layers
 may be empty or alias an earlier active buffer. Paged draft SWA must share
 its target's mapping and page size and cover the target's physical slots.
 Supported members use the existing cache entry, budget and completion path.
+
+For single-node pipeline parallel GLM-5 NextN, the adapter sets
+`pp_mamba_draft_cache=True` on all ranks and passes the draft pool only on the
+last stage. The connector advertises `supports_pp_mamba_draft_cache`; the
+stages share a joint cache namespace and transfer their own KV/Mamba slots.
+This path requires standalone EAGLE and synchronous CPU-tier restore.
