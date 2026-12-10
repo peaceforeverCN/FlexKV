@@ -38,8 +38,8 @@ class HostRegion:
     """Geometry of one layer group inside a CPU/SSD block.
 
     All strides are bytes.  ``base_offset`` is where this group's data starts
-    within one block (BLOCKFIRST) or within the whole buffer (LAYERFIRST);
-    groups are packed back to back in ``layer_groups`` order.
+    within one block (BLOCKFIRST) or within the whole buffer (LAYERFIRST).
+    Compact replicas follow all the legacy TP stretches in a BLOCKFIRST block.
     """
     group_index: int
     num_layers: int
@@ -48,10 +48,10 @@ class HostRegion:
     layer_stride: int
     block_stride: int
     base_offset: int
-    # Bytes this group occupies in total. base_offset of group i+1 is
-    # base_offset of group i plus this. Kept explicit so callers that only
-    # need "where does the next group start" do not re-derive it.
+    # Bytes occupied by one copy of the group, before any TP replication.
     span_bytes: int
+    # None preserves the legacy worker-derived stride for non-compact layouts.
+    tp_stride: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +141,22 @@ def compile_host_regions(
         whole_block_bytes = None
     num_blocks = host_layout.num_block
 
+    compact = any(g.tp_replicated for g in layer_groups)
+    legacy_tp_stride = None
+    if compact:
+        if layout_type != KVCacheLayoutType.BLOCKFIRST or host_layout.layer_groups is None:
+            raise ValueError("TP replicas require a heterogeneous BLOCKFIRST host layout")
+        legacy_tp_stride = sum(
+            g.num_layers * kv_dim * group_chunk_bytes(g, tokens_per_block, default_dtype)
+            for g in layer_groups if not g.tp_replicated
+        )
+        replica_offset = legacy_tp_stride * host_layout.tp_size
+        if replica_offset + sum(
+            g.num_layers * kv_dim * group_chunk_bytes(g, tokens_per_block, default_dtype)
+            for g in layer_groups if g.tp_replicated
+        ) != whole_block_bytes:
+            raise ValueError("TP replica regions do not match the host block size")
+
     regions: List[HostRegion] = []
     offset = 0
     for gi, g in enumerate(layer_groups):
@@ -164,10 +180,14 @@ def compile_host_regions(
             kv_stride=kv_stride,
             layer_stride=layer_stride,
             block_stride=block_stride,
-            base_offset=offset,
+            base_offset=replica_offset if g.tp_replicated else offset,
             span_bytes=span,
+            tp_stride=0 if g.tp_replicated else legacy_tp_stride,
         ))
-        offset += span
+        if g.tp_replicated:
+            replica_offset += span
+        else:
+            offset += span
     return tuple(regions)
 
 
@@ -218,6 +238,7 @@ def compile_stage_host_regions(
             block_stride=r.block_stride,
             base_offset=r.base_offset,
             span_bytes=r.span_bytes,
+            tp_stride=r.tp_stride,
         )
         for i, r in enumerate(stage_regions)
     )

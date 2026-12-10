@@ -99,8 +99,8 @@ class KVCacheLayout:
                 #   head_size * dtype.itemsize
                 # bytes.  kv_dim and tokens_per_block are taken from the layout
                 # top level (uniform across groups in supported configs).
-                # layer_groups store per-GPU num_kv_heads (after TP split);
-                # tp_size multiplies so each block holds data for ALL TP ranks.
+                # Groups describe the per-GPU geometry. Explicit TP replicas
+                # occupy one host copy; other groups retain one slot per rank.
                 if any(g.dtype is None for g in self.layer_groups):
                     raise ValueError(
                         "Multi-group KVCacheLayout requires LayerGroupSpec.dtype "
@@ -118,8 +118,8 @@ class KVCacheLayout:
                             f"{self.tokens_per_block}. Choose a page_size that is a "
                             f"multiple of every group's compress_ratio."
                         )
-                bytes_per_block = self.tp_size * sum(
-                    g.num_layers * self.kv_dim *
+                bytes_per_block = sum(
+                    (1 if g.tp_replicated else self.tp_size) * g.num_layers * self.kv_dim *
                     (self.tokens_per_block // g.compress_ratio) *
                     g.num_kv_heads * g.head_size * g.dtype.itemsize
                     for g in self.layer_groups
@@ -263,6 +263,8 @@ class KVCacheLayout:
             raise ValueError("get_group_strides() requires layer_groups to be set")
         if self.type != KVCacheLayoutType.BLOCKFIRST:
             raise ValueError("get_group_strides() only supports BLOCKFIRST layout")
+        if any(g.tp_replicated for g in self.layer_groups):
+            raise ValueError("Use compile_host_regions for byte offsets in compact TP layouts")
 
         result = []
         offset = 0

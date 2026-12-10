@@ -44,6 +44,9 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
             for g in lgs
         )
     )
+    replicated = [i for i, g in enumerate(lgs) if g.tp_replicated]
+    if replicated:
+        parts.append(f"tp_replicated={replicated}")
     if cache_config is not None:
         parts.append(f"tpb={getattr(cache_config, 'tokens_per_block', 0)}")
         mcfg = getattr(cache_config, "mamba", None)

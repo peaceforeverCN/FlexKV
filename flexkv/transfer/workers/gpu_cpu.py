@@ -1007,7 +1007,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             cpu_block_stride = host.block_stride
             cpu_layer_stride = host.layer_stride
             cpu_kv_stride = host.kv_stride
-            cpu_tp_stride = cpu_block_stride // self.tp_group_size
+            cpu_tp_stride = (host.tp_stride if host.tp_stride is not None
+                             else cpu_block_stride // self.tp_group_size)
 
             # base_offset is bytes. data_ptr() is a byte address, so this is
             # correct for both the uint8 heterogeneous blob and a typed
@@ -1017,9 +1018,20 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # Addressing mode of this group: the pool-wide value, raised to the
             # rank-private mode when the group's own layout declares rank-local
             # rows (e.g. head-sharded draft MHA next to a shared MLA target).
-            # Never lowered: see the RegionSpec note below.
             group_num_kv_heads = max(
                 [num_kv_heads] + [layout.num_kv_heads for layout in group_gpu_layouts])
+            if g.tp_replicated:
+                if (cpu_layout_type != KVCacheLayoutType.BLOCKFIRST
+                        or host.tp_stride != 0
+                        or GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode != "sharded"
+                        or self.num_gpus != self.tp_group_size
+                        or self.num_gpus != cpu_kv_layout.tp_size
+                        or len(gpu_chunk_sizes) != self.num_gpus
+                        or any(size != host.chunk_bytes for size in gpu_chunk_sizes)
+                        or host.chunk_bytes % (8 * self.num_gpus)
+                        or any(layout.num_kv_heads != 1 for layout in group_gpu_layouts)):
+                    raise ValueError("Compact TP replicas require equal, aligned sharded rows on every rank")
+                group_num_kv_heads = 1
 
             # Deferred: see _Pool.thread_group_thunks. Every name the body
             # reads is bound as a default argument -- these are loop variables,
@@ -1095,21 +1107,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 gpu_chunk_sizes=gpu_chunk_sizes,
                 num_layers=g.num_layers,
                 kv_dim=kv_dim,
-                # Pool-wide, not g.num_kv_heads -- this is an *addressing mode*
-                # selector, not a shape. >1 means "each rank owns a private
-                # stretch at rank*cpu_tp_stride"; ==1 means "every rank holds
-                # identical bytes, so the rank-share modes get to divide the
-                # write up". Which one is right is decided by how the CPU block
-                # was allocated, and KVCacheLayout._compute_kv_shape multiplies
-                # the summed group spans by tp_size for *every* group -- so a
-                # 1-head indexer or state sidecar still has one private slot per
-                # rank. Passing g.num_kv_heads here would send those groups down
-                # the rank-shared branch and make ranks overwrite each other:
-                # measured at TP=2 and TP=4, it corrupts the sidecar under all
-                # three share modes (sharded/all_write/rank0_only) while the
-                # pool-wide value round-trips byte-exact. A group whose layout
-                # declares rank-local rows is raised to the private mode; the
-                # private stretch exists for every group, so this is always safe.
+                # This is an addressing mode, not a head count. A one-head
+                # indexer or state group can be private. Only explicit compact
+                # replicas force one copy regardless of the pool-wide mode.
                 num_kv_heads=group_num_kv_heads,
             ))
 

@@ -1069,7 +1069,12 @@ class MambaConnectorTests(unittest.TestCase):
         self.assertEqual(registration["mamba_layer_groups"][0].layer_indices, [1, 3])
         self.assertTrue(c.cache_config.enable_remote)
 
-    def test_tp2_mha_draft_rows_roundtrip_in_rank_private_stretches(self):
+    def test_tp2_mha_draft_rows_roundtrip(self):
+        for replicated in (False, True):
+            with self.subTest(replicated=replicated):
+                self._check_tp2_mha_draft_rows_roundtrip(replicated)
+
+    def _check_tp2_mha_draft_rows_roundtrip(self, replicated):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
 
         tp_size, dtype = 2, np.dtype("uint8")
@@ -1078,18 +1083,17 @@ class MambaConnectorTests(unittest.TestCase):
             c, _, _ = self.dsa_registration_connector(rank, tp_size, dtype)
             kv, index = c._resolve_kv_buffers(c._kvcache)
             target = c._kvcache.full_kv_pool
-            # DFLASH-style bf16 K/V with rank-specific bytes (head shards differ per rank).
-            k = [Tensor(np.full((3 * 256, 4, 16), 100 + rank * 10 + layer, dtype=np.float16), rank)
-                 for layer in range(2)]
-            v = [Tensor(np.full((3 * 256, 4, 16), 150 + rank * 10 + layer, dtype=np.float16), rank)
-                 for layer in range(2)]
+            rank_offset = 0 if replicated else rank * 10
+            row = np.arange(3 * 256 * 4 * 16, dtype=np.uint16).reshape(3 * 256, 4, 16) % 257
+            k = [Tensor((row + 100 + rank_offset + layer).astype(np.float16), rank) for layer in range(2)]
+            v = [Tensor((row + 500 + rank_offset + layer).astype(np.float16), rank) for layer in range(2)]
             draft = types.SimpleNamespace(layer_num=2, page_size=256, kv_cache_layout="nhd",
-                                          k_buffer=k, v_buffer=v)
+                                          k_buffer=k, v_buffer=v, tp_replicated_draft_kv=replicated)
             plan = build_draft_cache_plan(
                 target_pool=target, draft_pools=(draft,), target_layers=3, page_size=256,
                 target_groups=standard_target_groups(target, 256, 3, index,
                                                       target_layer_ids=c._attention_layer_ids),
-                is_dsv4=False, identity={}, draft_layer_start=6,
+                is_dsv4=False, identity={}, draft_layer_start=6, share_tp_replicas=True,
             )
             self.assertEqual(plan.modes, ["sidecar", "sidecar"])
             c._draft_cache_plan = plan
@@ -1102,7 +1106,9 @@ class MambaConnectorTests(unittest.TestCase):
             c._register_to_server([b for g in plan.full_groups for b in g["buffers"]], index)
             reg = c.tp_client.register_to_server.call_args.kwargs
             self.assertEqual([g.layer_indices for g in reg["layer_groups"]], [[0, 2, 5], [0, 5], [6, 7], [6, 7]])
-            self.assertEqual([l.num_kv_heads for l in reg["gpu_layouts"]], [1, 1, 2, 2])
+            self.assertEqual([g.tp_replicated for g in reg["layer_groups"]], [False, False, replicated, replicated])
+            draft_mode = 1 if replicated else 2
+            self.assertEqual([l.num_kv_heads for l in reg["gpu_layouts"]], [1, 1, draft_mode, draft_mode])
             registrations.append(reg)
             expected_drafts.append(k + v)
 
@@ -1120,8 +1126,16 @@ class MambaConnectorTests(unittest.TestCase):
         host = Tensor(np.zeros(host_layout.kv_shape, dtype=np.uint8))
         pool = worker._init_tp_multi_group(handles, layouts, host_layout, specs, pool_id=PoolId.FULL_KV,
                                            cpu_tensor=host, dtype=dtype)
-        # Shared MLA/Index-K keep the rank-shared mode; draft K/V become rank-private.
-        self.assertEqual([region.num_kv_heads > 1 for region in pool.regions], [False, False, True, True])
+        self.assertEqual([region.num_kv_heads > 1 for region in pool.regions],
+                         [False, False, not replicated, not replicated])
+        spans = [r.num_layers * r.cpu_layer_stride for r in pool.regions]
+        self.assertEqual(host_layout.get_block_stride(),
+                         tp_size * sum(spans[:2]) + (1 if replicated else tp_size) * sum(spans[2:]))
+        self.assertEqual(host_layout.get_block_stride(), E["block_size_in_bytes_for_cache"](
+            c.model_config, c.cache_config))
+        if replicated:
+            self.assertEqual([r.cpu_ptr - host.data_ptr() for r in pool.regions[2:]],
+                             [2 * sum(spans[:2]), 2 * sum(spans[:2]) + spans[2]])
         copies = []
         for region in pool.regions:
             region.validate(tp_size)
@@ -1150,7 +1164,7 @@ class MambaConnectorTests(unittest.TestCase):
             self.assertEqual(ctypes.string_at(dst, size), expected)
         for rank, buffers in enumerate(expected_drafts):
             for layer, buffer in enumerate(buffers):
-                self.assertTrue(np.all(buffer.data[512:768] == buffer.data[256]),
+                self.assertTrue(np.array_equal(buffer.data[512:768], buffer.data[256:512]),
                                 f"rank {rank} draft member {layer} restored foreign bytes")
         self.assertFalse(np.any(host.data[0]))
 
@@ -1167,7 +1181,7 @@ class MambaConnectorTests(unittest.TestCase):
             raise StopIteration
 
         for rank, (start, width) in enumerate(zip((0, 6, 12, 18), (6, 6, 6, 7))):
-            c, _, _ = self.dsa_registration_connector(0, 1, dtype)
+            c, _, _ = self.dsa_registration_connector(0, 2, dtype)
             c.model_config = replace(c.model_config, pp_size=4, num_layers=25)
             c.rank_info = E["RankInfo"](c.model_config, pp_rank=rank,
                                        pp_start_layer=start, pp_end_layer=start + width)
@@ -1188,7 +1202,7 @@ class MambaConnectorTests(unittest.TestCase):
                 rows = lambda base: [Tensor(np.full((768, 2, 16), base + i, dtype=np.float16)) for i in range(5)]
                 c._draft_kv_pools = (types.SimpleNamespace(
                     layer_num=5, page_size=c.page_size, kv_cache_layout="nhd",
-                    k_buffer=rows(40), v_buffer=rows(60)),)
+                    k_buffer=rows(40), v_buffer=rows(60), tp_replicated_draft_kv=True),)
             kv, indexer = c._resolve_kv_buffers(c._kvcache)
             c._validate_pp_mamba_draft_cache()
             if rank == 3:
@@ -1220,6 +1234,11 @@ class MambaConnectorTests(unittest.TestCase):
             if rank == 3:
                 self.assertEqual([g.layer_indices for g in reg["layer_groups"]],
                                  [[0, 2, 5], [0, 5], list(range(7, 12)), list(range(7, 12))])
+                self.assertEqual([g.tp_replicated for g in reg["layer_groups"]], [False, False, True, True])
+                legacy_model = replace(c.model_config, layer_groups=[
+                    replace(g, tp_replicated=False) for g in c.model_config.layer_groups])
+                self.assertNotEqual(build_layout_fingerprint(legacy_model, c.cache_config),
+                                    build_layout_fingerprint(c.model_config, c.cache_config))
         self.assertEqual(len(namespaces), 1)
 
         # A tail without draft layers, or a non-tail stage with some, is rejected.

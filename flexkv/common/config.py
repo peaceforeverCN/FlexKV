@@ -63,6 +63,8 @@ class LayerGroupSpec:
     # (e.g. CSA at 4x, HCA at 128x). ``tokens_per_block % compress_ratio == 0``
     # is enforced when the KVCacheLayout is built.
     compress_ratio: int = 1
+    # Store one complete row across TP ranks instead of reserving a row per rank.
+    tp_replicated: bool = False
 
 
 @dataclass(frozen=True)
@@ -514,8 +516,7 @@ class ModelConfig:
         """Whole-model per-token KV footprint (bytes) across all layers/groups."""
         kv_dim = self.kv_dim
         if self.layer_groups:
-            # layer_groups store per-GPU num_kv_heads; multiply by tp_size
-            # to get full-model per-token size (matching CPU/SSD block sizing).
+            # The footprint counts a host copy per rank except for explicit replicas.
             # Each group may carry its own dtype (None = inherit ModelConfig.dtype),
             # so indexer-as-group (fp8/uint8) and main KV (bf16) sum correctly.
             # ``compress_ratio`` shrinks the per-token contribution. This
@@ -523,11 +524,11 @@ class ModelConfig:
             # allocation must use block_size_in_bytes_for_cache so division is
             # applied to tokens_per_block before rounding.
             return sum(
-                g.num_layers * g.num_kv_heads * g.head_size * kv_dim
-                * (g.dtype or self.dtype).itemsize
-                // g.compress_ratio
+                (1 if g.tp_replicated else self.tp_size)
+                * (g.num_layers * g.num_kv_heads * g.head_size * kv_dim
+                   * (g.dtype or self.dtype).itemsize // g.compress_ratio)
                 for g in self.layer_groups
-            ) * self.tp_size
+            )
         return self.num_layers * self.num_kv_heads * self.head_size * kv_dim * self.dtype.itemsize
 
     def __str__(self) -> str:
@@ -1359,8 +1360,9 @@ def block_size_in_bytes_for_cache(
                     f"does not divide tokens_per_block="
                     f"{cache_config.tokens_per_block}"
                 )
-        return model_config.tp_size * sum(
-            group.num_layers
+        return sum(
+            (1 if group.tp_replicated else model_config.tp_size)
+            * group.num_layers
             * model_config.kv_dim
             * (cache_config.tokens_per_block // group.compress_ratio)
             * group.num_kv_heads

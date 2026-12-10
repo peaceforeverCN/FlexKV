@@ -6,10 +6,9 @@ an existing group (packed); other rows become heterogeneous groups (sidecars)
 in the same registration and transfer task. No independent cache index or
 publication is introduced.
 
-Target MLA rows are identical on every TP rank, so they may use the rank-shared
-copy modes. Draft MHA rows are rank-local (head shards, or prefill-replicated
-copies); their groups are ``rank_private`` and each rank moves its own stretch
-of the CPU block, which already reserves one stretch per TP rank.
+Target MLA rows may use the rank-shared copy modes. Draft MHA rows default to
+``rank_private``. An explicitly replicated prefill draft can use a single host
+copy with each TP rank writing part of the row.
 """
 
 from __future__ import annotations
@@ -29,10 +28,11 @@ def _signature(group):
         str(sample.dtype),
         str(sample.device),
         group.get("rank_private", False),
+        group.get("tp_replicated", False),
     )
 
 
-def _group(name, buffers, layers, page, ratio=1, *, rank_private=False):
+def _group(name, buffers, layers, page, ratio=1, *, rank_private=False, tp_replicated=False):
     if not buffers or all(b.numel() == 0 for b in buffers):
         return None
     sample = buffers[0]
@@ -54,6 +54,7 @@ def _group(name, buffers, layers, page, ratio=1, *, rank_private=False):
         bytes_per_token=sample.shape[1] // page * sample.element_size(),
         dtype=sample.dtype,
         rank_private=rank_private,
+        tp_replicated=tp_replicated,
     )
 
 
@@ -115,7 +116,7 @@ def _append(groups, candidate):
 _MHA_SIDE_BUFFERS = ("k_scale_buffer", "v_scale_buffer", "native_k_scale_buffer", "native_v_scale_buffer")
 
 
-def _full_draft_members(pool, index, layers, page_size):
+def _full_draft_members(pool, index, layers, page_size, *, share_tp_replicas):
     """Physical groups of one full-attention draft pool, in transfer order."""
     count = len(layers)
     if getattr(pool, "kv_buffer", None) is not None:
@@ -130,15 +131,16 @@ def _full_draft_members(pool, index, layers, page_size):
                 f"draft{index}_indexer", indexers, layers, page_size, getattr(pool, "skip_topk_layers", None)))
         return members
     if getattr(pool, "k_buffer", None) is not None and getattr(pool, "v_buffer", None) is not None:
-        # MHA / GQA: separate K and V rows per layer, local to each TP rank.
         if any(getattr(pool, name, None) is not None for name in _MHA_SIDE_BUFFERS):
             raise NotImplementedError("FlexKV draft MHA pools with block scales are not supported yet")
+        replicated = share_tp_replicas and getattr(pool, "tp_replicated_draft_kv", False) is True
         members = []
         for part, buffers in (("k", list(pool.k_buffer)), ("v", list(pool.v_buffer))):
             if len(buffers) != count:
                 raise ValueError("Draft KV layer count mismatch")
             rows = _mha_page_rows(pool, buffers, page_size, f"draft {part.upper()}")
-            members.append(_group(f"draft{index}_{part}", rows, layers, page_size, rank_private=True))
+            members.append(_group(f"draft{index}_{part}", rows, layers, page_size,
+                                  rank_private=not replicated, tp_replicated=replicated))
         return members
     raise NotImplementedError("FlexKV draft caches require MLA, DSA, MHA or DeepSeek split pools")
 
@@ -156,7 +158,7 @@ class DraftCachePlan:
 
 
 def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size, target_groups, is_dsv4, identity,
-                           draft_layer_start=None):
+                           draft_layer_start=None, share_tp_replicas=False):
     """Build a rank-local plan for MLA/DSA, MHA and DeepSeek split draft pools sharing slot maps.
 
     In PP, target and draft layer IDs are local to the draft-owning stage.
@@ -224,7 +226,9 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
             if int(getattr(pool, "page_size", page_size)) != page_size:
                 raise ValueError("Draft and target KV must use the same physical page size")
             required_pages = full[0]["buffers"][0].shape[0]
-            for candidate in _full_draft_members(pool, index, layers, page_size):
+            for candidate in _full_draft_members(
+                pool, index, layers, page_size, share_tp_replicas=share_tp_replicas,
+            ):
                 if candidate is not None and candidate["buffers"][0].shape[0] < required_pages:
                     raise ValueError(
                         f"{candidate['name']} does not cover the target allocator's physical page space")
@@ -264,6 +268,8 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
             )
             if group.get("rank_private", False):
                 entry["rank_private"] = True
+            if group.get("tp_replicated", False):
+                entry["tp_replicated"] = True
             description[label].append(entry)
     fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True).encode()).hexdigest()
     return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint, first_draft_layer)

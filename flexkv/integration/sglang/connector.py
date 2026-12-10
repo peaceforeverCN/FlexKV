@@ -540,8 +540,12 @@ class FlexKVConnector:
                 if not self._pp_mamba_draft_cache:
                     raise
                 plan_error = exc
-        if self._pp_mamba_draft_cache and not self._sync_ctx.all_reduce_min(int(plan_error is None)):
-            raise ValueError("Invalid FlexKV PP tail draft cache layout") from plan_error
+        if self._pp_mamba_draft_cache:
+            fingerprint = self._draft_cache_plan.fingerprint if self._draft_cache_plan is not None else "0" * 64
+            words = [int(fingerprint[i:i + 8], 16) for i in range(0, len(fingerprint), 8)]
+            low, high = self._sync_ctx.all_reduce_minmax_values(words, skip_pp=True)
+            if not self._sync_ctx.all_reduce_min(int(plan_error is None and low == high)):
+                raise ValueError("Invalid or inconsistent FlexKV PP tail draft cache layout") from plan_error
         if self._draft_cache_plan is not None:
             if not self._pp_mamba_draft_cache:
                 self.cache_format_namespace = "sglang-draft-cache-v1:" + self._draft_cache_plan.fingerprint
@@ -5236,6 +5240,7 @@ class FlexKVConnector:
                     layer_indices=list(group["layer_ids"]),
                     compress_ratio=group["ratio"],
                     dtype=group["dtype"],
+                    tp_replicated=group.get("tp_replicated", False),
                 )
             )
         return specs
@@ -5328,6 +5333,11 @@ class FlexKVConnector:
             target_layers=target_layers, page_size=self.page_size,
             target_groups=target_groups, is_dsv4=self._is_dsv4,
             draft_layer_start=draft_layer_start,
+            share_tp_replicas=(
+                pp_draft and self.model_config.num_kv_heads == 1
+                and self.model_config.tp_size > 1
+                and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
+            ),
             identity={key: getattr(server_args, key, None) for key in (
                 "model_path", "revision", "speculative_algorithm",
                 "speculative_draft_model_path", "speculative_draft_model_revision",
@@ -6401,6 +6411,7 @@ class FlexKVConnector:
                     layer_indices=list(group["layer_ids"]),
                     compress_ratio=int(group["ratio"]),
                     dtype=group["dtype"],
+                    tp_replicated=group.get("tp_replicated", False),
                 )
             )
             gpu_layouts.append(
@@ -6412,10 +6423,12 @@ class FlexKVConnector:
                     num_head=1,
                     head_size=head_size,
                     kv_dim=self.model_config.kv_dim,
-                    # Rank-local rows use a private stretch per rank, the same
-                    # addressing the Mamba state groups declare.
-                    num_kv_heads=(max(2, self.model_config.tp_size) if group.get("rank_private")
-                                  else self.model_config.num_kv_heads),
+                    # Addressing mode, not the actual head count.
+                    num_kv_heads=(
+                        1 if group.get("tp_replicated")
+                        else max(2, self.model_config.tp_size) if group.get("rank_private")
+                        else self.model_config.num_kv_heads
+                    ),
                 )
             )
             handles_per_group.append(list(buffers))
