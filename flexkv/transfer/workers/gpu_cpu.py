@@ -1014,12 +1014,20 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # uniform buffer (identity group, offset 0).
             cpu_blocks_ptr = cpu_tensor.data_ptr() + host.base_offset
 
+            # Addressing mode of this group: the pool-wide value, raised to the
+            # rank-private mode when the group's own layout declares rank-local
+            # rows (e.g. head-sharded draft MHA next to a shared MLA target).
+            # Never lowered: see the RegionSpec note below.
+            group_num_kv_heads = max(
+                [num_kv_heads] + [layout.num_kv_heads for layout in group_gpu_layouts])
+
             # Deferred: see _Pool.thread_group_thunks. Every name the body
             # reads is bound as a default argument -- these are loop variables,
             # and a thunk that closed over them late would build every group
             # from the last iteration's numbers.
             def make_group(
                 *,
+                group_num_kv_heads=group_num_kv_heads,
                 gpu_block_ptrs_flat=gpu_block_ptrs_flat,
                 num_tensors_per_gpu=num_tensors_per_gpu,
                 cpu_blocks_ptr=cpu_blocks_ptr,
@@ -1051,11 +1059,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     GLOBAL_CONFIG_FROM_ENV.ce_path_opt,
                     GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d,
                     (cpu_layout_type == KVCacheLayoutType.BLOCKFIRST),
-                    # Deliberately the pool-wide head count, NOT g.num_kv_heads.
-                    # See the note on the RegionSpec below: this argument selects an
-                    # addressing mode for the whole block, and the block is laid out
-                    # per rank whatever a single group's head count happens to be.
-                    num_kv_heads,
+                    # The group's addressing mode (pool-wide unless the group is
+                    # rank-private), NOT g.num_kv_heads. See the RegionSpec note.
+                    group_num_kv_heads,
                 )
                 return {
                     'tp_thread_group': tp_thread_group,
@@ -1066,6 +1072,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     'cpu_offset_bytes': base_offset,
                     'num_layers': num_layers_g,
                     'chunk_size': chunk_bytes,
+                    'num_kv_heads': group_num_kv_heads,
                 }
 
             pool.thread_group_thunks.append(make_group)
@@ -1100,8 +1107,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 # the rank-shared branch and make ranks overwrite each other:
                 # measured at TP=2 and TP=4, it corrupts the sidecar under all
                 # three share modes (sharded/all_write/rank0_only) while the
-                # pool-wide value round-trips byte-exact.
-                num_kv_heads=num_kv_heads,
+                # pool-wide value round-trips byte-exact. A group whose layout
+                # declares rank-local rows is raised to the private mode; the
+                # private stretch exists for every group, so this is always safe.
+                num_kv_heads=group_num_kv_heads,
             ))
 
         # Bytes per block across every group of this pool: with layer groups a
@@ -1357,7 +1366,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     0,                 # start_layer_id (always 0 within group)
                     gp['num_layers'],  # all layers in this group
                     pool.kv_dim if pool.pool_id == PoolId.MAMBA else self.kv_dim,
-                    pool.num_kv_heads if pool.pool_id == PoolId.MAMBA else self.num_kv_heads,
+                    # Multi-group pools carry a per-group addressing mode.
+                    gp.get('num_kv_heads',
+                           pool.num_kv_heads if pool.pool_id == PoolId.MAMBA else self.num_kv_heads),
                     self.kv_shared_across_ranks_mode,
                     0,                 # designated_rank
                     launch_sync,

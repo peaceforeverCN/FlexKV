@@ -4402,28 +4402,38 @@ class FlexKVConnector:
     # Layerwise transfer hooks
     # ------------------------------------------------------------------
 
-    def register_layer_transfer_counter(self, kvcache: Any) -> None:
+    def register_layer_transfer_counter(self, kvcache: Any, state_pool: Any = None) -> None:
         """Register the FlexKVLayerDoneCounter onto sglang's KV pool so
         each forward layer blocks on its eventfd. No-op when layerwise
-        is disabled."""
+        is disabled.
+
+        ``state_pool`` is the request pool that serves Mamba state reads
+        (``HybridReqToTokenPool``); its layers are milestones of the same
+        counter, so it must wait on them as the attention layers do.
+        """
         if (
             self.layer_done_counter is None
             or kvcache is None
             or not hasattr(kvcache, "register_layer_transfer_counter")
         ):
             return
-        if getattr(self, "_draft_cache_plan", None) is None:
+        plan = getattr(self, "_draft_cache_plan", None)
+        if plan is None and state_pool is None:
             kvcache.register_layer_transfer_counter(self.layer_done_counter)
             return
         from flexkv.integration.sglang.draft_cache import (
-            DraftTransferCounter, TargetDraftTransferCounter,
+            DraftTransferCounter, StageLayerCounter,
         )
-        plan = self._draft_cache_plan
-        kvcache.register_layer_transfer_counter(TargetDraftTransferCounter(
-            self.layer_done_counter, plan.target_layers, plan.transfer_layers))
-        for pool in self._draft_kv_pools:
-            pool.register_layer_transfer_counter(DraftTransferCounter(
-                self.layer_done_counter, plan.transfer_layers))
+        num_layers = int(self.layer_done_counter.num_layers)
+        model_layers = int(plan.draft_layer_start) if plan is not None else num_layers
+        stage = StageLayerCounter(self.layer_done_counter, model_layers - 1, num_layers)
+        kvcache.register_layer_transfer_counter(stage)
+        if state_pool is not None:
+            state_pool.register_layer_transfer_counter(stage)
+        if plan is not None:
+            for pool in self._draft_kv_pools:
+                pool.register_layer_transfer_counter(DraftTransferCounter(
+                    self.layer_done_counter, num_layers))
 
     @property
     def layerwise_pipelined(self) -> bool:
@@ -5309,9 +5319,6 @@ class FlexKVConnector:
                 draft_layer_start = self.rank_info.num_layers_per_pp_stage
                 if any(not 0 <= i < draft_layer_start for i in attention_ids):
                     raise ValueError("Target layers must belong to the draft-owning PP stage")
-                draft, = self._draft_kv_pools
-                if draft.layer_num != 1:
-                    raise ValueError("PP Mamba draft requires a single NextN layer")
         target_layers = len(attention_ids) if attention_ids else self.rank_info.num_layers_per_pp_stage
         target_groups = (self._dsv4_layer_groups if self._is_dsv4 else
                          standard_target_groups(target_pool, self.page_size, target_layers,
@@ -5330,26 +5337,25 @@ class FlexKVConnector:
         )
 
     def _validate_pp_mamba_draft_cache(self) -> None:
+        """Structural preconditions for draft layers on the tail PP stage.
+
+        Draft layers are tail members of the tail stage's Full KV block, so the
+        cache tiers, prefetch and restore modes need no draft-specific gating;
+        only the per-stage layout negotiation below is required.
+        """
         if not self._uses_pp_stage_layout() or self._sync_ctx.pp_cpu_group is None:
             raise ValueError("PP Mamba draft requires a single-node PP group")
         if not self._sync_ctx.needs_sync:
             raise ValueError("PP Mamba draft requires FlexKV collective synchronization")
         if not self.flexkv_config.server_recv_port:
             raise ValueError("PP Mamba draft requires an independent stage mapping relay")
-        if (self.cache_config.enable_ssd or self.cache_config.enable_remote
-                or self.cache_config.enable_kv_sharing or self._chunked_prefetch
-                or GLOBAL_CONFIG_FROM_ENV.enable_radixshmem
-                or GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
-                or int(os.environ.get("FLEXKV_RESTORE_DEFER_WAIT", "0"))
-                or _arrival_lookup_opt_in(False)):
-            raise ValueError("PP Mamba draft requires synchronous CPU-only cache without prefetch")
-        expected_pools = int(self.rank_info.pp_rank == self.model_config.pp_size - 1)
+        is_tail = self.rank_info.pp_rank == self.model_config.pp_size - 1
         local_ok = (
             self.model_config.kv_dim == 1 and bool(self._mamba_state_groups)
-            and not self._is_dsv4 and len(self._draft_kv_pools) == expected_pools
+            and not self._is_dsv4 and bool(self._draft_kv_pools) == is_tail
         )
         if not self._sync_ctx.all_reduce_min(int(local_ok)):
-            raise ValueError("PP Mamba draft requires hybrid MLA stages and exactly one tail draft pool")
+            raise ValueError("PP Mamba draft requires hybrid MLA stages and draft pools only on the tail stage")
 
     def _pp_stage_relay_endpoint(self) -> str:
         base = self.flexkv_config.server_recv_port
@@ -5680,11 +5686,6 @@ class FlexKVConnector:
                 or self._swa_kv_pool is not None):
             raise ValueError("Mamba currently supports plain FULL/DSA + MAMBA without SWA")
         draft_plan = getattr(self, "_draft_cache_plan", None)
-        if draft_plan is not None:
-            if self.cache_config.enable_ssd or self.cache_config.enable_remote:
-                raise ValueError("Mamba + DSA draft currently supports only the CPU cache tier")
-            if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
-                raise ValueError("Mamba + DSA draft requires non-layerwise restore")
         if os.getenv("FLEXKV_SERVER_LAUNCH_MODE", "embedded").lower() == "external":
             raise ValueError("Mamba external server registration requires layout negotiation (not supported)")
         if self.model_config.tp_size > 1 and not self._sync_ctx.needs_sync:
@@ -5754,8 +5755,10 @@ class FlexKVConnector:
         state_excluded_ids = set(stage_ids)
         if draft_plan is not None:
             full_specs = self._build_dsv4_layer_group_specs()
-            divisor = (tp_size if GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded" else 1)
+            sharded = GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
             for group in draft_plan.full_groups:
+                # Rank-shared rows are split across ranks; rank-private rows move whole.
+                divisor = tp_size if sharded and not group.get("rank_private") else 1
                 for buffer in group["buffers"]:
                     if buffer.data_ptr() % 8 or buffer.shape[1] * buffer.element_size() % (8 * divisor):
                         raise ValueError("Mamba draft KV requires 8-byte aligned page rows and TP shards")
@@ -5798,7 +5801,9 @@ class FlexKVConnector:
             pp_draft = getattr(self, "_pp_mamba_draft_cache", False)
             local = (full_specs, specs, stage_layers)
             if pp_draft:
-                local += (draft_plan.fingerprint if draft_plan is not None else None,)
+                # Draft layers extend the tail stage's layer-id range.
+                draft_layers = draft_plan.transfer_layers - stage_layers if draft_plan is not None else 0
+                local += (draft_plan.fingerprint if draft_plan is not None else None, draft_layers)
             gathered = self._sync_ctx.all_gather_pp(local)
             all_full_specs = [g for stage in gathered for g in stage[0]]
             full_pp_counts = tuple(len(stage[0]) for stage in gathered)
@@ -5809,13 +5814,13 @@ class FlexKVConnector:
             if pp_draft:
                 fingerprints = [stage[3] for stage in gathered]
                 tail_fingerprint = fingerprints[-1]
+                tail_draft_layers = int(gathered[-1][4])
                 if (not tail_fingerprint or any(fingerprints[:-1])
+                        or any(int(stage[4]) for stage in gathered[:-1]) or tail_draft_layers <= 0
                         or (draft_plan is not None and draft_plan.fingerprint != tail_fingerprint)):
                     raise RuntimeError("PP Mamba draft layout must agree with the tail stage")
-                if draft_plan is not None and draft_plan.transfer_layers != stage_layers + 1:
-                    raise ValueError("PP Mamba draft requires a single NextN layer")
-                full_pp_layers = (*full_pp_layers[:-1], full_pp_layers[-1] + 1)
-                model_layers += 1
+                full_pp_layers = (*full_pp_layers[:-1], full_pp_layers[-1] + tail_draft_layers)
+                model_layers += tail_draft_layers
             model_config = replace(
                 self.model_config,
                 num_layers=model_layers,
@@ -6407,7 +6412,10 @@ class FlexKVConnector:
                     num_head=1,
                     head_size=head_size,
                     kv_dim=self.model_config.kv_dim,
-                    num_kv_heads=self.model_config.num_kv_heads,
+                    # Rank-local rows use a private stretch per rank, the same
+                    # addressing the Mamba state groups declare.
+                    num_kv_heads=(max(2, self.model_config.tp_size) if group.get("rank_private")
+                                  else self.model_config.num_kv_heads),
                 )
             )
             handles_per_group.append(list(buffers))

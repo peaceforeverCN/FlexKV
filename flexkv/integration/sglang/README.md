@@ -130,13 +130,28 @@ Pair a draft-aware SGLang adapter with a connector exposing
 packed and sidecar device pools, deduplicating by object identity. Separate
 Mamba draft state, request rings, and layer-sharded draft pools are unsupported.
 
+Draft layers are tail layers of the target's Full KV layout: they share the
+target slot ids, cache key, CPU block and remote (Mooncake) object, so every
+cache tier, prefetch and restore path carries them without draft-specific code.
+MLA/DSA draft rows are identical across TP ranks; MHA/GQA draft pools (e.g.
+DFLASH) register separate K and V groups marked `rank_private`, which move each
+rank's own stretch of the CPU block. Quantized MHA pools with block scales are
+not supported yet.
+
 The SDK retains the logical IDs of active Index-K layers. Skip-topk layers
 may be empty or alias an earlier active buffer. Paged draft SWA must share
 its target's mapping and page size and cover the target's physical slots.
 Supported members use the existing cache entry, budget and completion path.
 
-For single-node pipeline parallel GLM-5 NextN, the adapter sets
-`pp_mamba_draft_cache=True` on all ranks and passes the draft pool only on the
-last stage. The connector advertises `supports_pp_mamba_draft_cache`; the
-stages share a joint cache namespace and transfer their own KV/Mamba slots.
-This path requires standalone EAGLE and synchronous CPU-tier restore.
+For single-node pipeline parallel hybrid Mamba models, the adapter sets
+`pp_mamba_draft_cache=True` on all ranks and passes draft pools only on the
+last stage. The connector advertises `supports_pp_mamba_draft_cache`; the tail
+stage's layer range grows by the draft layer count, and the stages share a
+joint cache namespace while transferring their own KV/Mamba slots. EAGLE/NextN
+uses bigram keys and is limited to synchronous restore in the adapter. DFLASH
+uses the target's keys and can use layerwise CPU restore for PD Prefill. On
+GLM-5.3 Flash with DFlash2, single-node PP4 × TP2 and a 32 GiB CPU L2 pool
+without hugepages, all four stages completed layerwise H2D after a GPU-radix
+flush: 3,072 host-hit tokens, zero device-hit tokens, and the same first token
+as the cold request. This used the SGLang fake decode sender; it does not
+validate real Decode, cross-node KV transfer, or Mooncake Store restore.

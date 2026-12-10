@@ -1,8 +1,15 @@
 """Physical draft members of one atomic FlexKV cache entry.
 
-Compatible rows join an existing group as tail layers (packed). Other rows
-remain native heterogeneous groups (sidecars), in the same registration and
-transfer task. No independent cache index or publication is introduced.
+Draft layers are ordinary tail layers of the target KV layout: they share the
+target slot ids, cache key, CPU block and remote object. Compatible rows join
+an existing group (packed); other rows become heterogeneous groups (sidecars)
+in the same registration and transfer task. No independent cache index or
+publication is introduced.
+
+Target MLA rows are identical on every TP rank, so they may use the rank-shared
+copy modes. Draft MHA rows are rank-local (head shards, or prefill-replicated
+copies); their groups are ``rank_private`` and each rank moves its own stretch
+of the CPU block, which already reserves one stretch per TP rank.
 """
 
 from __future__ import annotations
@@ -21,10 +28,11 @@ def _signature(group):
         tuple(sample.stride()),
         str(sample.dtype),
         str(sample.device),
+        group.get("rank_private", False),
     )
 
 
-def _group(name, buffers, layers, page, ratio=1):
+def _group(name, buffers, layers, page, ratio=1, *, rank_private=False):
     if not buffers or all(b.numel() == 0 for b in buffers):
         return None
     sample = buffers[0]
@@ -45,6 +53,7 @@ def _group(name, buffers, layers, page, ratio=1):
         ratio=ratio,
         bytes_per_token=sample.shape[1] // page * sample.element_size(),
         dtype=sample.dtype,
+        rank_private=rank_private,
     )
 
 
@@ -54,6 +63,22 @@ def _paged_rows(buffers, page, name):
         if buffer.ndim != 3 or not buffer.is_contiguous() or buffer.shape[0] % page:
             raise ValueError(f"{name}: MLA token rows must tile full pages")
         rows.append(buffer.view(buffer.shape[0] // page, -1))
+    return rows
+
+
+def _mha_page_rows(pool, buffers, page, name):
+    """View per-layer K or V storage as one opaque row per physical page.
+
+    NHD storage is ``[slots, H, D]``; paged layouts (HND, vectorized) already
+    lead with the page dimension. The bytes inside a row stay in the pool's
+    native layout, which is part of the plan fingerprint.
+    """
+    slot_rows = getattr(pool, "kv_cache_layout", "nhd") == "nhd"
+    rows = []
+    for buffer in buffers:
+        if not buffer.is_contiguous() or (slot_rows and buffer.shape[0] % page):
+            raise ValueError(f"{name}: MHA rows must be contiguous and tile full pages")
+        rows.append(buffer.view(buffer.shape[0] // page if slot_rows else buffer.shape[0], -1))
     return rows
 
 
@@ -76,12 +101,46 @@ def _append(groups, candidate):
     if candidate is None:
         return "empty"
     for existing in groups:
-        if _signature(existing) == _signature(candidate):
+        # A group holds one member per layer; K and V of the same layers stay
+        # separate groups even when their rows look alike.
+        if (_signature(existing) == _signature(candidate)
+                and not set(existing["layer_ids"]) & set(candidate["layer_ids"])):
             existing["buffers"].extend(candidate["buffers"])
             existing["layer_ids"].extend(candidate["layer_ids"])
             return "packed"
     groups.append(candidate)
     return "sidecar"
+
+
+_MHA_SIDE_BUFFERS = ("k_scale_buffer", "v_scale_buffer", "native_k_scale_buffer", "native_v_scale_buffer")
+
+
+def _full_draft_members(pool, index, layers, page_size):
+    """Physical groups of one full-attention draft pool, in transfer order."""
+    count = len(layers)
+    if getattr(pool, "kv_buffer", None) is not None:
+        # MLA / DSA: one combined row per layer, identical across TP ranks.
+        buffers = list(pool.kv_buffer)
+        if len(buffers) != count:
+            raise ValueError("Draft KV layer count mismatch")
+        members = [_group(f"draft{index}_kv", _paged_rows(buffers, page_size, "draft KV"), layers, page_size)]
+        indexers = list(getattr(pool, "index_k_with_scale_buffer", None) or [])
+        if indexers:
+            members.append(_indexer_group(
+                f"draft{index}_indexer", indexers, layers, page_size, getattr(pool, "skip_topk_layers", None)))
+        return members
+    if getattr(pool, "k_buffer", None) is not None and getattr(pool, "v_buffer", None) is not None:
+        # MHA / GQA: separate K and V rows per layer, local to each TP rank.
+        if any(getattr(pool, name, None) is not None for name in _MHA_SIDE_BUFFERS):
+            raise NotImplementedError("FlexKV draft MHA pools with block scales are not supported yet")
+        members = []
+        for part, buffers in (("k", list(pool.k_buffer)), ("v", list(pool.v_buffer))):
+            if len(buffers) != count:
+                raise ValueError("Draft KV layer count mismatch")
+            rows = _mha_page_rows(pool, buffers, page_size, f"draft {part.upper()}")
+            members.append(_group(f"draft{index}_{part}", rows, layers, page_size, rank_private=True))
+        return members
+    raise NotImplementedError("FlexKV draft caches require MLA, DSA, MHA or DeepSeek split pools")
 
 
 @dataclass
@@ -92,11 +151,13 @@ class DraftCachePlan:
     transfer_layers: int
     modes: list
     fingerprint: str
+    # First draft tail layer id: the number of model layers in front of it.
+    draft_layer_start: int = -1
 
 
 def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size, target_groups, is_dsv4, identity,
                            draft_layer_start=None):
-    """Build a rank-local plan for MLA and DeepSeek split pools sharing slot maps.
+    """Build a rank-local plan for MLA/DSA, MHA and DeepSeek split draft pools sharing slot maps.
 
     In PP, target and draft layer IDs are local to the draft-owning stage.
     Request rings and unified/fused arenas have different lifetimes. They are
@@ -119,6 +180,7 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
         swa.append(target_group)
     modes = []
     tail = target_layers if draft_layer_start is None else draft_layer_start
+    first_draft_layer = tail
     if any(layer_id >= tail for group in full for layer_id in group["layer_ids"]):
         raise ValueError("Draft layer IDs overlap the target layer namespace")
     for index, pool in enumerate(draft_pools):
@@ -161,23 +223,11 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
         else:
             if int(getattr(pool, "page_size", page_size)) != page_size:
                 raise ValueError("Draft and target KV must use the same physical page size")
-            buffers = getattr(pool, "kv_buffer", None)
-            if buffers is None:
-                raise NotImplementedError("FlexKV draft support currently requires MLA or DeepSeek split pools")
-            if len(buffers) != count:
-                raise ValueError("Draft KV layer count mismatch")
-            rows = _paged_rows(buffers, page_size, "draft KV")
             required_pages = full[0]["buffers"][0].shape[0]
-            if rows[0].shape[0] < required_pages:
-                raise ValueError("Draft KV does not cover the target allocator's physical page space")
-            modes.append(_append(full, _group(f"draft{index}_kv", rows, layers, page_size)))
-            indexers = list(getattr(pool, "index_k_with_scale_buffer", None) or [])
-            if indexers:
-                candidate = _indexer_group(
-                    f"draft{index}_indexer", indexers, layers, page_size, getattr(pool, "skip_topk_layers", None)
-                )
+            for candidate in _full_draft_members(pool, index, layers, page_size):
                 if candidate is not None and candidate["buffers"][0].shape[0] < required_pages:
-                    raise ValueError("Draft indexer does not cover the target allocator's physical page space")
+                    raise ValueError(
+                        f"{candidate['name']} does not cover the target allocator's physical page space")
                 modes.append(_append(full, candidate))
         tail += count
     target_device = full[0]["buffers"][0].device
@@ -194,7 +244,7 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
     description["physical_formats"] = [
         dict(
             type=type(p).__name__,
-            layout=str(getattr(p, "kv_layout", None)),
+            layout=str(getattr(p, "kv_layout", getattr(p, "kv_cache_layout", None))),
             start_layer=getattr(p, "start_layer", getattr(p, "_stage_start", None)),
             end_layer=getattr(p, "end_layer", getattr(p, "_stage_end", None)),
         )
@@ -205,17 +255,18 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
             sample = group["buffers"][0]
             # Capacity may differ across otherwise compatible instances. Cache
             # identity describes the bytes of a page, not the allocation size.
-            description[label].append(
-                dict(
-                    layers=group["layer_ids"],
-                    ratio=group["ratio"],
-                    page=group["sub_page_size"],
-                    width=sample.shape[1],
-                    dtype=str(sample.dtype),
-                )
+            entry = dict(
+                layers=group["layer_ids"],
+                ratio=group["ratio"],
+                page=group["sub_page_size"],
+                width=sample.shape[1],
+                dtype=str(sample.dtype),
             )
+            if group.get("rank_private", False):
+                entry["rank_private"] = True
+            description[label].append(entry)
     fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True).encode()).hexdigest()
-    return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint)
+    return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint, first_draft_layer)
 
 
 def standard_target_groups(pool, page_size, target_layers, indexer_group=None, *, target_layer_ids=None):
@@ -249,18 +300,31 @@ def standard_target_groups(pool, page_size, target_layers, indexer_group=None, *
     return groups
 
 
-class TargetDraftTransferCounter:
-    """Preserve target overlap, and drain draft tail layers at its last layer."""
+class StageLayerCounter:
+    """A PP stage's view of one per-layer FlexKV completion counter.
 
-    def __init__(self, counter, target_layers, transfer_layers):
+    Every consumer of the stage (target attention, Mamba state, draft KV) waits
+    on its own stage-local layer id, so hybrid stages keep per-layer overlap.
+    Ids that no consumer reads in a given forward -- the draft tail during a
+    prefill only writes it -- are drained when the stage's last model layer is
+    reached; draining also retires the slot at the counter's terminal layer.
+    """
+
+    def __init__(self, counter, last_model_layer, num_layers):
+        if not 0 <= last_model_layer < num_layers:
+            raise ValueError("The last model layer must lie inside the counter's layer range")
         self.counter = counter
-        self.target_layers = target_layers
-        self.transfer_layers = transfer_layers
+        self.last_model_layer = last_model_layer
+        self.num_layers = num_layers
+
+    @property
+    def consumer_index(self):
+        return self.counter.consumer_index
 
     def wait_until(self, layer):
         self.counter.wait_until(layer)
-        if layer == self.target_layers - 1:
-            for pending in range(self.transfer_layers):
+        if layer == self.last_model_layer:
+            for pending in range(self.num_layers):
                 self.counter.wait_until(pending)
 
 
@@ -268,6 +332,10 @@ class DraftTransferCounter:
     def __init__(self, counter, transfer_layers):
         self.counter = counter
         self.transfer_layers = transfer_layers
+
+    @property
+    def consumer_index(self):
+        return self.counter.consumer_index
 
     def wait_until(self, layer):
         # Some draft backends can read before the last target attention hook.
