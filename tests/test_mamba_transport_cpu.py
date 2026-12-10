@@ -85,8 +85,8 @@ def load(relative, env, names=None):
     exec(compile(tree, str(ROOT / relative), "exec"), env)
 
 
-def environment():
-    module = types.ModuleType("_mamba_transport_spec")
+def environment(module_name="_mamba_transport_spec"):
+    module = types.ModuleType(module_name)
     sys.modules[module.__name__] = module
     env = module.__dict__
     env.update({k: v for k, v in globals().items() if not k.startswith("__")})
@@ -1169,6 +1169,30 @@ class MambaConnectorTests(unittest.TestCase):
         self.assertFalse(np.any(host.data[0]))
 
     def test_pp4_multi_layer_mha_draft_extends_only_the_tail_stage(self):
+        results = {}
+        for setting, window, mode, joint in (
+            (None, 2048, "sharded", True),
+            ("1", 2048, "sharded", True),
+            ("0", 2048, "sharded", False),
+            (None, None, "sharded", False),
+            (None, 2049, "sharded", False),
+            (None, 2048, "rank0_only", False),
+            ("0", 2048, "rank0_only", False),
+        ):
+            with (self.subTest(setting=setting, window=window, mode=mode), patch.dict(os.environ),
+                  patch.object(E["GLOBAL_CONFIG_FROM_ENV"], "kv_shared_across_ranks_mode", mode)):
+                if setting is None:
+                    os.environ.pop("FLEXKV_MAMBA_DRAFT_TAIL", None)
+                else:
+                    os.environ["FLEXKV_MAMBA_DRAFT_TAIL"] = setting
+                results[setting, window, mode] = self._check_pp4_draft_registration(joint, window, mode)
+        self.assertEqual(results[None, 2048, "sharded"], results["1", 2048, "sharded"])
+        self.assertNotEqual(results[None, 2048, "sharded"], results["0", 2048, "sharded"])
+        self.assertEqual(results[None, None, "sharded"], results["0", 2048, "sharded"])
+        self.assertEqual(results[None, 2049, "sharded"], results["0", 2048, "sharded"])
+        self.assertEqual(results[None, 2048, "rank0_only"], results["0", 2048, "rank0_only"])
+
+    def _check_pp4_draft_registration(self, joint, window, mode):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
         from flexkv.external.mooncake_store_keys import build_layout_fingerprint
 
@@ -1203,6 +1227,8 @@ class MambaConnectorTests(unittest.TestCase):
                 c._draft_kv_pools = (types.SimpleNamespace(
                     layer_num=5, page_size=c.page_size, kv_cache_layout="nhd",
                     k_buffer=rows(40), v_buffer=rows(60), tp_replicated_draft_kv=True),)
+                if window is not None:
+                    c._draft_kv_pools[0].flexkv_draft_window_tokens = window
             kv, indexer = c._resolve_kv_buffers(c._kvcache)
             c._validate_pp_mamba_draft_cache()
             if rank == 3:
@@ -1217,9 +1243,16 @@ class MambaConnectorTests(unittest.TestCase):
             stages.append((c, kv, indexer))
 
         self.assertEqual([contribution[4] for contribution in contributions], [0, 0, 0, 5])
+        self.assertEqual([contribution[5] for contribution in contributions], [0, 0, 0, 8 if joint else 0])
         namespaces = set()
         for rank, (c, kv, indexer) in enumerate(stages):
             c._sync_ctx.all_gather_pp = lambda local: contributions
+            if not joint and "FLEXKV_MAMBA_DRAFT_TAIL" not in os.environ:
+                error = ("requires page-aligned sliding DFlash2 TP replicas" if mode == "sharded"
+                         else "requires PP4, CP1, TP2 and sharded draft replicas")
+                with (patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1"),
+                      self.assertRaisesRegex(ValueError, error)):
+                    c._configure_mamba_registration(kv, indexer)
             with patch.dict(E, {"build_layout_fingerprint": build_layout_fingerprint}):
                 c._configure_mamba_registration(kv, indexer)
             self.assertEqual(c.model_config.pp_stage_num_layers, (6, 6, 6, 12))
@@ -1227,18 +1260,46 @@ class MambaConnectorTests(unittest.TestCase):
             self.assertEqual(c.rank_info.num_layers_per_pp_stage, 12 if rank == 3 else 6)
             namespaces.add(c.cache_format_namespace)
             if c._draft_cache_plan is not None:
-                kv = [b for g in c._draft_cache_plan.full_groups for b in g["buffers"]]
+                kv = [b for g in c._dsv4_layer_groups for b in g["buffers"]]
             c._register_to_server(kv, indexer)
             reg = c.tp_client.register_to_server.call_args.kwargs
             self.assertEqual(reg["layer_groups"], c.model_config.pp_stage_layer_groups(rank))
-            if rank == 3:
-                self.assertEqual([g.layer_indices for g in reg["layer_groups"]],
-                                 [[0, 2, 5], [0, 5], list(range(7, 12)), list(range(7, 12))])
-                self.assertEqual([g.tp_replicated for g in reg["layer_groups"]], [False, False, True, True])
-                legacy_model = replace(c.model_config, layer_groups=[
-                    replace(g, tp_replicated=False) for g in c.model_config.layer_groups])
-                self.assertNotEqual(build_layout_fingerprint(legacy_model, c.cache_config),
-                                    build_layout_fingerprint(c.model_config, c.cache_config))
+            if joint:
+                cfg = c.cache_config.mamba
+                self.assertEqual(cfg.draft_tail_pages, 8)
+                self.assertEqual(cfg.draft_tail_fingerprint, contributions[-1][3])
+                self.assertEqual(cfg.pp_stage_group_counts, (1, 1, 1, 17))
+                self.assertEqual(c.has_mamba_draft_tail, rank == 3)
+                draft_groups = [g for g in cfg.layer_groups if g.tp_replicated]
+                self.assertEqual(len(draft_groups), 16)
+                draft_bytes = 8 * 2 * 5 * 256 * 2 * 16 * 2
+                state_bytes = sum(2 * g.num_layers * g.head_size * g.dtype.itemsize
+                                  for g in cfg.layer_groups if not g.tp_replicated)
+                self.assertEqual(cfg.snapshot_bytes, state_bytes + draft_bytes)
+                self.assertFalse(any(g.tp_replicated for g in reg["layer_groups"]))
+                if rank == 3:
+                    handles = reg["mamba_handles_per_group"][1:]
+                    for page in range(8):
+                        for kv_idx, buffers in enumerate((c._draft_kv_pools[0].k_buffer,
+                                                         c._draft_kv_pools[0].v_buffer)):
+                            self.assertEqual([b.data_ptr() for b in handles[2 * page + kv_idx]],
+                                             [b.data_ptr() for b in buffers])
+            else:
+                cfg = c.cache_config.mamba
+                self.assertEqual(cfg.draft_tail_pages, 0)
+                self.assertEqual(cfg.pp_stage_group_counts, (1, 1, 1, 1))
+                self.assertFalse(c.has_mamba_draft_tail)
+                if rank == 3:
+                    self.assertEqual([g.layer_indices for g in reg["layer_groups"]],
+                                     [[0, 2, 5], [0, 5], list(range(7, 12)), list(range(7, 12))])
+                    replicas = mode == "sharded"
+                    self.assertEqual([g.tp_replicated for g in reg["layer_groups"]],
+                                     [False, False, replicas, replicas])
+                    if replicas:
+                        legacy_model = replace(c.model_config, layer_groups=[
+                            replace(g, tp_replicated=False) for g in c.model_config.layer_groups])
+                        self.assertNotEqual(build_layout_fingerprint(legacy_model, c.cache_config),
+                                            build_layout_fingerprint(c.model_config, c.cache_config))
         self.assertEqual(len(namespaces), 1)
 
         # A tail without draft layers, or a non-tail stage with some, is rejected.
@@ -1248,6 +1309,7 @@ class MambaConnectorTests(unittest.TestCase):
             c._sync_ctx.all_gather_pp = lambda local, bad=bad: bad
             with self.assertRaisesRegex(RuntimeError, "agree with the tail stage"):
                 c._configure_mamba_registration(kv, indexer)
+        return namespaces.pop(), contributions[-1][3]
 
     def test_pp4_nextn_registers_tail_only_and_roundtrips_stage_slots(self):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups

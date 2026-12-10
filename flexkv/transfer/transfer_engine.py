@@ -1611,6 +1611,14 @@ class TransferEngine:
         """
         return [wk for wk in worker_map if wk.dp_client_id == dp_client_id]
 
+    def _mamba_draft_pages_for_worker(self, op: TransferOp, worker_key: WorkerKey) -> Optional[np.ndarray]:
+        pages = op.mamba_draft_pages
+        if pages is None or worker_key.pp_rank != self.model_config.pp_size - 1:
+            return None
+        if not getattr(getattr(self.cache_config, "mamba", None), "draft_tail_pages", 0):
+            raise ValueError("Mamba draft pages require a registered joint slot")
+        return pages
+
     def _assign_layerwise_op_to_workers(self, op: TransferOp) -> None:
         """Dispatch through the shared layerwise workers, optionally to one PP stage."""
         from flexkv.common.transfer import LayerwiseTransferOp
@@ -1653,6 +1661,8 @@ class TransferEngine:
                 swa_dst_block_ids_h2d=op.swa_dst_block_ids_h2d.copy(),
                 mamba_src_block_ids_h2d=mamba_src.copy(),
                 mamba_dst_block_ids_h2d=mamba_dst.copy(),
+                mamba_draft_pages=(self._mamba_draft_pages_for_worker(op, wk)
+                                    if mamba_src.size else None),
                 target_pp_rank=op.target_pp_rank,
                 dp_client_id=op.dp_client_id,
                 counter_id=op.counter_id,
@@ -1761,6 +1771,7 @@ class TransferEngine:
                     mooncake_store_swa_block_hashes=(
                         list(op.mooncake_store_swa_block_hashes)
                         if op.mooncake_store_swa_block_hashes is not None else None),
+                    mamba_draft_pages=self._mamba_draft_pages_for_worker(op, wk),
                     layer_id=op.layer_id,
                     layer_granularity=op.layer_granularity,
                 )

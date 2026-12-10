@@ -614,6 +614,28 @@ def test_mooncake_store_keys_isolate_uneven_pp4_and_mamba_layouts():
     assert f"_lv_{fp_pp4}" in k_pp4 and f"_lv_{fp_pp4}" in k_mamba
 
 
+def test_mooncake_joint_slot_keys_isolate_legacy_and_draft_weights():
+    from flexkv.common.config import MambaPoolConfig
+    from flexkv.external.mooncake_store_keys import (
+        PoolKind, build_key, build_mamba_draft_tail_tag,
+    )
+
+    cfg = CacheConfig(enable_cpu=True, tokens_per_block=256, num_cpu_blocks=16)
+    cfg.mamba = MambaPoolConfig(draft_tail_pages=8, draft_tail_fingerprint="weights-a")
+    tag_a = build_mamba_draft_tail_tag(cfg)
+    cfg.mamba.draft_tail_fingerprint = "weights-b"
+    tag_b = build_mamba_draft_tail_tag(cfg)
+
+    def key(kind, tag):
+        return build_key(12345, kind, pp_size=4, node_layer_end=45, total_layers=45,
+                         layout_version="explicit", mamba_draft_tail_tag=tag)
+
+    mamba_keys = {key(PoolKind.MAMBA, tag) for tag in ("", tag_a, tag_b)}
+    assert len(mamba_keys) == 3
+    assert all(k.count("FlexKV_mamba") == 1 and "_pp_rank_" not in k for k in mamba_keys)
+    assert len({key(PoolKind.KV, tag) for tag in ("", tag_a, tag_b)}) == 1
+
+
 def test_launch_pp_stage_load_l3_staging_success_gates_h2d():
     """L3 REMOTE2H staging ops run once and gate per-stage H2D until staging completes."""
     from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType

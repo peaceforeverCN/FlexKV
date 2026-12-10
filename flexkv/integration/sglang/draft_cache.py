@@ -155,10 +155,11 @@ class DraftCachePlan:
     fingerprint: str
     # First draft tail layer id: the number of model layers in front of it.
     draft_layer_start: int = -1
+    mamba_draft_tail_pages: int = 0
 
 
 def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size, target_groups, is_dsv4, identity,
-                           draft_layer_start=None, share_tp_replicas=False):
+                           draft_layer_start=None, share_tp_replicas=False, mamba_draft_window=0):
     """Build a rank-local plan for MLA/DSA, MHA and DeepSeek split draft pools sharing slot maps.
 
     In PP, target and draft layer IDs are local to the draft-owning stage.
@@ -237,6 +238,15 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
     target_device = full[0]["buffers"][0].device
     if any(b.device != target_device for group in full + swa for b in group["buffers"]):
         raise ValueError("Draft and target buffers must belong to the same rank device")
+    mamba_draft_tail_pages = 0
+    if 0 < mamba_draft_window <= 2048 and len(draft_pools) == 1:
+        replicas = [g for g in full if g.get("tp_replicated")]
+        draft_layers = list(range(first_draft_layer, tail))
+        if len(replicas) == 2 and all(
+            g["sub_page_size"] == page_size and g["layer_ids"] == draft_layers for g in replicas
+        ):
+            mamba_draft_tail_pages = (mamba_draft_window + page_size - 1) // page_size
+            identity = {**identity, "mamba_draft_window": (mamba_draft_window,)}
     description = {
         "version": 1,
         "identity": identity,
@@ -272,7 +282,7 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
                 entry["tp_replicated"] = True
             description[label].append(entry)
     fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True).encode()).hexdigest()
-    return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint, first_draft_layer)
+    return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint, first_draft_layer, mamba_draft_tail_pages)
 
 
 def standard_target_groups(pool, page_size, target_layers, indexer_group=None, *, target_layer_ids=None):

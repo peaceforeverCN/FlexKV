@@ -17,6 +17,7 @@ from flexkv.prefetch.runtime import on_runtime
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.block import hash_token
 from flexkv.common.type import PutTokenRange
+from flexkv.common.pool import PoolId
 from flexkv.common.transfer import (
     CompletedOp,
     DeviceType,
@@ -224,6 +225,7 @@ class KVTask:
     # the SWA counterpart to slot_mapping. None when the request has no SWA ops.
     swa_slot_mapping: Optional[np.ndarray] = None
     mamba_slot_mapping: Optional[np.ndarray] = None
+    mamba_aware: bool = False
     created_ns: int = field(default_factory=time.perf_counter_ns)
 
     # True after wait()/try_wait() has produced a response for this task.
@@ -646,7 +648,8 @@ class KVTaskManager:
             graph=graph,
             return_mask=return_mask,
             callback=callback,
-            op_callback_dict=op_callback_dict)
+            op_callback_dict=op_callback_dict,
+            mamba_aware=mamba_aware)
         self.graph_to_task[graph.graph_id] = task_id
         self._log_task_created(self.tasks[task_id])
 
@@ -1133,6 +1136,24 @@ class KVTaskManager:
                 )
                 for pp_rank, stage_sm in pp_slot_mapping.items()
             }
+        draft_kwargs = {}
+        mamba_config = getattr(self.cache_config, "mamba", None)
+        if getattr(mamba_config, "draft_tail_pages", 0) and pp_graph_ids is not None:
+            tail_rank = self.model_config.pp_size - 1
+            tail_blocks = pp_graph_ids.get(tail_rank)
+            if task.task_type == TaskType.PUT and task.mamba_aware:
+                if tail_blocks is None:
+                    raise ValueError("Mamba draft PUT requires the complete tail-stage Full page table")
+                # Other stages report only the Full D2H misses. The last stage
+                # reports the whole checkpoint even if all Full pages hit or
+                # the existing joint slot is reused (no GPU state writer).
+                full_miss = sum(op.src_block_ids.size for op in task.graph._op_map.values()
+                                if op.pool_id == PoolId.FULL_KV
+                                and op.transfer_type == TransferType.D2H)
+                if tail_blocks.size < full_miss:
+                    raise ValueError("Incomplete tail-stage Full page table for Mamba draft PUT")
+                pp_graph_ids[tail_rank] = tail_blocks[tail_blocks.size - full_miss:]
+            draft_kwargs["mamba_draft_gpu_blocks"] = tail_blocks
         # Late-bind the GPU-side SWA slots via the unified set_gpu_blocks(gpu,
         # swa_gpu) path (PR#191). SWA is page-granular, so the mapping folds by
         # the same stride as full-KV (slot_mapping_to_block_ids).
@@ -1163,10 +1184,12 @@ class KVTaskManager:
                 mamba_gpu_slots=mamba_sm.astype(np.int64, copy=False),
                 pp_gpu_blocks=pp_graph_ids,
                 pp_mamba_gpu_slots=pp_mamba_slots,
+                **draft_kwargs,
             )
         else:
             task.graph.set_gpu_blocks(
                 graph_ids, swa_graph_ids, pp_gpu_blocks=pp_graph_ids,
+                **draft_kwargs,
             )
         task.mamba_slot_mapping = mamba_sm
         task.slot_mapping = slot_mapping
@@ -2345,7 +2368,6 @@ class KVTaskEngine(KVTaskManager):
         have completed their stage-local H2D transfers.
         """
         from flexkv.cache.cache_engine import TransferPlanHandle
-        from flexkv.common.pool import PoolId
         from flexkv.common.transfer import LayerwiseTransferOp, TransferOp
 
         parent = self.tasks.get(parent_task_id)
@@ -2397,6 +2419,8 @@ class KVTaskEngine(KVTaskManager):
                 layer_id=orig_op.layer_id,
                 layer_granularity=orig_op.layer_granularity,
                 target_pp_rank=int(pp_rank),
+                mamba_draft_range=(orig_op.mamba_draft_range
+                                   if pp_rank == pp_size - 1 else None),
             )
             stage_graph.add_transfer_op(cloned)
             last_op_id = cloned.op_id
@@ -2408,7 +2432,8 @@ class KVTaskEngine(KVTaskManager):
             if (mamba_slots.dtype != np.int64 or mamba_slots.ndim != 1
                     or np.any(mamba_slots < 0)):
                 raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
-        stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
+        stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots,
+                                   mamba_draft_gpu_blocks=graph_ids)
         if layerwise_transfer:
             if stage_graph.num_ops:
                 stage_graph, last_op_id, _ = merge_to_batch_graph(

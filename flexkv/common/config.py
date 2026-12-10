@@ -790,15 +790,21 @@ class MambaPoolConfig:
     pp_stage_group_counts: Optional[Tuple[int, ...]] = None
     num_ssd_slots: int = 0  # Zero derives the CPU state share of the SSD budget.
     num_remote_slots: int = 0  # PCFS only; Mooncake capacity is cluster-managed.
+    draft_tail_pages: int = 0  # Fixed tail window; zero keeps state-only checkpoints.
+    draft_tail_fingerprint: str = ""  # Draft layout and weight identity.
     # Preserve auto (zero) requests and the block_num REMOTE byte budget across
     # registration/recompute; resolved capacities must not become new inputs.
     _requested_slots: Optional[Tuple[int, int, int]] = field(default=None, init=False, repr=False)
     _remote_budget_bytes: Optional[int] = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
-        for name in ("num_cpu_slots", "num_ssd_slots", "num_remote_slots"):
+        for name in ("num_cpu_slots", "num_ssd_slots", "num_remote_slots", "draft_tail_pages"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 0:
                 raise ValueError(f"mamba.{name} must be a non-negative integer")
+        if not isinstance(self.draft_tail_fingerprint, str) or (
+            self.draft_tail_pages and not self.draft_tail_fingerprint
+        ):
+            raise ValueError("Mamba draft tail requires a non-empty fingerprint")
         if not self.rank_sharded:
             raise ValueError("Mamba checkpoints must be rank_sharded")
         if not 0 < self.evict_ratio <= 1:
@@ -1435,8 +1441,13 @@ def configure_mamba_pool(
             raise ValueError("Mamba state rows must be 8-byte aligned for native transfer")
     cfg = cache_config.mamba or MambaPoolConfig()
     cfg.__post_init__()
-    snapshot_bytes = model_config.tp_size * sum(
-        g.num_layers * g.num_kv_heads * g.head_size * g.dtype.itemsize for g in layer_groups)
+    # Tail K/V groups already describe one whole page per region, expanded for
+    # the window. Keep one copy of each; state retains one slice per TP rank.
+    snapshot_bytes = sum(
+        (1 if g.tp_replicated else model_config.tp_size)
+        * g.num_layers * g.num_kv_heads * g.head_size * g.dtype.itemsize
+        for g in layer_groups
+    )
     budget = int(cache_config._user_cpu_cache_gb * 1024 ** 3)
     if budget <= 0:
         raise ValueError("Mamba requires a positive cpu_cache_gb budget")

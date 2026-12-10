@@ -447,6 +447,15 @@ class MambaPlannerMixin:
             full_id = self._mamba_full_op(
                 graph, TransferType.H2D, blocks[req.block_start_idx:end],
                 req.gpu_block_ids[:count], dp_client_id)
+            tail_pages = getattr(self.cache_config.mamba, "draft_tail_pages", 0)
+            if tail_pages:
+                # CPU slot ordinals start at the checkpoint's own tail origin.
+                # The GPU mapping starts after the existing L1 checkpoint.
+                tail_start = max(0, end - tail_pages)
+                draft_start = max(tail_start, req.block_start_idx)
+                graph._op_map[state_id].mamba_draft_range = (
+                    draft_start - req.block_start_idx, draft_start - tail_start,
+                    end - draft_start)
             # Neither GPU lane may be considered complete before both staging
             # reads have succeeded. A partial remote result fails the task.
             self._mamba_depend(graph, [full_id, state_id], reads)
@@ -504,6 +513,13 @@ class MambaPlannerMixin:
                 state_id = sidecar.build_put_chain(
                     graph, np.array([-1], dtype=np.int64),
                     np.array([slot], dtype=np.int64), dp_client_id=dp_client_id)
+                tail_pages = getattr(self.cache_config.mamba, "draft_tail_pages", 0)
+                if tail_pages:
+                    # PUT binds this from the original checkpoint's Full page
+                    # table, not from the possibly empty Full D2H miss suffix.
+                    tail_start = max(0, end - tail_pages)
+                    graph._op_map[state_id].mamba_draft_range = (
+                        tail_start, 0, end - tail_start)
                 cpu_writers.append(state_id)
                 stage["writers"] = set(cpu_writers)
 

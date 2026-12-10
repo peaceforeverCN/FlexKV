@@ -67,6 +67,8 @@ class WorkerTransferOp:
     layer_granularity: int = -1
     prof_submitted_ns: int = 0
     native_bw_bps: float = 0.0
+    # Rows: (CPU Mamba slot, draft page ordinal, GPU Full page id).
+    mamba_draft_pages: Optional[np.ndarray] = None
 
     @property
     def is_swa(self) -> bool:
@@ -85,6 +87,7 @@ class WorkerTransferOp:
         self.mooncake_store_block_hashes = transfer_op.mooncake_store_block_hashes
         self.mooncake_store_swa_block_hashes = transfer_op.mooncake_store_swa_block_hashes
         self.pool_id = getattr(transfer_op, "pool_id", PoolId.FULL_KV)
+        self.mamba_draft_pages = getattr(transfer_op, "mamba_draft_pages", None)
         self.layer_id = int(getattr(transfer_op, "layer_id", 0) or 0)
         self.layer_granularity = int(
             getattr(transfer_op, "layer_granularity", -1) or -1)
@@ -119,6 +122,7 @@ class WorkerLayerwiseTransferOp:
     prof_submitted_ns: int = 0
     mamba_src_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
     mamba_dst_block_ids_h2d: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
+    mamba_draft_pages: Optional[np.ndarray] = None
 
     def __init__(self, transfer_op: LayerwiseTransferOp):
         self.transfer_op_id = transfer_op.op_id
@@ -131,6 +135,7 @@ class WorkerLayerwiseTransferOp:
         self.swa_dst_block_ids_h2d = transfer_op.swa_dst_block_ids_h2d
         self.mamba_src_block_ids_h2d = transfer_op.mamba_src_block_ids_h2d
         self.mamba_dst_block_ids_h2d = transfer_op.mamba_dst_block_ids_h2d
+        self.mamba_draft_pages = getattr(transfer_op, "mamba_draft_pages", None)
         self.counter_id = transfer_op.counter_id
         self.layer_id = int(getattr(transfer_op, "layer_id", 0) or 0)
         self.layer_granularity = int(

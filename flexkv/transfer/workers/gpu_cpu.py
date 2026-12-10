@@ -162,6 +162,11 @@ class _Pool:
     # data_ptr()s, so dropping these would release the CUDA IPC mapping and
     # leave those pointers dangling.
     keepalive: list = field(default_factory=list)
+    # Joint Mamba slot only: two pool-local regions (K, V) per page ordinal,
+    # with the corresponding byte interval inside a CPU slot.
+    draft_groups: List[int] = field(default_factory=list)
+    draft_page_spans: List[Tuple[int, int]] = field(default_factory=list)
+    draft_gpu_page_count: int = 0
 
 
 class GPUCPUTransferWorker(TransferWorkerBase):
@@ -652,7 +657,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 range(len(specs), len(specs) + len(pool.regions)))
             specs.extend(pool.regions)
 
-        if not (GLOBAL_CONFIG_FROM_ENV.region_batch and region_batch_available()):
+        # The fallback uses one pair of ids for every group. A joint Mamba
+        # slot requires independent ids for its state and draft page regions.
+        needs_batch = any(pool.draft_groups for pool in pools)
+        if not (needs_batch or GLOBAL_CONFIG_FROM_ENV.region_batch):
+            return
+        if not region_batch_available():
+            if needs_batch:
+                raise RuntimeError("Joint Mamba slots require RegionBatchGroup")
             return
         # Parsed once: the string -> enum mapping (and its degrade-to-sharded
         # warning) belongs at init, not on every transfer.
@@ -668,7 +680,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 ce_gather_threads=GLOBAL_CONFIG_FROM_ENV.ce_gather_threads,
                 ce_gather_nt=GLOBAL_CONFIG_FROM_ENV.ce_gather_nt,
             )
-        except Exception as e:  # noqa: BLE001 - fall back, do not fail init
+        except Exception as e:  # noqa: BLE001 - fall back for non-joint pools
+            if needs_batch:
+                raise RuntimeError("Could not build RegionBatch for joint Mamba slots") from e
             flexkv_logger.warning(
                 f"region batch unavailable, using per-group transfers: {e}")
             self.region_batch = None
@@ -1032,6 +1046,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                         or any(layout.num_kv_heads != 1 for layout in group_gpu_layouts)):
                     raise ValueError("Compact TP replicas require equal, aligned sharded rows on every rank")
                 group_num_kv_heads = 1
+                if pool_id == PoolId.MAMBA:
+                    page_count = group_gpu_layouts[0].num_block
+                    if any(layout.num_block != page_count for layout in group_gpu_layouts) or (
+                        pool.draft_groups and pool.draft_gpu_page_count != page_count
+                    ):
+                        raise ValueError("Mamba draft regions must share GPU page numbering")
+                    pool.draft_gpu_page_count = page_count
+                    pool.draft_groups.append(gi)
 
             # Deferred: see _Pool.thread_group_thunks. Every name the body
             # reads is bound as a default argument -- these are loop variables,
@@ -1112,6 +1134,17 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 # replicas force one copy regardless of the pool-wide mode.
                 num_kv_heads=group_num_kv_heads,
             ))
+
+        if pool.draft_groups:
+            if len(pool.draft_groups) % 2:
+                raise ValueError("Mamba draft regions must be registered in K/V pairs")
+            for k, v in zip(pool.draft_groups[::2], pool.draft_groups[1::2], strict=True):
+                k_host, v_host = host_regions[k], host_regions[v]
+                if (k_host.base_offset + k_host.span_bytes != v_host.base_offset
+                        or layer_groups[k].layer_indices != layer_groups[v].layer_indices):
+                    raise ValueError("Mamba draft K/V pair must cover the same layers and adjacent bytes")
+                pool.draft_page_spans.append((k_host.base_offset,
+                                              v_host.base_offset + v_host.span_bytes))
 
         # Bytes per block across every group of this pool: with layer groups a
         # "block" is the whole interleaved record, so its size is the sum of
@@ -1289,11 +1322,58 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 f"worker has no {pool_id.name} pool registered")
         return pool
 
+    def _draft_region_ids(
+        self,
+        pages: np.ndarray,
+        *,
+        d2h_cpu_ids: Optional[torch.Tensor] = None,
+    ) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+        """Bind each live draft ordinal to its independent GPU/CPU id tensors."""
+        pool = self._pools.get(PoolId.MAMBA)
+        if pool is None or not pool.draft_groups:
+            raise ValueError("Mamba draft page mapping without registered draft regions")
+        if pages.dtype != np.int64 or pages.ndim != 2 or pages.shape[1] != 3:
+            raise ValueError("Mamba draft page mapping must be int64 [N, 3]")
+        draft_indices = [pool.region_indices[group] for group in pool.draft_groups]
+        num_ordinals = len(draft_indices) // 2
+        host = self.mamba_cpu_tensor
+        block_stride = pool.regions[pool.draft_groups[0]].cpu_block_stride
+        if (np.any(pages < 0) or np.any(pages[:, 0] >= host.numel() // block_stride)
+                or np.any(pages[:, 1] >= num_ordinals)
+                or np.any(pages[:, 2] >= pool.draft_gpu_page_count)):
+            raise ValueError("Mamba draft page mapping is outside registered slots/pages")
+
+        if d2h_cpu_ids is not None:
+            # Clear only unused draft pages before any DMA for this op is
+            # launched. The graph owns these destination slots through completion.
+            used = {slot: set() for slot in d2h_cpu_ids.tolist()}
+            for slot, ordinal, _ in pages.tolist():
+                if slot not in used or ordinal in used[slot]:
+                    raise ValueError("Invalid or duplicate Mamba draft destination")
+                used[slot].add(ordinal)
+            rows = host.view(-1, block_stride)  # Compact BLOCKFIRST uint8 slots.
+            if any(slot < 0 or slot >= len(rows) for slot in used):
+                raise ValueError("Mamba D2H destination slot is out of bounds")
+            for slot, ordinals in used.items():
+                for ordinal, (start, end) in enumerate(pool.draft_page_spans):
+                    if ordinal not in ordinals:
+                        rows[slot, start:end].zero_()
+
+        ids_by_region = {}
+        for ordinal in np.unique(pages[:, 1]):
+            rows = pages[pages[:, 1] == ordinal]
+            gpu_ids = torch.from_numpy(np.ascontiguousarray(rows[:, 2])).pin_memory()
+            cpu_ids = torch.from_numpy(np.ascontiguousarray(rows[:, 0])).pin_memory()
+            for region_index in draft_indices[2 * ordinal:2 * ordinal + 2]:
+                ids_by_region[region_index] = (gpu_ids, cpu_ids)
+        return ids_by_region
+
     def _transfer_impl(self,
                        src_block_ids: torch.Tensor,
                        dst_block_ids: torch.Tensor,
                        transfer_type: TransferType,
                        pool: Optional["_Pool"] = None,
+                       mamba_draft_pages: Optional[np.ndarray] = None,
                        **kwargs: Any,
                        )->None:
         assert src_block_ids.dtype == torch.int64
@@ -1314,10 +1394,15 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         else:
             raise ValueError(f"Invalid transfer type: {transfer_type} for GPUCPUTransferWorker")
 
-
-        assert len(gpu_block_id_list) == len(cpu_block_id_list)
-
-        if len(gpu_block_id_list) == 0:
+        is_h2d = transfer_type == TransferType.H2D
+        draft_groups = getattr(pool, "draft_groups", ())
+        if mamba_draft_pages is not None and not draft_groups:
+            raise ValueError("Mamba draft mapping on a transfer without draft regions")
+        if draft_groups and not self._use_region_batch():
+            raise RuntimeError("Joint Mamba slots require RegionBatchGroup")
+        if draft_groups and not is_h2d and mamba_draft_pages is None:
+            raise ValueError("Joint Mamba D2H needs an explicit draft page mapping")
+        if len(gpu_block_id_list) == 0 and mamba_draft_pages is None:
             return
 
         # sync=False launches and returns; we drain below. The observable
@@ -1334,19 +1419,40 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # block ids are read against the pool they belong to. share_mode is
             # what used to be TPTransferThreadGroup's job: with it carried per
             # request, the single-KV-head case no longer has to fall back.
-            self.region_batch.submit(
-                make_requests(
-                    self.region_batch.num_regions,
-                    gpu_block_id_list,
-                    cpu_block_id_list,
-                    transfer_type == TransferType.H2D,
-                    transfer_num_cta=transfer_num_cta,
-                    use_ce_transfer=use_ce_transfer,
-                    share_mode=self._rank_share_mode,
-                    region_indices=pool.region_indices,
-                ),
-                launch_sync,
-            )
+            state_indices = (pool.region_indices if not draft_groups else [
+                index for group, index in enumerate(pool.region_indices)
+                if group not in draft_groups
+            ])
+            requests = make_requests(
+                self.region_batch.num_regions, gpu_block_id_list,
+                cpu_block_id_list, is_h2d,
+                transfer_num_cta=transfer_num_cta,
+                use_ce_transfer=use_ce_transfer,
+                share_mode=self._rank_share_mode,
+                region_indices=state_indices,
+            ) if len(gpu_block_id_list) else []
+            if mamba_draft_pages is not None:
+                draft_ids = self._draft_region_ids(
+                    mamba_draft_pages,
+                    d2h_cpu_ids=None if is_h2d else cpu_block_id_list,
+                )
+                for region_index, (gpu_ids, cpu_ids) in draft_ids.items():
+                    requests.extend(make_requests(
+                        self.region_batch.num_regions, gpu_ids, cpu_ids, is_h2d,
+                        transfer_num_cta=transfer_num_cta,
+                        use_ce_transfer=use_ce_transfer,
+                        share_mode=self._rank_share_mode,
+                        region_indices=[region_index],
+                    ))
+            if not requests:
+                return
+            try:
+                self.region_batch.submit(requests, launch_sync)
+            except Exception:
+                if draft_groups:
+                    # A partial launch can still read the draft id tensors.
+                    self.region_batch.wait_all_streams()
+                raise
             if self._use_async_launch:
                 self.region_batch.wait_all_streams()
         elif self._is_per_group(pool):
@@ -1477,6 +1583,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         *,
         mamba_cpu_block_ids: Optional[torch.Tensor] = None,
         mamba_gpu_block_ids: Optional[torch.Tensor] = None,
+        mamba_draft_ids: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> Optional[int]:
         """One H2D transfer, launched and notified one original layer at a time.
 
@@ -1518,6 +1625,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     f"{pool_id.name} block ids but this worker has no "
                     f"{pool_id.name} pool registered")
             active_pools.add(pool_id)
+        if mamba_draft_ids:
+            active_pools.add(PoolId.MAMBA)
+        draft_ids = mamba_draft_ids or {}
+        mamba_pool = self._pools.get(PoolId.MAMBA)
+        draft_indices = {
+            mamba_pool.region_indices[group]
+            for group in getattr(mamba_pool, "draft_groups", ())
+        }
         plan = self._compiled_requests(frozenset(active_pools))
         # Use the stage's original layer space, not the first Full-KV group's
         # size: hybrid stages can have Mamba-only (or entirely empty) layers.
@@ -1528,18 +1643,29 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         else:
             end = min(start + int(layer_granularity), num_layers)
         requests = []
+        live_layers = set()
         # strict: the two lists are built in lockstep, and a silent truncation
         # here would drop requests and hang the consumer on an unposted fd.
         for req, pool_id in zip(plan.requests, plan.pool_of, strict=True):
             milestone = int(getattr(req, "milestone_layer", -1))
             if milestone < start or milestone >= end:
                 continue
-            req.gpu_block_id_tensor, req.cpu_block_id_tensor = \
-                ids_by_pool[pool_id]
+            gpu_ids, cpu_ids = ids_by_pool[pool_id]
+            if draft_indices and pool_id == PoolId.MAMBA:
+                if req.region_index in draft_indices:
+                    ids = draft_ids.get(req.region_index)
+                    if ids is None:
+                        continue
+                    gpu_ids, cpu_ids = ids
+                elif cpu_ids is None or cpu_ids.numel() == 0:
+                    continue
+            req.gpu_block_id_tensor, req.cpu_block_id_tensor = gpu_ids, cpu_ids
             requests.append(req)
-        empty_layers = [
-            layer for layer in plan.empty_layers if start <= layer < end
-        ]
+            if draft_indices:
+                live_layers.add(milestone)
+        empty_layers = ([layer for layer in range(start, end) if layer not in live_layers]
+                        if draft_indices else
+                        [layer for layer in plan.empty_layers if start <= layer < end])
         if not requests and not empty_layers:
             return None
 
@@ -1713,6 +1839,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         token = None
         keepalive = (src, dst, swa_src, swa_dst, mamba_src, mamba_dst)
         try:
+            pages = getattr(transfer_op, "mamba_draft_pages", None)
+            draft_ids = self._draft_region_ids(pages) if pages is not None else None
+            if draft_ids:
+                keepalive += (draft_ids,)
             start_time = time.time()
             token = self._layerwise_transfer_impl(
                 src, dst, swa_src, swa_dst, transfer_op.counter_id,
@@ -1721,6 +1851,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     getattr(transfer_op, "layer_granularity", -1) or -1),
                 mamba_cpu_block_ids=mamba_src,
                 mamba_gpu_block_ids=mamba_dst,
+                mamba_draft_ids=draft_ids,
             )
             end_time = time.time()
 
@@ -1861,6 +1992,11 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             # One real submission; C++ groups the merged block ids by layer and
             # records one IPC marker per layer covering all n requests.
             keepalive = (src, dst, swa_src, swa_dst, mamba_src, mamba_dst)
+            pages = [o.mamba_draft_pages for o in ops
+                     if getattr(o, "mamba_draft_pages", None) is not None]
+            draft_ids = self._draft_region_ids(np.concatenate(pages)) if pages else None
+            if draft_ids:
+                keepalive += (draft_ids,)
             start_time = time.time()
             submit_started = True
             token = self._layerwise_transfer_impl(
@@ -1869,6 +2005,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 layer_granularity=granularity,
                 mamba_cpu_block_ids=mamba_src,
                 mamba_gpu_block_ids=mamba_dst,
+                mamba_draft_ids=draft_ids,
             )
             end_time = time.time()
             real_posted = True
@@ -1934,6 +2071,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             self._pin_op_buffer()
         src_block_ids, dst_block_ids = self.get_transfer_block_ids(transfer_op)
         pool = self._pool_for(transfer_op)
+        draft_pages = getattr(transfer_op, "mamba_draft_pages", None)
+        if draft_pages is not None and pool.pool_id != PoolId.MAMBA:
+            raise ValueError("Mamba draft page mapping requires a Mamba op")
         if self._is_per_group(pool):
             # No compression here: it is sized for the main uniform pool only.
             start_time = time.time()
@@ -1942,6 +2082,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 dst_block_ids,
                 transfer_op.transfer_type,
                 pool=pool,
+                mamba_draft_pages=draft_pages,
             )
             end_time = time.time()
 
