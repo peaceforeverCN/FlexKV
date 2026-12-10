@@ -1504,6 +1504,11 @@ class FlexKVConnector:
         ):
             raise RuntimeError("Non-layerwise restore has not been completely drained")
 
+    def _full_page_digest(self, slots: torch.Tensor) -> bytes:
+        # The PP relay sends only the stage leader's physical page IDs.
+        pages = slots.numpy()[::self.page_size] // self.page_size
+        return hashlib.sha256(pages.tobytes()).digest()
+
     def _post_retrieve(
         self, rid: str, slot_mapping: torch.Tensor, state_slot: Optional[int] = None
     ) -> Optional[_PendingRetrieve]:
@@ -1537,9 +1542,12 @@ class FlexKVConnector:
         if not ready:
             raise RuntimeError(error or "Another rank rejected non-layerwise restore mappings")
         if self.has_mamba and getattr(sync, "needs_sync_without_pp", sync.needs_sync):
-            agreed_slot = sync.all_reduce_min(int(entry.mamba_slot_mapping[0]), skip_pp=True)
-            if not sync.all_reduce_min(int(agreed_slot == int(entry.mamba_slot_mapping[0])), skip_pp=True):
-                raise RuntimeError("Mamba restore state_slot differs across TP ranks")
+            values = [int(entry.mamba_slot_mapping[0])]
+            if self.model_config.cp_size > 1:
+                values += np.frombuffer(self._full_page_digest(entry.slot_mapping), dtype="<u4").tolist()
+            minimum, maximum = sync.all_reduce_minmax_values(values, skip_pp=True)
+            if minimum != maximum:
+                raise RuntimeError("Mamba restore state_slot differs or Full pages differ across stage ranks")
         result = {"rid": rid, "task_id": fkv_task_id, "slots": entry.slots,
                   "swa_slots": entry.swa_slots, "task_ids": [], "error": None}
         try:
@@ -1792,6 +1800,10 @@ class FlexKVConnector:
             "state_slot": None if mamba_slot_mapping is None else int(mamba_slot_mapping[0]),
             "error": selection_error,
         }
+        cp_shared = getattr(getattr(self, "model_config", None), "cp_size", 1) > 1
+        if cp_shared:
+            page_digest = self._full_page_digest(slot_mapping_cpu)
+            manifest["page_digest"] = page_digest
         if needs_sync:
             # Rank-collective: the cost here is the slowest rank's arrival, so
             # read it as a skew measure, not as transport time.
@@ -1828,6 +1840,8 @@ class FlexKVConnector:
                     "FlexKV layerwise slot-count mismatch: "
                     f"local={n}, leader={manifest.get('slot_count')}"
                 )
+            if cp_shared and manifest.get("page_digest") != page_digest:
+                raise RuntimeError("FlexKV restore pages differ across CP ranks")
             producer_id = int(manifest["producer_id"])
             expected_signal_count = int(manifest["expected_signal_count"])
             if not 0 <= producer_id < self.layer_done_counter.num_counters:
@@ -2755,9 +2769,13 @@ class FlexKVConnector:
         elif self.has_mamba and getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
             local_slots = [int(s["mamba_slot_mapping"][0]) if s["mamba_slot_mapping"] is not None else -1
                            for s in snapshots]
+            if getattr(getattr(self, "model_config", None), "cp_size", 1) > 1:
+                for s in snapshots:
+                    digest = self._full_page_digest(s["kv_indices"])
+                    local_slots.extend(np.frombuffer(digest, dtype="<u4").tolist())
             minimum, maximum = self._sync_ctx.all_reduce_minmax_values(local_slots, skip_pp=True)
             if minimum != maximum:
-                stage_error = "Mamba store state_slot differs across TP ranks"
+                stage_error = "Mamba store state_slot differs or Full pages differ across stage ranks"
         if stage_error:
             if not self._uses_pp_stage_mapping():
                 raise ValueError(stage_error)
@@ -3147,6 +3165,9 @@ class FlexKVConnector:
         self._store_poll_interval_s = min(
             _STORE_POLL_MAX_INTERVAL_S, max(gap * 2, _STORE_POLL_MIN_INTERVAL_S)
         )
+
+    def has_pending_store_operations(self) -> bool:
+        return self._pending_store_batch is not None or bool(self._inflight_stores)
 
     def check_completed_stores(self) -> List[str]:
         """Return rids whose stores no longer read their source GPU slots.
@@ -5258,7 +5279,7 @@ class FlexKVConnector:
         model = self.model_config
         return (
             model.kv_dim == model.num_kv_heads == 1
-            and model.cp_size == 1 and model.tp_size > 1 and not model.enable_dp_attention
+            and model.effective_tp_size > 1 and not model.enable_dp_attention
             and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
         )
 
@@ -5327,8 +5348,7 @@ class FlexKVConnector:
             getattr(self, "_pp_mamba_draft_cache", False)
             and self._uses_pp_stage_layout()
             and self.model_config.pp_size == 4
-            and self.model_config.cp_size == 1
-            and self.model_config.tp_size == 2
+            and self.model_config.effective_tp_size == 2
             and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
         )
 
@@ -5374,11 +5394,7 @@ class FlexKVConnector:
             target_groups=target_groups, is_dsv4=self._is_dsv4,
             draft_layer_start=draft_layer_start,
             mamba_draft_window=window,
-            share_tp_replicas=(
-                pp_draft and self.model_config.num_kv_heads == 1
-                and self.model_config.tp_size > 1
-                and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
-            ),
+            share_tp_replicas=pp_draft and self._share_full_dsa_tp_replicas(),
             identity={
                 **{key: getattr(server_args, key, None) for key in (
                     "model_path", "revision", "speculative_algorithm",
@@ -5792,8 +5808,9 @@ class FlexKVConnector:
                     or b.dtype != torch.uint8 or b.device != sample.device
                     or not b.is_contiguous() for b in buffers)):
                 raise ValueError("Mamba + DSA requires contiguous, 8-byte aligned uint8 Index-K page rows")
-            if (tp_size > 1 and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
-                    and any(nbytes % (8 * tp_size) for nbytes in (
+            transfer_ranks = self.model_config.effective_tp_size
+            if (transfer_ranks > 1 and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
+                    and any(nbytes % (8 * transfer_ranks) for nbytes in (
                         self.page_size * sample[0].numel() * sample.element_size(), buffers[0].shape[1],
                     ))):
                 raise ValueError("Mamba + DSA sharded TP requires 8-byte aligned shards; use rank0_only")
@@ -5803,9 +5820,9 @@ class FlexKVConnector:
         state_excluded_ids = set(stage_ids)
         tail_groups = []
         tail_pages = 0
-        require_tail = os.getenv("FLEXKV_MAMBA_DRAFT_TAIL") == "1"
+        require_tail = self.model_config.cp_size > 1 or os.getenv("FLEXKV_MAMBA_DRAFT_TAIL") == "1"
         if require_tail and not self._supports_mamba_draft_tail():
-            raise ValueError("Mamba draft tail requires PP4, CP1, TP2 and sharded draft replicas")
+            raise ValueError("Mamba draft tail requires PP4 and two ranks with sharded draft replicas")
         if draft_plan is not None:
             tail_pages = draft_plan.mamba_draft_tail_pages
             if tail_pages:
@@ -5815,7 +5832,7 @@ class FlexKVConnector:
             sharded = GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
             for group in draft_plan.full_groups:
                 # Rank-shared rows are split across ranks; rank-private rows move whole.
-                divisor = tp_size if sharded and not group.get("rank_private") else 1
+                divisor = self.model_config.effective_tp_size if sharded and not group.get("rank_private") else 1
                 for buffer in group["buffers"]:
                     if buffer.data_ptr() % 8 or buffer.shape[1] * buffer.element_size() % (8 * divisor):
                         raise ValueError("Mamba draft KV requires 8-byte aligned page rows and TP shards")
