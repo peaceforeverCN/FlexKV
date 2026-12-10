@@ -653,6 +653,85 @@ def test_tp2_compact_draft_roundtrip(native_backend, monkeypatch):
                 assert torch.equal(row.cpu().view(torch.uint8), expected.view(torch.uint8))
 
 
+def test_cp2_joint_slot_roundtrip(monkeypatch):
+    import numpy as np
+    from flexkv.common.config import LayerGroupSpec
+    from flexkv.common.pool import PoolId
+    from flexkv.common.transfer import TransferType
+    from flexkv.transfer.completion import CompletionContract
+    from flexkv.transfer.workers.gpu_cpu import GPUCPUTransferWorker
+
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
+    tp, layers, slots = 2, 3, 4
+    specs = [LayerGroupSpec(1, 1, 32, [0], dtype=torch.bfloat16)] + [
+        LayerGroupSpec(2, 1, 64, [1, 2], dtype=torch.bfloat16, tp_replicated=True)
+        for _ in range(4)
+    ]
+    layout = KVCacheLayout(KVCacheLayoutType.BLOCKFIRST, layers, slots, 1, 1, 1,
+                           kv_dim=1, layer_groups=specs, tp_size=tp)
+    host = torch.full(layout.kv_shape, 255, dtype=torch.uint8, pin_memory=True)
+    buffers, layouts = [], []
+    rng = torch.Generator().manual_seed(192)
+    for gi, spec in enumerate(specs):
+        rows = [torch.rand((slots, 1, spec.head_size), generator=rng).bfloat16()
+                for _ in spec.layer_indices]
+        buffers.append([[((row + rank) if gi == 0 else row).to(f"cuda:{rank}")
+                         for row in rows] for rank in range(tp)])
+        layouts.append([KVCacheLayout(KVCacheLayoutType.LAYERFIRST, spec.num_layers, slots,
+                                      1, 1, spec.head_size, kv_dim=1,
+                                      num_kv_heads=2 if gi == 0 else 1)] * tp)
+    src_state, dst_state, host_slot = 0, 2, 3
+    src_page, dst_page = 1, 3
+    expected = [[[row[src_state if gi == 0 else src_page].cpu().clone() for row in rank_rows]
+                 for rank_rows in group] for gi, group in enumerate(buffers[:3])]
+    worker = GPUCPUTransferWorker.__new__(GPUCPUTransferWorker)
+    worker.num_gpus = worker.tp_group_size = tp
+    worker.num_layers = worker._num_original_layers = layers
+    worker.num_kv_heads = worker.kv_dim = 1
+    worker._import_tensor_handles = lambda handles: handles
+    pool = worker._init_tp_multi_group(buffers, layouts, layout, specs, pool_id=PoolId.MAMBA,
+                                       cpu_tensor=host, dtype=torch.uint8)
+    pool.region_indices = list(range(len(specs)))
+    worker._pools = {PoolId.MAMBA: pool}
+    worker.mamba_cpu_tensor = host
+    worker.region_batch = build_region_batch(pool.regions, list(range(tp)), is_blockfirst=True)
+    worker._rank_share_mode = rank_share_mode("sharded")
+    worker.transfer_num_cta_d2h = worker.transfer_num_cta_h2d = 2
+    worker.use_ce_transfer_d2h = worker.use_ce_transfer_h2d = False
+    worker._use_async_launch = worker._layerwise_pipeline = False
+    worker._layerwise_completion_timeout_s = 15.0
+    worker._completion = CompletionContract.PER_LAYER
+    worker._request_cache = {}
+    worker._layer_milestones = worker._build_layer_milestones()
+
+    src_ids, dst_ids, host_ids = [torch.tensor([i]).pin_memory()
+                                 for i in (src_state, dst_state, host_slot)]
+    worker._transfer_impl(src_ids, host_ids, TransferType.D2H, pool,
+                          np.array([[host_slot, 0, src_page]], dtype=np.int64))
+    dead_start, dead_end = pool.draft_page_spans[1]
+    assert not host[host_slot, dead_start:dead_end].any()
+    assert host[host_slot - 1].eq(255).all()
+    for gi, group in enumerate(buffers):
+        for rank_rows in group:
+            for row in rank_rows:
+                row[dst_state if gi == 0 else dst_page].zero_()
+    sync_all(tp)
+    draft_ids = worker._draft_region_ids(np.array([[host_slot, 0, dst_page]], dtype=np.int64))
+    with Fds(num_counters=1, tp_size=tp, num_layers=layers) as fds:
+        worker.region_batch.set_layer_eventfds(fds.tensor(), tp, layers, "hostfunc")
+        worker._layerwise_transfer_impl(None, None, None, None, 0, mamba_cpu_block_ids=host_ids,
+                                        mamba_gpu_block_ids=dst_ids, mamba_draft_ids=draft_ids)
+        assert all(fds.units(layer) == [1, 1] for layer in range(layers))
+    for gi, group in enumerate(buffers):
+        for rank, rows in enumerate(group):
+            for li, row in enumerate(rows):
+                restored = row[dst_state if gi == 0 else dst_page].cpu()
+                if gi < 3:
+                    assert torch.equal(restored, expected[gi][rank][li])
+                else:
+                    assert not restored.any()
+
+
 # Round-trip tests (D2H -> clear GPU -> H2D -> verify)
 
 @pytest.mark.parametrize("data_config", MHA_SIZES)

@@ -348,6 +348,21 @@ class MambaPlannerTests(unittest.TestCase):
         self.assertEqual(node.mamba_lock_ref, 0)
         self.assertEqual(node.lock_cnt, 0)
 
+    def test_completed_joint_transfer_reports_l2_occupancy_and_slot_pressure(self):
+        value = planner(slots=1)
+        gauges, evictions = {}, {}
+        metrics = types.SimpleNamespace(
+            update_mempool_stats=lambda device, total, free: gauges.update({device: (total, free)}),
+            record_eviction=lambda device, count: evictions.update({device: count}),
+            record_allocation=lambda *_: None,
+        )
+        value._metrics_collector = value.cpu_cache_engine._metrics_collector = metrics
+        complete(put(value, range(8)))
+        self.assertEqual(gauges, {"cpu": (32, 28), "cpu_mamba": (1, 0)})
+        complete(put(value, range(8, 14)))
+        self.assertEqual(gauges, {"cpu": (32, 29), "cpu_mamba": (1, 0)})
+        self.assertEqual(evictions, {"cpu": 4, "cpu_mamba": 1})
+
     def test_full_only_is_not_a_checkpoint_then_state_only_backfill(self):
         value = planner()
         engine = value.cpu_cache_engine

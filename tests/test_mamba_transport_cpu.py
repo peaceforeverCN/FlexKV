@@ -1192,7 +1192,11 @@ class MambaConnectorTests(unittest.TestCase):
         self.assertEqual(results[None, 2049, "sharded"], results["0", 2048, "sharded"])
         self.assertEqual(results[None, 2048, "rank0_only"], results["0", 2048, "rank0_only"])
 
-    def _check_pp4_draft_registration(self, joint, window, mode):
+    def test_pp4_cp2_draft_registration(self):
+        with patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1"):
+            self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
+
+    def _check_pp4_draft_registration(self, joint, window, mode, cp=1):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
         from flexkv.external.mooncake_store_keys import build_layout_fingerprint
 
@@ -1205,8 +1209,8 @@ class MambaConnectorTests(unittest.TestCase):
             raise StopIteration
 
         for rank, (start, width) in enumerate(zip((0, 6, 12, 18), (6, 6, 6, 7))):
-            c, _, _ = self.dsa_registration_connector(0, 2, dtype)
-            c.model_config = replace(c.model_config, pp_size=4, num_layers=25)
+            c, _, _ = self.dsa_registration_connector(0, 2 // cp, dtype)
+            c.model_config = replace(c.model_config, cp_size=cp, pp_size=4, num_layers=25)
             c.rank_info = E["RankInfo"](c.model_config, pp_rank=rank,
                                        pp_start_layer=start, pp_end_layer=start + width)
             c.flexkv_config.server_recv_port = "ipc:///pp-draft-test"
@@ -1249,7 +1253,7 @@ class MambaConnectorTests(unittest.TestCase):
             c._sync_ctx.all_gather_pp = lambda local: contributions
             if not joint and "FLEXKV_MAMBA_DRAFT_TAIL" not in os.environ:
                 error = ("requires page-aligned sliding DFlash2 TP replicas" if mode == "sharded"
-                         else "requires PP4, CP1, TP2 and sharded draft replicas")
+                         else "requires PP4 and two ranks with sharded draft replicas")
                 with (patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1"),
                       self.assertRaisesRegex(ValueError, error)):
                     c._configure_mamba_registration(kv, indexer)
@@ -1265,6 +1269,9 @@ class MambaConnectorTests(unittest.TestCase):
             reg = c.tp_client.register_to_server.call_args.kwargs
             self.assertEqual(reg["layer_groups"], c.model_config.pp_stage_layer_groups(rank))
             if joint:
+                self.assertTrue(all(g.tp_replicated for g in reg["layer_groups"]))
+                self.assertEqual(E["block_size_in_bytes_for_cache"](c.model_config, c.cache_config),
+                                 4 * (3 * 256 * 512 + 2 * 8448))
                 cfg = c.cache_config.mamba
                 self.assertEqual(cfg.draft_tail_pages, 8)
                 self.assertEqual(cfg.draft_tail_fingerprint, contributions[-1][3])
@@ -1276,7 +1283,6 @@ class MambaConnectorTests(unittest.TestCase):
                 state_bytes = sum(2 * g.num_layers * g.head_size * g.dtype.itemsize
                                   for g in cfg.layer_groups if not g.tp_replicated)
                 self.assertEqual(cfg.snapshot_bytes, state_bytes + draft_bytes)
-                self.assertFalse(any(g.tp_replicated for g in reg["layer_groups"]))
                 if rank == 3:
                     handles = reg["mamba_handles_per_group"][1:]
                     for page in range(8):
@@ -1294,7 +1300,7 @@ class MambaConnectorTests(unittest.TestCase):
                                      [[0, 2, 5], [0, 5], list(range(7, 12)), list(range(7, 12))])
                     replicas = mode == "sharded"
                     self.assertEqual([g.tp_replicated for g in reg["layer_groups"]],
-                                     [False, False, replicas, replicas])
+                                     [replicas] * 4)
                     if replicas:
                         legacy_model = replace(c.model_config, layer_groups=[
                             replace(g, tp_replicated=False) for g in c.model_config.layer_groups])
@@ -1552,6 +1558,30 @@ class MambaConnectorTests(unittest.TestCase):
                 kv_indices=Tensor(np.arange(4, dtype=np.int64)), state_slot=13)])
         c.kv_manager.put_match_batch_async.assert_not_called()
 
+    def test_cp_full_page_mismatch_rejects_non_layerwise_restore_and_store(self):
+        local = Tensor(np.arange(4, dtype=np.int64))
+        remote = Tensor(np.arange(4, 8, dtype=np.int64))
+        for op in ("restore", "store"):
+            with self.subTest(op=op):
+                c = connector()
+                c.model_config.cp_size = 2
+                c._sync_ctx.needs_sync = True
+                c._sync_ctx.all_reduce_min = lambda value, **_: value
+                remote_words = np.frombuffer(c._full_page_digest(remote), dtype="<u4").tolist()
+                c._sync_ctx.all_reduce_minmax_values = MagicMock(
+                    side_effect=lambda values, **_: (values, [13, *remote_words]))
+                with self.assertRaisesRegex((RuntimeError, ValueError), "Full pages"):
+                    if op == "restore":
+                        c.retrieve_kv_launch("req", local, state_slot=13)
+                    else:
+                        c.submit_store_kv_batch([dict(rid="store", token_ids=[1, 2, 3, 4],
+                                                     kv_indices=local, state_slot=13)])
+                local_words = np.frombuffer(c._full_page_digest(local), dtype="<u4").tolist()
+                c._sync_ctx.all_reduce_minmax_values.assert_called_once_with([13, *local_words], skip_pp=True)
+                self.assertNotEqual(local_words, remote_words)
+                c.kv_manager.launch.assert_not_called()
+                c.kv_manager.put_match_batch_async.assert_not_called()
+
     def test_registration_uses_attention_subset_and_separate_state_layout(self):
         c, kv = self.registration_connector()
         c._configure_mamba_registration(kv, None)
@@ -1746,6 +1776,16 @@ class MambaLayerwiseConnectorTests(unittest.TestCase):
         c._cancel_pp_stage_load.assert_called_once_with(7, reason="layerwise_preflight")
         c.kv_manager.cancel.assert_not_called()
         self.assertEqual(c.layer_done_counter._open_producer, -1)
+
+    def test_pp_cp_full_page_mismatch_aborts_layerwise_before_launch(self):
+        c = self.make_connector()
+        c.model_config.cp_size = 2
+        c.page_size = 4
+        remote = Tensor(np.arange(4, 8, dtype=np.int64))
+        c._sync_ctx.scatter.side_effect = lambda value, **_: dict(value, page_digest=c._full_page_digest(remote))
+        self.assertEqual(c.start_load_kv_layerwise("a", self.slots(), state_slot=3), (0, -1))
+        c._launch_pp_stage_load.assert_not_called()
+        c._cancel_pp_stage_load.assert_called_once_with(7, reason="layerwise_preflight")
 
     def test_prepared_mamba_destination_digest_detects_tp_state_slot_mismatch(self):
         c = self.make_connector(pp=False)
