@@ -1270,6 +1270,7 @@ class GlobalCacheEngine(MambaPlannerMixin):
             self.ssd_cache_engine.reset()
         if self.remote_cache_engine:
             self.remote_cache_engine.reset()
+        self._update_mempool_metrics()
 
     def _update_mempool_metrics(self) -> None:
         """Update memory pool metrics for all cache engines."""
@@ -1283,6 +1284,11 @@ class GlobalCacheEngine(MambaPlannerMixin):
                     engine.mempool.num_total_blocks,
                     engine.mempool.num_free_blocks
                 )
+                mamba = getattr(engine, "mamba_pool", None)
+                if mamba is not None:
+                    self._metrics_collector.update_mempool_stats(
+                        f"{device_label}_mamba", mamba.num_slots, mamba.num_free
+                    )
 
     @_synchronized_cache_tree
     def get(self,

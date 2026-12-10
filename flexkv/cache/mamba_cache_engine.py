@@ -111,6 +111,14 @@ class MambaCacheEngineMixin:
         self.mempool.recycle_blocks(blocks)
         self._drain_unmounted_mamba_slots()
         self._drain_unmounted_swa_slots()
+        metrics = getattr(self, "_metrics_collector", None)
+        if metrics is not None and freed:
+            from flexkv.cache.cache_engine import DEVICE_TYPE
+
+            device = DEVICE_TYPE[self.device_type].lower()
+            metrics.record_eviction(f"{device}_mamba", freed)
+            if len(blocks):
+                metrics.record_eviction(device, len(blocks))
         return freed
 
 
@@ -226,6 +234,7 @@ class _MambaPlanResources:
                     engine.unlock(node)
                     engine._drain_unmounted_mamba_slots()
                 self.pins.clear()
+                self.planner._update_mempool_metrics()
 
 
 class MambaPlannerMixin:
