@@ -240,7 +240,7 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
         raise ValueError("Draft and target buffers must belong to the same rank device")
     mamba_draft_tail_pages = 0
     if 0 < mamba_draft_window <= 2048 and len(draft_pools) == 1:
-        replicas = [g for g in full if g.get("tp_replicated")]
+        replicas = [g for g in full if g.get("tp_replicated") and min(g["layer_ids"]) >= first_draft_layer]
         draft_layers = list(range(first_draft_layer, tail))
         if len(replicas) == 2 and all(
             g["sub_page_size"] == page_size and g["layer_ids"] == draft_layers for g in replicas

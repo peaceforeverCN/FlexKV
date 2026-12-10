@@ -5252,6 +5252,16 @@ class FlexKVConnector:
             )
         return specs
 
+    def _share_full_dsa_tp_replicas(self) -> bool:
+        if not self.has_mamba or not self._uses_pp_stage_layout():
+            return False
+        model = self.model_config
+        return (
+            model.kv_dim == model.num_kv_heads == 1
+            and model.cp_size == 1 and model.tp_size > 1 and not model.enable_dp_attention
+            and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
+        )
+
     def _build_indexer_layer_group_specs(
         self,
         kv_caches: List[torch.Tensor],
@@ -5273,6 +5283,7 @@ class FlexKVConnector:
         if (not indexer_buffers or len(indexer_buffers) != len(indexer_indices)
                 or any(i < 0 or i >= len(attention_layer_ids) for i in indexer_indices)):
             raise ValueError("FlexKV indexer buffers must map to valid attention layer IDs")
+        tp_replicated = self._share_full_dsa_tp_replicas()
         return [
             LayerGroupSpec(
                 num_layers=len(attention_layer_ids),
@@ -5281,6 +5292,7 @@ class FlexKVConnector:
                 layer_indices=list(attention_layer_ids),
                 compress_ratio=1,
                 dtype=kv_caches[0].dtype,
+                tp_replicated=tp_replicated,
             ),
             LayerGroupSpec(
                 num_layers=len(indexer_buffers),
@@ -5291,6 +5303,7 @@ class FlexKVConnector:
                 layer_indices=[attention_layer_ids[i] for i in indexer_indices],
                 compress_ratio=self.page_size,
                 dtype=indexer_buffers[0].dtype,
+                tp_replicated=tp_replicated,
             ),
         ]
 
@@ -5345,6 +5358,10 @@ class FlexKVConnector:
         target_groups = (self._dsv4_layer_groups if self._is_dsv4 else
                          standard_target_groups(target_pool, self.page_size, target_layers,
                                                 indexer_group, target_layer_ids=attention_ids))
+        if pp_draft and self._share_full_dsa_tp_replicas():
+            for group in target_groups:
+                if group is not None:
+                    group["tp_replicated"] = True
         window = 0
         if (os.getenv("FLEXKV_MAMBA_DRAFT_TAIL", "1") == "1"
                 and self._supports_mamba_draft_tail()
@@ -5792,7 +5809,8 @@ class FlexKVConnector:
         if draft_plan is not None:
             tail_pages = draft_plan.mamba_draft_tail_pages
             if tail_pages:
-                tail_groups = [g for g in draft_plan.full_groups if g.get("tp_replicated")]
+                tail_groups = [g for g in draft_plan.full_groups
+                               if min(g["layer_ids"]) >= draft_plan.draft_layer_start]
             full_specs = self._build_dsv4_layer_group_specs()
             sharded = GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
             for group in draft_plan.full_groups:
@@ -5803,8 +5821,10 @@ class FlexKVConnector:
                         raise ValueError("Mamba draft KV requires 8-byte aligned page rows and TP shards")
             state_excluded_ids.update(i for spec in full_specs for i in spec.layer_indices)
             if tail_pages > 0:
-                self._dsv4_layer_groups = [g for g in draft_plan.full_groups if not g.get("tp_replicated")]
-                full_specs = [g for g in full_specs if not g.tp_replicated]
+                target = [(group, spec) for group, spec in zip(draft_plan.full_groups, full_specs)
+                          if min(group["layer_ids"]) < draft_plan.draft_layer_start]
+                self._dsv4_layer_groups = [group for group, _ in target]
+                full_specs = [spec for _, spec in target]
         specs, layouts, handles = [], [], []
         state_slots = None
         names = set()
