@@ -144,6 +144,7 @@ class GetMatchRequest:
     prepared_prefix: Any = None
     count_only: bool = False
     mamba_aware: bool = False
+    mamba_draft_only: bool = False
 
 
 
@@ -173,6 +174,7 @@ class ReportPPStageMappingRequest:
     as_batch: bool = False
     layerwise_transfer: bool = False
     counter_id: int = 0
+    mamba_draft_gpu_blocks: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -185,6 +187,7 @@ class LaunchPPStageLoadRequest:
     reply_addr: str = ""
     layerwise_transfer: bool = False
     counter_id: int = 0
+    mamba_draft_gpu_blocks: Optional[np.ndarray] = None
 
 
 @dataclass

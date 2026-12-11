@@ -792,6 +792,7 @@ class MambaPoolConfig:
     num_remote_slots: int = 0  # PCFS only; Mooncake capacity is cluster-managed.
     draft_tail_pages: int = 0  # Fixed tail window; zero keeps state-only checkpoints.
     draft_tail_fingerprint: str = ""  # Draft layout and weight identity.
+    draft_ring: bool = False  # Draft GPU pages are request-local, not Full pages.
     # Preserve auto (zero) requests and the block_num REMOTE byte budget across
     # registration/recompute; resolved capacities must not become new inputs.
     _requested_slots: Optional[Tuple[int, int, int]] = field(default=None, init=False, repr=False)

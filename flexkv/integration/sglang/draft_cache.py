@@ -156,17 +156,17 @@ class DraftCachePlan:
     # First draft tail layer id: the number of model layers in front of it.
     draft_layer_start: int = -1
     mamba_draft_tail_pages: int = 0
+    mamba_draft_ring: bool = False
+
+
+def is_draft_ring(pool):
+    return (getattr(pool, "draft_ring_meta", None) is not None
+            or getattr(pool, "swa_req_ring_size", None) is not None)
 
 
 def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size, target_groups, is_dsv4, identity,
                            draft_layer_start=None, share_tp_replicas=False, mamba_draft_window=0):
-    """Build a rank-local plan for MLA/DSA, MHA and DeepSeek split draft pools sharing slot maps.
-
-    In PP, target and draft layer IDs are local to the draft-owning stage.
-    Request rings and unified/fused arenas have different lifetimes. They are
-    rejected here until their owning reconstruction/alias contract is passed
-    explicitly, instead of serializing request-scoped state as prefix pages.
-    """
+    """Build a rank-local plan; request rings require the joint Mamba slot."""
     if any(getattr(pool, "layer_shard_enabled", False) for pool in (target_pool, *draft_pools)):
         raise NotImplementedError("Layer-sharded draft caches require an owner-aware layer-split registration")
     if not target_groups or any(group is None for group in target_groups):
@@ -186,13 +186,19 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
     first_draft_layer = tail
     if any(layer_id >= tail for group in full for layer_id in group["layer_ids"]):
         raise ValueError("Draft layer IDs overlap the target layer namespace")
+    ring = any(is_draft_ring(pool) for pool in draft_pools)
+    if ring and not (len(draft_pools) == 1 and not is_dsv4 and not swa
+                     and share_tp_replicas and 0 < mamba_draft_window <= 2048):
+        raise NotImplementedError("FlexKV draft request rings require the joint Mamba slot")
     for index, pool in enumerate(draft_pools):
         count = int(pool.layer_num)
         if count <= 0:
             raise ValueError("Draft caches require a positive layer count")
         layers = list(range(tail, tail + count))
-        if getattr(pool, "_unified_kv", False) or getattr(pool, "swa_req_ring_size", None) is not None:
-            raise NotImplementedError("FlexKV draft request rings/unified arenas require reconstruction support")
+        if getattr(pool, "_unified_kv", False):
+            raise NotImplementedError("FlexKV draft unified arenas require reconstruction support")
+        if ring and hasattr(pool, "compression_ratios"):
+            raise NotImplementedError("FlexKV joint Mamba draft rings require independent MHA rows")
         if hasattr(pool, "compression_ratios"):
             start = int(getattr(pool, "_stage_start", 0))
             end = int(getattr(pool, "_stage_end", start + count))
@@ -230,10 +236,16 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
             for candidate in _full_draft_members(
                 pool, index, layers, page_size, share_tp_replicas=share_tp_replicas,
             ):
-                if candidate is not None and candidate["buffers"][0].shape[0] < required_pages:
-                    raise ValueError(
-                        f"{candidate['name']} does not cover the target allocator's physical page space")
-                modes.append(_append(full, candidate))
+                if ring and candidate is not None:
+                    # Never pack request-local rows into a Full group, even
+                    # when their tensor shapes happen to be identical.
+                    full.append(candidate)
+                    modes.append("sidecar")
+                else:
+                    if candidate is not None and candidate["buffers"][0].shape[0] < required_pages:
+                        raise ValueError(
+                            f"{candidate['name']} does not cover the target allocator's physical page space")
+                    modes.append(_append(full, candidate))
         tail += count
     target_device = full[0]["buffers"][0].device
     if any(b.device != target_device for group in full + swa for b in group["buffers"]):
@@ -247,6 +259,8 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
         ):
             mamba_draft_tail_pages = (mamba_draft_window + page_size - 1) // page_size
             identity = {**identity, "mamba_draft_window": (mamba_draft_window,)}
+    if ring and not mamba_draft_tail_pages:
+        raise NotImplementedError("FlexKV draft rings require replicated MHA K/V in the joint Mamba slot")
     description = {
         "version": 1,
         "identity": identity,
@@ -282,7 +296,8 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
                 entry["tp_replicated"] = True
             description[label].append(entry)
     fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True).encode()).hexdigest()
-    return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint, first_draft_layer, mamba_draft_tail_pages)
+    return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint, first_draft_layer,
+                          mamba_draft_tail_pages, ring)
 
 
 def standard_target_groups(pool, page_size, target_layers, indexer_group=None, *, target_layer_ids=None):

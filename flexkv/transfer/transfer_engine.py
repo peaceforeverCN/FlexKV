@@ -571,8 +571,8 @@ class TransferEngine:
         self._workers.clear()
 
         assert self._cpu_handle is not None
-        # When layerwise is on, SWA/state H2D is always fused into the LAYERWISE
-        # worker (no standalone swa_multi_layer switch).
+        # With layerwise on, Full/SWA/KDA restore uses LAYERWISE. An exact
+        # draft-only restore still needs whole-op completion.
         _enable_layerwise = GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
         # Use num_gpu_groups to support multi-instance mode
         # Use gpu_device_id from StorageHandle for correct CUDA device selection
@@ -625,6 +625,16 @@ class TransferEngine:
                     if self.cache_config.mamba.pp_stage_layer_groups(wk.pp_rank)
                 }
             self._register_worker(_pool, TransferType.D2H, workers_for_pool)
+            if (_enable_layerwise and _pool is PoolId.MAMBA
+                    and self.cache_config.mamba.draft_tail_pages):
+                # The whole-op GPU/CPU worker supports both directions. Only
+                # the last stage has Draft regions in its joint slot.
+                draft_workers = {
+                    wk: w for wk, w in workers_for_pool.items()
+                    if wk.pp_rank == self.model_config.pp_size - 1
+                }
+                if draft_workers:
+                    self._register_worker(PoolId.MAMBA, TransferType.H2D, draft_workers)
 
         if self._ssd_handle is not None and self._cpu_handle is not None:
             # GPU register may copy a Recsys identity group onto model_config.
@@ -1661,8 +1671,7 @@ class TransferEngine:
                 swa_dst_block_ids_h2d=op.swa_dst_block_ids_h2d.copy(),
                 mamba_src_block_ids_h2d=mamba_src.copy(),
                 mamba_dst_block_ids_h2d=mamba_dst.copy(),
-                mamba_draft_pages=(self._mamba_draft_pages_for_worker(op, wk)
-                                    if mamba_src.size else None),
+                mamba_draft_pages=self._mamba_draft_pages_for_worker(op, wk),
                 target_pp_rank=op.target_pp_rank,
                 dp_client_id=op.dp_client_id,
                 counter_id=op.counter_id,

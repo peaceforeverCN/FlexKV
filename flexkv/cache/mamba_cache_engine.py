@@ -345,6 +345,29 @@ class MambaPlannerMixin:
                 if successor is not None and predecessor is not None:
                     graph.add_dependency(successor, predecessor)
 
+    def _get_mamba_draft_only(self, sequence, token_count, dp_client_id):
+        from flexkv.cache.cache_engine import TransferPlanHandle
+
+        end = sequence.num_blocks
+        if not end:
+            return self._mamba_empty(token_count, compact=True, get=True)
+        cpu = self.cpu_cache_engine
+        match = cpu.match(sequence)
+        node = getattr(match, "last_mamba_node", None)
+        if node is None or int(match.mamba_hit_blocks) != end or int(match.num_matched_blocks) != end:
+            return self._mamba_empty(token_count, compact=True, get=True)
+        graph = TransferOpGraph()
+        empty = np.empty(0, dtype=np.int64)
+        op = TransferOp(graph_id=graph.graph_id, transfer_type=TransferType.H2D,
+                        src_block_ids=empty, dst_block_ids=empty, pool_id=PoolId.MAMBA,
+                        dp_client_id=dp_client_id, mamba_draft_only_slot=node.mamba_host_slot,
+                        mamba_draft_range=(0, 0, min(end, self.cache_config.mamba.draft_tail_pages)))
+        graph.add_transfer_op(op)
+        resources = _MambaPlanResources(self)
+        resources.pin(cpu, node, state=True)
+        mask = np.zeros(token_count, dtype=np.bool_)
+        return graph, mask, TransferPlanHandle(resources.finish, resources.finish), {}, op.op_id
+
     def _get_mamba(self, req, token_count, dp_client_id, count_only=False,
                     strategy=None):
         from flexkv.cache.cache_engine import TransferPlanHandle
@@ -461,10 +484,13 @@ class MambaPlannerMixin:
                 # CPU slot ordinals start at the checkpoint's own tail origin.
                 # The GPU mapping starts after the existing L1 checkpoint.
                 tail_start = max(0, end - tail_pages)
-                draft_start = max(tail_start, req.block_start_idx)
-                graph._op_map[state_id].mamba_draft_range = (
-                    draft_start - req.block_start_idx, draft_start - tail_start,
-                    end - draft_start)
+                if getattr(self.cache_config.mamba, "draft_ring", False):
+                    graph._op_map[state_id].mamba_draft_range = (0, 0, end - tail_start)
+                else:
+                    draft_start = max(tail_start, req.block_start_idx)
+                    graph._op_map[state_id].mamba_draft_range = (
+                        draft_start - req.block_start_idx, draft_start - tail_start,
+                        end - draft_start)
             # Neither GPU lane may be considered complete before both staging
             # reads have succeeded. A partial remote result fails the task.
             self._mamba_depend(graph, [full_id, state_id], reads)
@@ -524,11 +550,11 @@ class MambaPlannerMixin:
                     np.array([slot], dtype=np.int64), dp_client_id=dp_client_id)
                 tail_pages = getattr(self.cache_config.mamba, "draft_tail_pages", 0)
                 if tail_pages:
-                    # PUT binds this from the original checkpoint's Full page
-                    # table, not from the possibly empty Full D2H miss suffix.
                     tail_start = max(0, end - tail_pages)
-                    graph._op_map[state_id].mamba_draft_range = (
-                        tail_start, 0, end - tail_start)
+                    # Ring tables contain just the checkpoint's tail, whereas
+                    # the shared-slot layout takes the whole Full page table.
+                    offset = 0 if getattr(self.cache_config.mamba, "draft_ring", False) else tail_start
+                    graph._op_map[state_id].mamba_draft_range = (offset, 0, end - tail_start)
                 cpu_writers.append(state_id)
                 stage["writers"] = set(cpu_writers)
 

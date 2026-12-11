@@ -267,9 +267,10 @@ class TransferOp:
     # per-stage on-demand H2D so each PP stage writes strictly to its own
     # allocated GPU slots without blocking or waiting on other PP stages).
     target_pp_rank: Optional[int] = None
-    # Planned range: (Full GPU map offset, CPU slot page ordinal, page count).
-    # After binding, rows are (CPU Mamba slot, CPU ordinal, GPU Full page id).
+    # Planned range: (GPU map offset, CPU slot page ordinal, page count).
+    # After binding, rows are (CPU Mamba slot, CPU ordinal, GPU draft page id).
     mamba_draft_range: Optional[Tuple[int, int, int]] = None
+    mamba_draft_only_slot: Optional[int] = None  # H2D draft without KDA src/dst IDs.
     mamba_draft_pages: Optional[np.ndarray] = None
 
     def __post_init__(self, is_swa: Optional[bool] = None) -> None:
@@ -507,7 +508,7 @@ class TransferOpGraph:
                        mamba_draft_gpu_blocks: Optional[np.ndarray] = None) -> None:
         mamba_ops = [self._op_map[i] for i in self._gpu_transfer_op_id
                      if self._op_map[i].pool_id == PoolId.MAMBA]
-        if mamba_ops:
+        if any(op.mamba_draft_only_slot is None for op in mamba_ops):
             if mamba_gpu_slots is None:
                 raise ValueError("Mamba transfer requires explicit GPU state slot ids")
             if (mamba_gpu_slots.ndim != 1 or mamba_gpu_slots.dtype != _INT64
@@ -553,7 +554,8 @@ class TransferOpGraph:
                 if transfer_type not in (TransferType.H2D, TransferType.D2H):
                     raise ValueError("Mamba transfers only support CPU H2D/D2H")
                 count = op.dst_block_ids.size if transfer_type == TransferType.H2D else op.src_block_ids.size
-                target_gpu_blocks = mamba_gpu_slots[mamba_offset:mamba_offset + count]
+                target_gpu_blocks = (mamba_gpu_slots[mamba_offset:mamba_offset + count]
+                                     if count else np.empty(0, dtype=np.int64))
                 if pp_mamba_gpu_slots is not None:
                     op.pp_gpu_block_ids = {
                         int(pp_rank): stage_slots[mamba_offset:mamba_offset + count]
@@ -564,13 +566,14 @@ class TransferOpGraph:
                 mamba_offset += count
                 if op.mamba_draft_range is not None:
                     offset, ordinal, n = op.mamba_draft_range
-                    cpu_slots = (op.src_block_ids if transfer_type == TransferType.H2D
-                                 else op.dst_block_ids)
+                    cpu_slots = (np.array([op.mamba_draft_only_slot], dtype=np.int64)
+                                 if op.mamba_draft_only_slot is not None else
+                                 op.src_block_ids if transfer_type == TransferType.H2D else op.dst_block_ids)
                     if (mamba_draft_gpu_blocks is None or cpu_slots.size != 1
                             or mamba_draft_gpu_blocks.ndim != 1
                             or mamba_draft_gpu_blocks.dtype != _INT64
                             or offset + n > mamba_draft_gpu_blocks.size
-                            or (transfer_type == TransferType.D2H
+                            or ((transfer_type == TransferType.D2H or op.mamba_draft_only_slot is not None)
                                 and offset + n != mamba_draft_gpu_blocks.size)):
                         raise ValueError(
                             "Mamba draft transfer needs its checkpoint's Full GPU page mapping")
