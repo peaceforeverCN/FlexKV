@@ -660,6 +660,46 @@ def test_async_store_pending_then_ordered_tasks_preserves_live_zero_mask_graph()
     assert connector._pending_store_batch is None
 
 
+def test_pp_ring_async_store_relay_preserves_snapshotted_tail_page_order():
+    from flexkv.server.request import ReportPPStageMappingRequest
+
+    connector = _follower_connector({"error": None, "stores": [dict(
+        rid="ring", active=True, task_id=17, slot_count=6, unmatched_count=2,
+        unmatched_mask=[False, False, False, False, True, True],
+    )]})
+    connector.page_size = 2
+    connector.rank_info = SimpleNamespace(pp_rank=3)
+    connector.model_config = SimpleNamespace(pp_size=4, nnodes=1, cp_size=2)
+    connector.flexkv_config = SimpleNamespace(server_recv_port="ipc:///test-relay")
+    connector.cache_config = SimpleNamespace(mamba=SimpleNamespace(enabled=True, draft_ring=True))
+    connector._mamba_num_gpu_slots = 16
+    connector._mamba_draft_tail_pages = 2
+    connector._sync_ctx.pp_size = 4
+    connector._sync_ctx.is_pp_stage_leader = True
+    connector._sync_ctx.scatter_pp = lambda ready: ready
+    connector._sync_ctx.all_reduce_min = lambda value, **_: value
+    connector._sync_ctx.all_reduce_minmax_values = lambda values, **_: (values, values)
+    connector._pp_stage_report_zmq = MagicMock()
+
+    tail = np.array([39, 32], dtype=np.int64)  # ring wrap, not Full pages
+    admission = connector.submit_store_kv_batch([dict(
+        rid="ring", token_ids=range(6), kv_indices=torch.arange(8, 14),
+        state_slot=3, mamba_draft_gpu_blocks=tail,
+    )])
+    connector._pp_stage_report_zmq.send_pyobj.assert_not_called()
+    tail[:] = [91, 92]
+    assert connector.poll_store_kv_batch(admission) == [17]
+
+    connector._pp_stage_report_zmq.send_pyobj.assert_called_once()
+    request = connector._pp_stage_report_zmq.send_pyobj.call_args.args[0]
+    assert isinstance(request, ReportPPStageMappingRequest)
+    assert (request.task_id, request.pp_rank) == (17, 3)
+    assert request.slot_mapping.tolist() == [12, 13]
+    assert request.mamba_slot_mapping.tolist() == [3]
+    assert request.mamba_draft_gpu_blocks.tolist() == [39, 32]
+    assert connector._inflight_stores == {"ring": 17}
+
+
 def test_async_store_admission_rejects_second_batch_before_reserving():
     connector = _batch_connector([])
     connector.kv_manager.put_match_batch_async.return_value = Future()

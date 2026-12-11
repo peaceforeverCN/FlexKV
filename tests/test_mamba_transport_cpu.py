@@ -639,10 +639,14 @@ class MambaColdWorkerTests(unittest.TestCase):
 
 class MambaWorkerRegistrationTests(unittest.TestCase):
     @staticmethod
-    def engine(mooncake=False, mutate=None):
+    def engine(mooncake=False, mutate=None, layerwise=False):
         m, c, groups, storage, _ = MambaColdStorageTests.storage(mooncake=mooncake)
         env = E.copy()
         env.update(mp=MagicMock(), TransferScheduler=MagicMock(), SharedOpPool=MagicMock(),
+                   GLOBAL_CONFIG_FROM_ENV=types.SimpleNamespace(
+                       **(vars(E["GLOBAL_CONFIG_FROM_ENV"]) | {"enable_layerwise_transfer": layerwise})),
+                   build_layerwise_eventfd_socket_path=MagicMock(),
+                   register_op_to_buffer=MagicMock(), nvtx=MagicMock(),
                    threading=MagicMock(), CompletionContract=types.SimpleNamespace(WHOLE=0, PER_LAYER=1),
                    build_compressors=lambda **kw: {"cpu_ssd": None, "gpu_cpu": None},
                    CPUSSDDiskTransferWorker=MagicMock(), CPURemoteTransferWorker=MagicMock(),
@@ -660,9 +664,47 @@ class MambaWorkerRegistrationTests(unittest.TestCase):
             mamba_gpu_blocks_per_group={0: [[]]}, mamba_gpu_layouts_per_group={0: [[]]})
         if mutate: mutate(kwargs)
         engine = env["TransferEngine"](**kwargs)
-        engine._create_gpu_cpu_worker = MagicMock()
+        engine._create_gpu_cpu_worker = MagicMock(side_effect=lambda *args, **kw: MagicMock())
         engine._init_workers()
         return env, engine, c
+
+    def test_layerwise_pp4_dispatches_draft_only_on_tail_whole_worker(self):
+        keys = [E["WorkerKey"](dp_client_id=0, pp_rank=pp) for pp in range(4)]
+
+        def pp4(kwargs):
+            kwargs["model_config"].pp_size = 4
+            kwargs["cache_config"].enable_ssd = False
+            kwargs["ssd_handle"] = kwargs["mamba_ssd_handle"] = None
+            kwargs["cache_config"].mamba.draft_tail_pages = 2
+            kwargs["gpu_handles"] = {key: kwargs["gpu_handles"][0] for key in keys}
+            for name in ("mamba_gpu_blocks_per_group", "mamba_gpu_layouts_per_group"):
+                kwargs[name] = {key: [[]] for key in keys}
+
+        env, engine, _ = self.engine(mooncake=True, mutate=pp4, layerwise=True)
+        graph = E["TransferOpGraph"]()
+        empty = np.empty(0, dtype=np.int64)
+        op = E["TransferOp"](graph_id=graph.graph_id, transfer_type=TransferType.H2D,
+            src_block_ids=empty, dst_block_ids=empty, pool_id=PoolId.MAMBA,
+            target_pp_rank=3, mamba_draft_only_slot=7, mamba_draft_range=(0, 0, 2))
+        graph.add_transfer_op(op)
+        graph.set_gpu_blocks(empty, mamba_draft_gpu_blocks=np.array([29, 18], dtype=np.int64))
+        engine._assign_op_to_worker(op)
+
+        worker = engine.d2h_workers[keys[-1]]
+        replica, = worker.submit_transfer.call_args.args
+        self.assertEqual((replica.transfer_type, replica.pool_id), (TransferType.H2D, PoolId.MAMBA))
+        self.assertEqual((replica.src_block_ids.size, replica.dst_block_ids.size), (0, 0))
+        np.testing.assert_array_equal(replica.mamba_draft_pages, [[7, 0, 29], [7, 1, 18]])
+        self.assertEqual(op.pending_count, 1)
+        env["register_op_to_buffer"].assert_called_once_with(replica, engine.pin_buffer)
+        for key in keys[:-1]:
+            engine.d2h_workers[key].submit_transfer.assert_not_called()
+        for stage_worker in engine.layerwise_workers.values():
+            stage_worker.submit_transfer.assert_not_called()
+        self.assertNotIn(TransferType.H2D, engine._workers[PoolId.FULL_KV])
+        op.target_pp_rank = 2
+        with self.assertRaisesRegex(ValueError, "target_pp_rank=2"):
+            engine._assign_op_to_worker(op)
 
     def test_all_six_routes_use_mamba_storage_without_fallback(self):
         env, engine, c = self.engine()
@@ -1196,7 +1238,16 @@ class MambaConnectorTests(unittest.TestCase):
         with patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1"):
             self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
 
-    def _check_pp4_draft_registration(self, joint, window, mode, cp=1):
+    def test_pp4_cp2_ring_registration_matches_joint_storage_and_rejects_full_fallback(self):
+        with patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1"):
+            ring = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2, ring=True)
+            shared = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
+            self.assertEqual(ring, shared)  # same logical L3 identity and byte geometry
+        with (patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="0"),
+              self.assertRaisesRegex(NotImplementedError, "joint Mamba slot")):
+            self._check_pp4_draft_registration(False, 2048, "sharded", cp=2, ring=True)
+
+    def _check_pp4_draft_registration(self, joint, window, mode, cp=1, ring=False):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
         from flexkv.external.mooncake_store_keys import build_layout_fingerprint
 
@@ -1227,11 +1278,15 @@ class MambaConnectorTests(unittest.TestCase):
             c._dsv4_state_groups = []
             c._draft_kv_pools = ()
             if rank == 3:
-                rows = lambda base: [Tensor(np.full((768, 2, 16), base + i, dtype=np.float16)) for i in range(5)]
+                # The ring's independently sized GPU arena need not match the Full pool.
+                slots = 12 * 256 if ring else 768
+                rows = lambda base: [Tensor(np.full((slots, 2, 16), base + i, dtype=np.float16)) for i in range(5)]
                 c._draft_kv_pools = (types.SimpleNamespace(
                     layer_num=5, page_size=c.page_size, kv_cache_layout="nhd",
                     k_buffer=rows(40), v_buffer=rows(60), tp_replicated_draft_kv=True),)
-                if window is not None:
+                if ring:
+                    c._draft_kv_pools[0].draft_ring_meta = types.SimpleNamespace(window_size=window)
+                elif window is not None:
                     c._draft_kv_pools[0].flexkv_draft_window_tokens = window
             kv, indexer = c._resolve_kv_buffers(c._kvcache)
             c._validate_pp_mamba_draft_cache()
@@ -1274,6 +1329,7 @@ class MambaConnectorTests(unittest.TestCase):
                                  4 * (3 * 256 * 512 + 2 * 8448))
                 cfg = c.cache_config.mamba
                 self.assertEqual(cfg.draft_tail_pages, 8)
+                self.assertEqual(cfg.draft_ring, ring)
                 self.assertEqual(cfg.draft_tail_fingerprint, contributions[-1][3])
                 self.assertEqual(cfg.pp_stage_group_counts, (1, 1, 1, 17))
                 self.assertEqual(c.has_mamba_draft_tail, rank == 3)

@@ -43,8 +43,10 @@ def _load(relative, env, names=None):
     tree = ast.parse((ROOT / relative).read_text())
     if names is not None:
         tree.body = [node for node in tree.body
-                     if isinstance(node, (ast.ClassDef, ast.FunctionDef))
-                     and node.name in names]
+                     if getattr(node, "name", None) in names
+                     or (isinstance(node, ast.Assign) and any(
+                         isinstance(target, ast.Name) and target.id in names
+                         for target in node.targets))]
     else:
         tree.body = [node for node in tree.body if not isinstance(node, ast.If)]
     tree = _StripImports().visit(tree)
@@ -102,6 +104,7 @@ def _environment():
     _load("flexkv/cache/swa_cache_engine.py", env, {"SWAPutChainOpIds", "SWAOpConstructor"})
     _load("flexkv/cache/cache_engine.py", env, {"CacheStrategy"})
     env["DEFAULT_CACHE_STRATEGY"] = env["CacheStrategy"]()
+    env["CPUONLY_CACHE_STRATEGY"] = env["CacheStrategy"](ignore_ssd=True, ignore_remote=True)
     _load("flexkv/cache/cache_engine.py", env, {
         "_synchronized_cache_tree", "TransferPlanHandle", "RequestWindow", "resolve_get_cache_strategy",
         "DeferredCacheInsert", "DeferredPublishResult", "DeferredRelease",
@@ -109,9 +112,11 @@ def _environment():
         "CacheEngine", "GlobalCacheEngine"})
     env.update(on_runtime=lambda f=None, **kw: f if f is not None else (lambda f: f),
                get_nvtx_default_color=lambda: 0)
-    _load("flexkv/common/request.py", env, {"StoreReservationError"})
+    _load("flexkv/common/request.py", env, {"StoreReservationError", "KVResponse", "KVResponseStatus"})
     _load("flexkv/kvtask.py", env, {
-        "TaskStatus", "TaskType", "KVTask", "KVTaskManager", "KVTaskEngine"})
+        "TaskStatus", "TaskType", "KVTask", "KVTaskManager", "KVTaskEngine",
+        "TASK_STATUS_TO_RESPONSE_STATUS", "convert_to_response_status",
+        "PPStageMappingCoordinator", "validate_mamba_draft_gpu_blocks"})
     return env
 
 
@@ -645,6 +650,47 @@ class MambaTaskIntegrationTests(unittest.TestCase):
         for task_id in list(engine.tasks):
             engine._cancel_task(task_id)
 
+    def test_ring_put_stages_report_separate_tail_and_full_miss_tables(self):
+        value = planner()
+        value.cache_config.mamba.draft_tail_pages = 3
+        value.cache_config.mamba.draft_ring = True
+        tokens = ids(*range(10))
+        complete(value.put(0, tokens[:8], None, tokens[:8], 0))
+        engine = self.task_engine(value)
+        engine.model_config = types.SimpleNamespace(pp_size=4)
+        task_id, mask, needed = engine.put_match_batch([
+            dict(token_ids=tokens, compact_result=True, mamba_aware=True)])[0]
+        self.assertTrue(needed)
+        self.assertEqual((mask.start, mask.stop), (8, 10))
+        graph = engine.tasks[task_id].graph
+        ready = []
+        coord = ENV["PPStageMappingCoordinator"](4, lambda *args: ready.append(args), self.fail)
+        draft = ids(73, 71, 72)  # chronologically ordered, with physical wraparound
+        with self.assertRaisesRegex(ValueError, "last PP stage"):
+            coord.report(task_id, 0, ids(20, 21), ids(3), mamba_draft_gpu_blocks=draft)
+        for rank in (3, 1, 0, 2):
+            result = coord.report(task_id, rank, ids(20 + rank * 2, 21 + rank * 2),
+                                  ids(3 + rank), mamba_draft_gpu_blocks=draft if rank == 3 else None)
+            self.assertEqual(result, "launched" if rank == 2 else "pending")
+        self.assertEqual(len(ready), 1)
+        tid, full, state, pages = ready[0]
+        for invalid in (None, ids(73, 71), ids(73, 71, 72, 70), ids(73, 73, 72), draft.astype(np.int32)):
+            with self.assertRaisesRegex(ValueError, "Mamba draft GPU pages"):
+                engine.set_slot_mappings([tid], [full[0]], mamba_slot_mappings=[state[0]],
+                                         pp_slot_mappings=[full], pp_mamba_slot_mappings=[state],
+                                         mamba_draft_gpu_blocks=[invalid])
+        engine.set_slot_mappings([tid], [full[0]], mamba_slot_mappings=[state[0]],
+                                 pp_slot_mappings=[full], pp_mamba_slot_mappings=[state],
+                                 mamba_draft_gpu_blocks=[pages])
+        mamba_op = next(op for op in graph._op_map.values() if op.pool_id == ENV["PoolId"].MAMBA)
+        full_op = next(op for op in graph._op_map.values() if op.transfer_type == ENV["TransferType"].D2H
+                       and op.pool_id == ENV["PoolId"].FULL_KV)
+        self.assertEqual(full_op.pp_gpu_block_ids[3].tolist(), [13])
+        self.assertEqual(mamba_op.pp_gpu_block_ids[3].tolist(), [6])
+        self.assertEqual(mamba_op.mamba_draft_pages.tolist(),
+                         [[mamba_op.dst_block_ids[0], i, page] for i, page in enumerate(draft)])
+        engine._cancel_task(task_id)
+
     def test_reused_joint_slot_has_no_gpu_writer(self):
         value = planner()
         value.cache_config.mamba.draft_tail_pages = 3
@@ -811,6 +857,73 @@ class MambaLayerwisePPTests(unittest.TestCase):
                 engine.cancel_pp_stage_load(task_id, pp_rank)
         engine.tasks[first].callback()
         self.assertEqual(value.cpu_cache_engine.match(seq(range(10))).last_mamba_node.mamba_lock_ref, 0)
+
+    def test_ring_exact_draft_only_and_deeper_joint_get(self):
+        value = planner()
+        value.cache_config.mamba.draft_tail_pages = 3
+        value.cache_config.mamba.draft_ring = True
+        value.cache_config.mamba.has_pp_stage_layout = False
+        complete(put(value, range(10), namespace=["tenant-a"]))
+        engine = MambaTaskIntegrationTests.task_engine(value)
+        engine.model_config = types.SimpleNamespace(pp_size=4, nnodes=1)
+        submissions = []
+        engine.transfer_handles = [types.SimpleNamespace(submit_batch=submissions.extend)]
+        engine.shutdown = lambda: None
+        node = value.cpu_cache_engine.match(seq(range(10), ["tenant-a"])).last_mamba_node
+        saved_slot = node.mamba_host_slot
+        pages = ids(53, 51, 52)
+        for length, tenant in ((8, "tenant-a"), (12, "tenant-a"), (10, "tenant-b")):
+            self.assertEqual(engine.get_match(ids(*range(length)), cpu_only=True,
+                namespace=[tenant], token_mask=np.zeros(length, dtype=bool), mamba_draft_only=True), (-1, 0))
+        for layerwise in (False, True):
+            tid, count = engine.get_match(ids(*range(10)), cpu_only=True,
+                namespace=["tenant-a"], token_mask=np.zeros(10, dtype=bool), mamba_draft_only=True)
+            self.assertGreaterEqual(tid, 0)
+            self.assertEqual((count, node.mamba_lock_ref), (0, 1))
+            with self.assertRaisesRegex(ValueError, "Mamba draft GPU pages"):
+                engine.launch_pp_stage_load(tid, 3, ids(), layerwise_transfer=layerwise)
+            for rank in range(4):
+                before = len(submissions)
+                child = engine.launch_pp_stage_load(tid, rank, ids(), layerwise_transfer=layerwise,
+                    mamba_draft_gpu_blocks=pages if rank == 3 else None)
+                self.assertEqual(node.mamba_lock_ref, 1)
+                if rank < 3 and not layerwise:
+                    self.assertEqual(len(submissions), before)
+                    self.assertEqual(engine.tasks[child].status, ENV["TaskStatus"].COMPLETED)
+                    self.assertIsNone(engine.tasks[child].graph)
+                    for _ in range(2):
+                        response = engine._wait_impl([child], timeout=0, completely=True)[child]
+                        self.assertEqual(response.status.value, "success")
+                    continue
+                op, = submissions[-1]._op_map.values()
+                self.assertEqual(op.target_pp_rank, rank)
+                self.assertEqual(op.src_block_ids.size, 0)
+                self.assertEqual(op.dst_block_ids.size, 0)
+                if layerwise:
+                    self.assertEqual(op.src_block_ids_h2d.size, 0)
+                    self.assertEqual(op.mamba_dst_block_ids_h2d.size, 0)
+                if rank < 3:
+                    self.assertIsNone(op.mamba_draft_pages)
+                else:
+                    self.assertEqual(op.mamba_draft_pages.tolist(),
+                                     [[saved_slot, i, page] for i, page in enumerate(pages)])
+                engine.tasks[child].callback()
+            self.assertEqual(node.mamba_lock_ref, 0)
+
+        tokens = ids(*range(14))
+        tid, count = engine.get_match(tokens, namespace=["tenant-a"], mamba_aware=True,
+                                      token_mask=tokens >= 8, count_only=True)
+        self.assertEqual(count, 2)
+        child = engine.launch_pp_stage_load(tid, 3, ids(200, 201), ids(7), True, 1,
+                                            mamba_draft_gpu_blocks=pages)
+        op, = submissions[-1]._op_map.values()
+        self.assertEqual(op.dst_block_ids_h2d.tolist(), [100])
+        self.assertEqual(op.mamba_dst_block_ids_h2d.tolist(), [7])
+        self.assertEqual(op.mamba_draft_pages.tolist(), [[saved_slot, i, page] for i, page in enumerate(pages)])
+        engine.tasks[child].callback()
+        for rank in range(3):
+            engine.cancel_pp_stage_load(tid, rank)
+        self.assertEqual(node.mamba_lock_ref, 0)
 
     def test_stage_zero_layerwise_does_not_wait_for_stage_one_mapping(self):
         engine, parent, submissions, released = self.engine()
