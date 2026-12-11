@@ -44,6 +44,9 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
             for g in lgs
         )
     )
+    replicated = [i for i, g in enumerate(lgs) if g.tp_replicated]
+    if replicated:
+        parts.append(f"tp_replicated={replicated}")
     if cache_config is not None:
         parts.append(f"tpb={getattr(cache_config, 'tokens_per_block', 0)}")
         mcfg = getattr(cache_config, "mamba", None)
@@ -59,6 +62,28 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
+def build_mamba_draft_tail_tag(cache_config: Any) -> str:
+    """Fingerprint the joint slot independently of an explicit layout version."""
+    mcfg = getattr(cache_config, "mamba", None)
+    pages = getattr(mcfg, "draft_tail_pages", 0)
+    if not pages:
+        return ""
+    groups = mcfg.layer_groups or []
+    parts = [
+        f"pages={pages}",
+        f"tpb={cache_config.tokens_per_block}",
+        f"snapshot={mcfg.snapshot_bytes}",
+        f"pp_g={mcfg.pp_stage_group_counts}",
+        f"draft={mcfg.draft_tail_fingerprint}",
+        *(
+            f"{g.num_layers}:{g.num_kv_heads}:{g.head_size}:{g.dtype}:"
+            f"{g.layer_indices}:{g.tp_replicated}"
+            for g in groups
+        ),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
 def build_key(
     block_hash: Union[int, str],
     kind: PoolKind,
@@ -68,9 +93,14 @@ def build_key(
     node_layer_end: int = 0,
     total_layers: int = 0,
     layout_version: Optional[str] = None,
+    mamba_draft_tail_tag: str = "",
 ) -> str:
-    """Build a Mooncake-store key from a block hash, pool kind, and optional layout version."""
+    """Build a Mooncake-store key from a block hash, pool kind, and layout tags."""
     base = f"{block_hash}_{kind.value}"
+    if kind == PoolKind.MAMBA and mamba_draft_tail_tag:
+        # This suffix is outside the layout-version override; never reuse a
+        # state-only key for a joint slot, even with the same explicit version.
+        base = f"{base}_draft_tail_v1_{mamba_draft_tail_tag}"
     if layout_version:
         base = f"{base}_lv_{layout_version}"
     if total_layers > 0 and (node_layer_end - node_layer_start) == total_layers:

@@ -286,6 +286,7 @@ class KVManager:
                   prepared_prefix=None,
                   count_only: bool = False,
                   mamba_aware: bool = False,
+                  mamba_draft_only: bool = False,
                   ) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -299,6 +300,7 @@ class KVManager:
         if isinstance(token_mask, torch.Tensor):
             token_mask = token_mask.numpy()
         self._prime_lookup_hashes(prepared_prefix, token_ids, namespace)
+        draft = {"mamba_draft_only": True} if mamba_draft_only else {}
         if self.server_client_mode:
             task_id, mask = self.dp_client.get_match(
                 token_ids, token_mask, cpu_only=cpu_only, namespace=namespace,
@@ -306,6 +308,7 @@ class KVManager:
                 **({"mamba_aware": True} if mamba_aware else {}),
                 **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                **draft,
             )
         else:
             task_id, mask = self.kv_task_engine.get_match(
@@ -318,6 +321,7 @@ class KVManager:
                 **({"mamba_aware": True} if mamba_aware else {}),
                 **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                **draft,
             )
         return task_id, mask
 

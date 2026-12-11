@@ -2,6 +2,7 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -10,6 +11,38 @@ from flexkv.integration.sglang.comm import FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 
 pytestmark = pytest.mark.unit
+
+
+def test_draft_swa_registration_keeps_native_dtype_and_state_page_rows():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    target = [torch.zeros(4, 32, dtype=torch.uint8) for _ in range(2)]
+    draft = [torch.zeros(4, 32, dtype=torch.bfloat16)]
+    state = [torch.zeros(16, 8, dtype=torch.float32)]
+    connector._draft_cache_plan = SimpleNamespace(
+        transfer_layers=3,
+        swa_groups=[
+            dict(buffers=target, sub_page_size=4, layer_ids=[0, 1], ratio=1),
+            dict(buffers=draft, sub_page_size=4, layer_ids=[2], ratio=1),
+        ],
+    )
+    connector._dsv4_state_groups = [
+        dict(buffers=state, sub_page_size=4, head_size=8, layer_ids=[1], ratio=4)
+    ]
+    buffers, primary, specs, layouts, handles = connector._build_draft_swa_registration()
+    assert primary.num_layer == 3
+    assert [spec.dtype for spec in specs] == [torch.uint8, torch.bfloat16, torch.float32]
+    assert [spec.layer_indices for spec in specs] == [[0, 1], [2], [1]]
+    assert [(layout.num_block, layout.tokens_per_block, layout.head_size) for layout in layouts] == [
+        (4, 4, 8), (4, 4, 8), (4, 4, 8)
+    ]
+    assert [[tensor.data_ptr() for tensor in group] for group in handles] == [
+        [tensor.data_ptr() for tensor in target],
+        [tensor.data_ptr() for tensor in draft],
+        [tensor.data_ptr() for tensor in state],
+    ]
+    assert [tensor.data_ptr() for tensor in buffers] == [
+        tensor.data_ptr() for tensor in target + draft + state
+    ]
 
 
 def test_lookup_accepts_sglang_array_token_ids():
@@ -211,6 +244,7 @@ def test_restore_mappings_land_in_pinned_memory_on_one_host_wait():
 
 def _retrieve_connector(defer_wait):
     connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.model_config = SimpleNamespace(pp_size=1, nnodes=1)
     connector.defer_retrieve_wait = defer_wait
     connector._pending_lookups = {"r": 7}
     connector._pending_retrieves = []
@@ -219,7 +253,7 @@ def _retrieve_connector(defer_wait):
         is_sync_leader=True, needs_sync=False,
         should_send_slot_mapping_to_remote=False,
         scatter=MagicMock(side_effect=lambda value, **_: value),
-        all_reduce_min=MagicMock(side_effect=lambda value: value),
+        all_reduce_min=MagicMock(side_effect=lambda value, **_: value),
     )
     connector.kv_manager = MagicMock()
     connector.kv_manager.launch.side_effect = lambda **kwargs: kwargs["task_ids"]
@@ -232,6 +266,94 @@ def _retrieve_connector(defer_wait):
     )
     connector._log_cache_op = MagicMock()
     return connector
+
+
+def _pp_ring_restore_connector(*, tail=True):
+    connector = _retrieve_connector(defer_wait=False)
+    connector.model_config = SimpleNamespace(pp_size=4, nnodes=1, cp_size=2)
+    connector.flexkv_config = SimpleNamespace(server_recv_port="ipc:///test-relay")
+    connector.rank_info = SimpleNamespace(pp_rank=3 if tail else 0)
+    connector.cache_config = SimpleNamespace(mamba=SimpleNamespace(enabled=True, draft_ring=True))
+    connector.page_size = 2
+    connector._mamba_draft_tail_pages = 2 if tail else 0
+    connector._mamba_state_groups = [{"name": "state"}]
+    connector._pending_lookups.clear()
+    connector._pending_lookup_contexts = {}
+    del connector._pop_context  # Use the lookup context recorded by the real connector.
+    connector._sync_ctx.is_sync_leader = not tail
+    connector._sync_ctx.is_pp_stage_leader = True
+    connector._sync_ctx.is_pp_active = True
+    connector._sync_ctx.needs_sync = True
+    connector._sync_ctx.needs_sync_without_pp = True
+    connector._sync_ctx.all_reduce_minmax_values = lambda values, **_: (values, values)
+    return connector
+
+
+@pytest.mark.parametrize("task_id", [-1, 7])
+def test_pp_ring_exact_lookup_accepts_empty_mask_and_holds_zero_target_hit(task_id):
+    leader = _pp_ring_restore_connector(tail=False)
+    tail = _pp_ring_restore_connector()
+    leader.kv_manager.get_match.return_value = (task_id, 0)
+    tokens = [1, 2, 3, 4]
+    namespace = ["tenant"]
+
+    assert leader.lookup_kv(tokens, torch.empty(0, dtype=torch.bool), rid="r",
+                            namespace=namespace, mamba_draft_only=True) == (task_id, 0)
+    match = leader.kv_manager.get_match.call_args.kwargs
+    assert match["token_ids"].tolist() == tokens
+    assert match["token_mask"].tolist() == [False] * len(tokens)
+    assert match["namespace"] == namespace
+    assert match["cpu_only"] and match["mamba_draft_only"]
+    payload = leader._sync_ctx.scatter.call_args.args[0]
+    assert payload["leader_device_len"] == len(tokens)
+
+    tail._sync_ctx.scatter.side_effect = lambda _value, **_: payload
+    assert tail.lookup_kv(tokens, torch.zeros(len(tokens), dtype=torch.bool), rid="r",
+                          namespace=namespace, mamba_draft_only=True) == (task_id, 0)
+    for connector in (leader, tail):
+        assert connector._pending_lookups == ({"r": task_id} if task_id >= 0 else {})
+        assert list(connector._pending_lookup_contexts) == (["r"] if task_id >= 0 else [])
+        if task_id >= 0:
+            assert connector._pending_lookup_contexts["r"].mamba_draft_only
+    tail.kv_manager.get_match.assert_not_called()
+
+
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("status", ["success", "failed", "cancelled", None])
+def test_pp_ring_sync_draft_only_restore_reports_terminal_result(tail, status):
+    from flexkv.server.request import LaunchPPStageLoadRequest
+
+    connector = _pp_ring_restore_connector(tail=tail)
+    connector._pending_lookups["r"] = 7
+    context = connector._new_op_context("lookup", "r", task_id=7)
+    context.mamba_draft_only = True
+    connector._pending_lookup_contexts["r"] = context
+    push = MagicMock()
+    connector._get_pp_stage_rpc_sockets = lambda: (push, MagicMock(), "ipc:///reply")
+    connector._recv_pp_stage_reply = lambda *_: SimpleNamespace(task_id=107, error_msg=None)
+    connector._wait_pp_stage_load = MagicMock(return_value={107: SimpleNamespace(status=status)})
+    pages = np.array([39, 32], dtype=np.int64) if tail else None
+    slots = torch.empty(0, dtype=torch.int64)
+
+    if status == "success":
+        assert connector.retrieve_kv("r", slots, mamba_draft_gpu_blocks=pages) == 0
+    else:
+        error = "draft-only restore failed" if status is not None else "not completely drained"
+        with pytest.raises(RuntimeError, match=error):
+            connector.retrieve_kv("r", slots, mamba_draft_gpu_blocks=pages)
+    connector._wait_pp_stage_load.assert_called_once_with([107], timeout=30.0)
+    request = push.send_pyobj.call_args.args[0]
+    assert isinstance(request, LaunchPPStageLoadRequest)
+    assert (request.task_id, request.pp_rank) == (7, connector.rank_info.pp_rank)
+    assert request.slot_mapping.size == 0 and request.mamba_slot_mapping is None
+    if tail:
+        assert request.mamba_draft_gpu_blocks.tolist() == [39, 32]
+    else:
+        assert request.mamba_draft_gpu_blocks is None
+    assert bool(connector._pending_retrieves) == (status is None)
+    if status is not None:
+        with pytest.raises(RuntimeError, match="No pending FlexKV draft restore"):
+            connector.retrieve_kv("r", slots, mamba_draft_gpu_blocks=pages)
 
 
 @pytest.mark.parametrize("defer_wait", [False, True])
@@ -305,10 +427,10 @@ def _batched_restore_connector(*, pipelined=True, synchronized=False, leader=Tru
     connector._layerwise_batch_launch_error = None
     connector._layerwise_generation = 0
     connector._sync_ctx = SimpleNamespace(
-        is_sync_leader=leader, needs_sync=synchronized,
+        is_sync_leader=leader, needs_sync=synchronized, needs_sync_without_pp=synchronized,
         should_send_slot_mapping_to_remote=False, world_rank=0,
         scatter=MagicMock(side_effect=lambda value, **_: value),
-        all_reduce_min=MagicMock(side_effect=lambda value: value),
+        all_reduce_min=MagicMock(side_effect=lambda value, **_: value),
     )
     connector.kv_manager = MagicMock()
     connector.kv_manager.server_client_mode = False
@@ -361,7 +483,7 @@ def test_owned_cpu_receipts_skip_readbacks_and_keep_c_producer_seal(monkeypatch)
     assert launch["swa_slot_mappings"][0].data_ptr() == swa.data_ptr()
     assert launch["as_batch"] and launch["layerwise_transfer"]
     assert connector._sync_ctx.scatter.call_count == 2
-    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is True
+    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is False
     slot = connector.seal_layerwise_batch()
     assert slot == 0
     connector.activate_layerwise_consumer(slot)
@@ -520,7 +642,7 @@ def test_empty_batch_still_participates_in_rank_agreement():
     connector = _batched_restore_connector(synchronized=True)
     connector.flush_layerwise_loads([])
     connector._sync_ctx.scatter.assert_called_once()
-    connector._sync_ctx.all_reduce_min.assert_called_once_with(1)
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(1, skip_pp=True)
     connector.kv_manager.launch.assert_not_called()
     assert connector.seal_layerwise_batch() == -1
 
@@ -904,7 +1026,7 @@ def test_nonlayerwise_rank_ack_failure_preserves_ledger(phase):
             connector.flush_pending_retrieves()
         assert connector._pending_retrieves[0].drain_status == "success"
         connector._sync_ctx.scatter.side_effect = lambda value, **_: value
-        connector._sync_ctx.all_reduce_min.side_effect = lambda value: value
+        connector._sync_ctx.all_reduce_min.side_effect = lambda value, **_: value
         assert connector.flush_pending_retrieves() == 0
         connector.kv_manager.wait.assert_called_once()
     assert connector.kv_manager.launch.call_count == 1
@@ -1015,8 +1137,8 @@ def test_nonlayerwise_leader_wait_exception_still_enters_rank_agreement():
     with pytest.raises(RuntimeError, match="leader wait failed"):
         connector.flush_pending_retrieves()
     connector._sync_ctx.scatter.assert_called_once()
-    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is True
-    connector._sync_ctx.all_reduce_min.assert_called_once_with(0)
+    assert connector._sync_ctx.scatter.call_args.kwargs["blocking"] is False
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(0, skip_pp=True)
     assert len(connector._pending_retrieves) == 1
 
 
@@ -1106,6 +1228,40 @@ def test_pp_mamba_layerwise_uses_stage_local_counter_ack_and_child_drain():
     connector.drain_launched_loads()
     connector._wait_pp_stage_load.assert_called_once_with([107, 108], timeout=0.0)
     assert connector._launched_load_tids == [107, 108]
+
+
+def test_pp_ring_layerwise_get_retains_tail_pages_until_sealed_rpc():
+    from flexkv.server.request import LaunchPPStageLoadRequest
+
+    connector = _mamba_layerwise_connector(pp=True)
+    connector.model_config = SimpleNamespace(pp_size=4, nnodes=1, cp_size=2)
+    connector.rank_info.pp_rank = 3
+    connector.cache_config.mamba = SimpleNamespace(enabled=True, draft_ring=True)
+    connector.page_size = 2
+    connector._mamba_draft_tail_pages = 2
+    connector._mamba_num_gpu_slots = 16
+    del connector._launch_pp_stage_load  # Exercise serialization through the real relay API.
+    push = MagicMock()
+    connector._get_pp_stage_rpc_sockets = lambda: (push, MagicMock(), "ipc:///reply")
+    connector._recv_pp_stage_reply = lambda *_: SimpleNamespace(task_id=107, error_msg=None)
+    slots = torch.tensor([8, 9])
+    pages = np.array([39, 32], dtype=np.int64)
+
+    assert connector.start_load_kv_layerwise(
+        "a", slots, state_slot=3, mamba_draft_gpu_blocks=pages,
+    ) == (2, 0)
+    push.send_pyobj.assert_not_called()
+    pages[:] = [91, 92]
+    assert connector.seal_layerwise_batch() == 0
+
+    request = push.send_pyobj.call_args.args[0]
+    assert isinstance(request, LaunchPPStageLoadRequest)
+    assert (request.task_id, request.pp_rank, request.counter_id) == (7, 3, 0)
+    assert request.layerwise_transfer
+    assert request.slot_mapping.tolist() == [8, 9]
+    assert request.mamba_slot_mapping.tolist() == [3]
+    assert request.mamba_draft_gpu_blocks.tolist() == [39, 32]
+    assert connector._launched_load_tids == [107]
 
 
 def test_pp_mamba_layerwise_follower_registers_local_manifest_without_global_launch():

@@ -267,6 +267,11 @@ class TransferOp:
     # per-stage on-demand H2D so each PP stage writes strictly to its own
     # allocated GPU slots without blocking or waiting on other PP stages).
     target_pp_rank: Optional[int] = None
+    # Planned range: (GPU map offset, CPU slot page ordinal, page count).
+    # After binding, rows are (CPU Mamba slot, CPU ordinal, GPU draft page id).
+    mamba_draft_range: Optional[Tuple[int, int, int]] = None
+    mamba_draft_only_slot: Optional[int] = None  # H2D draft without KDA src/dst IDs.
+    mamba_draft_pages: Optional[np.ndarray] = None
 
     def __post_init__(self, is_swa: Optional[bool] = None) -> None:
         if is_swa is not None:
@@ -324,7 +329,8 @@ class LayerwiseTransferOp(TransferOp):
                 layer_granularity: int = -1,
                 mamba_src_block_ids_h2d: Optional[np.ndarray] = None,
                 mamba_dst_block_ids_h2d: Optional[np.ndarray] = None,
-                target_pp_rank: Optional[int] = None) -> None:
+                target_pp_rank: Optional[int] = None,
+                mamba_draft_pages: Optional[np.ndarray] = None) -> None:
         self.src_block_ids_h2d = src_block_ids_h2d
         self.dst_block_ids_h2d = dst_block_ids_h2d
         # SWA ids default to empty arrays so callers that only need the main-KV
@@ -347,6 +353,7 @@ class LayerwiseTransferOp(TransferOp):
             layer_id=layer_id,
             layer_granularity=layer_granularity,
             target_pp_rank=target_pp_rank,
+            mamba_draft_pages=mamba_draft_pages,
         )
 
     def __post_init__(self, is_swa: Optional[bool] = None) -> None:
@@ -497,10 +504,11 @@ class TransferOpGraph:
                        swa_gpu_blocks: Optional[np.ndarray] = None,
                        mamba_gpu_slots: Optional[np.ndarray] = None,
                        pp_gpu_blocks: Optional[Dict[int, np.ndarray]] = None,
-                       pp_mamba_gpu_slots: Optional[Dict[int, np.ndarray]] = None) -> None:
+                       pp_mamba_gpu_slots: Optional[Dict[int, np.ndarray]] = None,
+                       mamba_draft_gpu_blocks: Optional[np.ndarray] = None) -> None:
         mamba_ops = [self._op_map[i] for i in self._gpu_transfer_op_id
                      if self._op_map[i].pool_id == PoolId.MAMBA]
-        if mamba_ops:
+        if any(op.mamba_draft_only_slot is None for op in mamba_ops):
             if mamba_gpu_slots is None:
                 raise ValueError("Mamba transfer requires explicit GPU state slot ids")
             if (mamba_gpu_slots.ndim != 1 or mamba_gpu_slots.dtype != _INT64
@@ -546,7 +554,8 @@ class TransferOpGraph:
                 if transfer_type not in (TransferType.H2D, TransferType.D2H):
                     raise ValueError("Mamba transfers only support CPU H2D/D2H")
                 count = op.dst_block_ids.size if transfer_type == TransferType.H2D else op.src_block_ids.size
-                target_gpu_blocks = mamba_gpu_slots[mamba_offset:mamba_offset + count]
+                target_gpu_blocks = (mamba_gpu_slots[mamba_offset:mamba_offset + count]
+                                     if count else np.empty(0, dtype=np.int64))
                 if pp_mamba_gpu_slots is not None:
                     op.pp_gpu_block_ids = {
                         int(pp_rank): stage_slots[mamba_offset:mamba_offset + count]
@@ -555,6 +564,27 @@ class TransferOpGraph:
                 else:
                     op.pp_gpu_block_ids = None
                 mamba_offset += count
+                if op.mamba_draft_range is not None:
+                    offset, ordinal, n = op.mamba_draft_range
+                    cpu_slots = (np.array([op.mamba_draft_only_slot], dtype=np.int64)
+                                 if op.mamba_draft_only_slot is not None else
+                                 op.src_block_ids if transfer_type == TransferType.H2D else op.dst_block_ids)
+                    if (mamba_draft_gpu_blocks is None or cpu_slots.size != 1
+                            or mamba_draft_gpu_blocks.ndim != 1
+                            or mamba_draft_gpu_blocks.dtype != _INT64
+                            or offset + n > mamba_draft_gpu_blocks.size
+                            or ((transfer_type == TransferType.D2H or op.mamba_draft_only_slot is not None)
+                                and offset + n != mamba_draft_gpu_blocks.size)):
+                        raise ValueError(
+                            "Mamba draft transfer needs its checkpoint's Full GPU page mapping")
+                    gpu_ids = mamba_draft_gpu_blocks[offset:offset + n]
+                    if np.any(gpu_ids < 0):
+                        raise ValueError("Mamba draft GPU pages must be non-negative")
+                    pages = np.empty((n, 3), dtype=np.int64)
+                    pages[:, 0] = cpu_slots[0]
+                    pages[:, 1] = np.arange(ordinal, ordinal + n)
+                    pages[:, 2] = gpu_ids
+                    op.mamba_draft_pages = pages
             elif getattr(op, "is_swa", False):
                 count = op.dst_block_ids.size if transfer_type.name.endswith("2D") \
                     else op.src_block_ids.size
@@ -1102,6 +1132,11 @@ def _add_batch_sink(graph: TransferOpGraph, terminals: List[int],
     return sink.op_id
 
 
+def _merge_mamba_draft_pages(ops: List[TransferOp]) -> Optional[np.ndarray]:
+    batches = [op.mamba_draft_pages for op in ops if op.mamba_draft_pages is not None]
+    return np.concatenate(batches) if batches else None
+
+
 def merge_to_batch_graph(batch_id: int,
                          transfer_graphs: List[TransferOpGraph],
                          task_end_op_ids: List[int],
@@ -1215,12 +1250,24 @@ def merge_to_batch_graph(batch_id: int,
             members = [op for op in all_ops if op.pool_id == pool_id]
             if not members:
                 continue
+            pp_ids = None
+            stage_maps = [op.pp_gpu_block_ids for op in members
+                          if op.pp_gpu_block_ids is not None]
+            if stage_maps:
+                ranks = stage_maps[0].keys()
+                if (len(stage_maps) != len(members)
+                        or any(mapping.keys() != ranks for mapping in stage_maps)):
+                    raise ValueError("Mamba batch has inconsistent PP stage mappings")
+                pp_ids = {rank: np.concatenate([mapping[rank] for mapping in stage_maps])
+                          for rank in ranks}
             merged = TransferOp(
                 graph_id=merged_graph.graph_id, transfer_type=members[0].transfer_type,
                 src_block_ids=np.concatenate([op.src_block_ids for op in members]),
                 dst_block_ids=np.concatenate([op.dst_block_ids for op in members]),
                 dp_client_id=members[0].dp_client_id, pool_id=pool_id,
                 target_pp_rank=target_pp_rank,
+                pp_gpu_block_ids=pp_ids,
+                mamba_draft_pages=_merge_mamba_draft_pages(members),
             )
             _attach_merged_callbacks(
                 merged, members,
@@ -1371,6 +1418,8 @@ def merge_to_batch_graph(batch_id: int,
                            if merged_swa_h2d_op is not None else empty_h2d)
             swa_h2d_dst = (merged_swa_h2d_op.dst_block_ids
                            if merged_swa_h2d_op is not None else empty_h2d)
+            mamba_draft_pages = (_merge_mamba_draft_pages(swa_ops_by_type[TransferType.H2D])
+                                 if has_mamba else None)
 
             # Spans come from the main-KV DISK2H only. SWA stays one
             # whole-pool op (gran<=0) and must not inject an extra (0,-1)
@@ -1395,6 +1444,7 @@ def merge_to_batch_graph(batch_id: int,
                     mamba_src_block_ids_h2d=swa_h2d_src if has_mamba else empty_h2d,
                     mamba_dst_block_ids_h2d=swa_h2d_dst if has_mamba else empty_h2d,
                     target_pp_rank=target_pp_rank,
+                    mamba_draft_pages=mamba_draft_pages,
                 )
                 merged_graph.add_transfer_op(layerwise_transfer_op)
                 if merged_remote2h_op is not None:

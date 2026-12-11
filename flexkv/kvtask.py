@@ -17,6 +17,7 @@ from flexkv.prefetch.runtime import on_runtime
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.block import hash_token
 from flexkv.common.type import PutTokenRange
+from flexkv.common.pool import PoolId
 from flexkv.common.transfer import (
     CompletedOp,
     DeviceType,
@@ -40,6 +41,14 @@ from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.metrics.collector import get_global_collector
 from flexkv.transfer_manager import TransferManagerMultiNodeHandle
 
+def validate_mamba_draft_gpu_blocks(pages, expected=None):
+    if (not isinstance(pages, np.ndarray) or pages.ndim != 1 or pages.dtype != np.int64
+            or (expected is not None and pages.size != expected)
+            or np.any(pages < 0) or np.unique(pages).size != pages.size):
+        raise ValueError("Invalid Mamba draft GPU pages: expected distinct non-negative int64 page IDs"
+                         + (f" (count={expected})" if expected is not None else ""))
+
+
 class PPStageMappingCoordinator:
     """Async barrier-free collector for per-PP-stage FULL/Mamba GPU slot mappings.
 
@@ -56,9 +65,7 @@ class PPStageMappingCoordinator:
     def __init__(
         self,
         pp_size: int,
-        on_ready: Callable[
-            [int, Dict[int, np.ndarray], Optional[Dict[int, np.ndarray]]], None
-        ],
+        on_ready: Callable[..., None],
         on_abort: Callable[[int, str], None],
     ) -> None:
         if pp_size < 1:
@@ -100,9 +107,12 @@ class PPStageMappingCoordinator:
         *,
         failed: bool = False,
         error: Optional[str] = None,
+        mamba_draft_gpu_blocks: Optional[np.ndarray] = None,
     ) -> str:
         if pp_rank < 0 or pp_rank >= self._pp_size:
             raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={self._pp_size}")
+        if mamba_draft_gpu_blocks is not None and pp_rank != self._pp_size - 1:
+            raise ValueError("Only the last PP stage can report Mamba draft GPU pages")
         fire_ready = None
         fire_abort = None
         with self._lock:
@@ -113,6 +123,7 @@ class PPStageMappingCoordinator:
                     "error": None,
                     "full": {},
                     "mamba": {},
+                    "draft": None,
                 },
             )
             if entry["status"] == "aborted":
@@ -126,12 +137,15 @@ class PPStageMappingCoordinator:
                 entry["done_ts"] = time.monotonic()
                 entry["full"].clear()
                 entry["mamba"].clear()
+                entry["draft"] = None
                 fire_abort = (task_id, reason)
                 self._prune_terminal_locked()
             else:
                 if slot_mapping is None:
                     raise ValueError(f"pp_rank={pp_rank} reported non-failed without slot_mapping")
                 entry["full"][pp_rank] = np.asarray(slot_mapping, dtype=np.int64)
+                if pp_rank == self._pp_size - 1:
+                    entry["draft"] = mamba_draft_gpu_blocks
                 if mamba_slot_mapping is not None:
                     entry["mamba"][pp_rank] = np.asarray(mamba_slot_mapping, dtype=np.int64)
                 if len(entry["full"]) == self._pp_size:
@@ -146,6 +160,7 @@ class PPStageMappingCoordinator:
                         entry["done_ts"] = time.monotonic()
                         entry["full"].clear()
                         entry["mamba"].clear()
+                        entry["draft"] = None
                         fire_abort = (task_id, reason)
                         self._prune_terminal_locked()
                     else:
@@ -156,8 +171,11 @@ class PPStageMappingCoordinator:
                             dict(entry["full"]),
                             dict(entry["mamba"]) if has_mamba else None,
                         )
+                        if entry["draft"] is not None:
+                            fire_ready += (entry["draft"],)
                         entry["full"].clear()
                         entry["mamba"].clear()
+                        entry["draft"] = None
                         self._prune_terminal_locked()
             result = entry["status"]
         if fire_abort is not None:
@@ -224,6 +242,7 @@ class KVTask:
     # the SWA counterpart to slot_mapping. None when the request has no SWA ops.
     swa_slot_mapping: Optional[np.ndarray] = None
     mamba_slot_mapping: Optional[np.ndarray] = None
+    mamba_aware: bool = False
     created_ns: int = field(default_factory=time.perf_counter_ns)
 
     # True after wait()/try_wait() has produced a response for this task.
@@ -569,10 +588,11 @@ class KVTaskManager:
                         prepared_sequence=None,
                         count_only: bool = False,
                         mamba_aware: bool = False,
+                        mamba_draft_only: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
-        prefetch_task = None if (swa_aware or mamba_aware) else self._inflight_prefetch_task(
+        prefetch_task = None if (swa_aware or mamba_aware or mamba_draft_only) else self._inflight_prefetch_task(
             token_ids, namespace)
         if prefetch_task is not None:
             self._create_inherited_get_task(
@@ -589,6 +609,7 @@ class KVTaskManager:
             namespace=namespace,
             swa_aware=swa_aware,
             **({"mamba_aware": True} if mamba_aware else {}),
+            **({"mamba_draft_only": True} if mamba_draft_only else {}),
             **({"count_only": True, "unbound_gpu_slots": is_fake_slot_mapping} if count_only else {}),
             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         if graph is None:
@@ -646,7 +667,8 @@ class KVTaskManager:
             graph=graph,
             return_mask=return_mask,
             callback=callback,
-            op_callback_dict=op_callback_dict)
+            op_callback_dict=op_callback_dict,
+            mamba_aware=mamba_aware)
         self.graph_to_task[graph.graph_id] = task_id
         self._log_task_created(self.tasks[task_id])
 
@@ -1093,7 +1115,8 @@ class KVTaskManager:
                           swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
                           mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
                           pp_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None,
-                          pp_mamba_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None) -> None:
+                          pp_mamba_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None,
+                          mamba_draft_gpu_blocks: Optional[List[Optional[np.ndarray]]] = None) -> None:
         if swa_slot_mappings is None:
             swa_slot_mappings = [None] * len(task_ids)
         if mamba_slot_mappings is None:
@@ -1102,16 +1125,20 @@ class KVTaskManager:
             pp_slot_mappings = [None] * len(task_ids)
         if pp_mamba_slot_mappings is None:
             pp_mamba_slot_mappings = [None] * len(task_ids)
+        if mamba_draft_gpu_blocks is None:
+            mamba_draft_gpu_blocks = [None] * len(task_ids)
         if not (len(task_ids) == len(slot_mappings) == len(swa_slot_mappings)
+                == len(mamba_draft_gpu_blocks)
                 == len(mamba_slot_mappings) == len(pp_slot_mappings) == len(pp_mamba_slot_mappings)):
             raise ValueError("Task and pool slot mapping counts must match")
-        for task_id, slot_mapping, swa_slot_mapping, mamba_slot_mapping, pp_sm, pp_msm in zip(
+        for task_id, slot_mapping, swa_slot_mapping, mamba_slot_mapping, pp_sm, pp_msm, draft in zip(
             task_ids, slot_mappings, swa_slot_mappings, mamba_slot_mappings,
-            pp_slot_mappings, pp_mamba_slot_mappings,
+            pp_slot_mappings, pp_mamba_slot_mappings, mamba_draft_gpu_blocks,
         ):
             self._set_slot_mapping_impl(
                 task_id, slot_mapping, swa_slot_mapping, mamba_slot_mapping,
-                pp_slot_mapping=pp_sm, pp_mamba_slot_mapping=pp_msm)
+                pp_slot_mapping=pp_sm, pp_mamba_slot_mapping=pp_msm,
+                **({"mamba_draft_gpu_blocks": draft} if draft is not None else {}))
 
     def _set_slot_mapping_impl(self,
                                task_id: int,
@@ -1119,7 +1146,8 @@ class KVTaskManager:
                                swa_slot_mapping: Optional[np.ndarray] = None,
                                mamba_slot_mapping: Optional[np.ndarray] = None,
                                pp_slot_mapping: Optional[Dict[int, np.ndarray]] = None,
-                               pp_mamba_slot_mapping: Optional[Dict[int, np.ndarray]] = None) -> None:
+                               pp_mamba_slot_mapping: Optional[Dict[int, np.ndarray]] = None,
+                               mamba_draft_gpu_blocks: Optional[np.ndarray] = None) -> None:
         task = self.tasks[task_id]
         if task.status != TaskStatus.UNREADY:
             return
@@ -1133,6 +1161,30 @@ class KVTaskManager:
                 )
                 for pp_rank, stage_sm in pp_slot_mapping.items()
             }
+        draft_kwargs = {}
+        mamba_config = getattr(self.cache_config, "mamba", None)
+        if getattr(mamba_config, "draft_ring", False):
+            expected = next((op.mamba_draft_range[2] for op in task.graph._op_map.values()
+                             if op.mamba_draft_range is not None), 0)
+            if expected:
+                validate_mamba_draft_gpu_blocks(mamba_draft_gpu_blocks, expected)
+            draft_kwargs["mamba_draft_gpu_blocks"] = mamba_draft_gpu_blocks
+        elif getattr(mamba_config, "draft_tail_pages", 0) and pp_graph_ids is not None:
+            tail_rank = self.model_config.pp_size - 1
+            tail_blocks = pp_graph_ids.get(tail_rank)
+            if task.task_type == TaskType.PUT and task.mamba_aware:
+                if tail_blocks is None:
+                    raise ValueError("Mamba draft PUT requires the complete tail-stage Full page table")
+                # Other stages report only the Full D2H misses. The last stage
+                # reports the whole checkpoint even if all Full pages hit or
+                # the existing joint slot is reused (no GPU state writer).
+                full_miss = sum(op.src_block_ids.size for op in task.graph._op_map.values()
+                                if op.pool_id == PoolId.FULL_KV
+                                and op.transfer_type == TransferType.D2H)
+                if tail_blocks.size < full_miss:
+                    raise ValueError("Incomplete tail-stage Full page table for Mamba draft PUT")
+                pp_graph_ids[tail_rank] = tail_blocks[tail_blocks.size - full_miss:]
+            draft_kwargs["mamba_draft_gpu_blocks"] = tail_blocks
         # Late-bind the GPU-side SWA slots via the unified set_gpu_blocks(gpu,
         # swa_gpu) path (PR#191). SWA is page-granular, so the mapping folds by
         # the same stride as full-KV (slot_mapping_to_block_ids).
@@ -1163,10 +1215,12 @@ class KVTaskManager:
                 mamba_gpu_slots=mamba_sm.astype(np.int64, copy=False),
                 pp_gpu_blocks=pp_graph_ids,
                 pp_mamba_gpu_slots=pp_mamba_slots,
+                **draft_kwargs,
             )
         else:
             task.graph.set_gpu_blocks(
                 graph_ids, swa_graph_ids, pp_gpu_blocks=pp_graph_ids,
+                **draft_kwargs,
             )
         task.mamba_slot_mapping = mamba_sm
         task.slot_mapping = slot_mapping
@@ -1951,7 +2005,8 @@ class KVTaskEngine(KVTaskManager):
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False, prepared_prefix=None,
                   count_only: bool = False,
-                  mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  mamba_aware: bool = False,
+                  mamba_draft_only: bool = False) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
         With ``swa_aware=True`` the Full-KV transfer is clamped to the reusable
@@ -1985,6 +2040,7 @@ class KVTaskEngine(KVTaskManager):
                                                            swa_aware=swa_aware,
                                                            prepared_prefix=prepared_prefix,
                                                            count_only=count_only,
+                                                           **({"mamba_draft_only": True} if mamba_draft_only else {}),
                                                            **({"mamba_aware": True} if mamba_aware else {}))
         # trace get match request
         self.tracer.trace_request(
@@ -2009,7 +2065,8 @@ class KVTaskEngine(KVTaskManager):
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False, prepared_prefix=None,
                   count_only: bool = False,
-                  mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  mamba_aware: bool = False,
+                  mamba_draft_only: bool = False) -> Tuple[int, np.ndarray]:
         if token_mask is None and not count_only:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
@@ -2032,13 +2089,16 @@ class KVTaskEngine(KVTaskManager):
                              namespace=namespace,
                              swa_aware=swa_aware,
                              **({"mamba_aware": True} if mamba_aware else {}),
+                             **({"mamba_draft_only": True} if mamba_draft_only else {}),
                              **({"count_only": True} if count_only else {}),
                              **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
-        if count_only and task_id not in self.tasks:
+        if (count_only or mamba_draft_only) and task_id not in self.tasks:
             nvtx.pop_range()
             return -1, 0
         self._process_empty_graph(task_id)
         nvtx.pop_range()
+        if mamba_draft_only:
+            return task_id, 0
         result = self.tasks[task_id].return_mask
         if count_only:
             count = result.count if isinstance(result, PutTokenRange) else int(np.count_nonzero(result))
@@ -2273,7 +2333,8 @@ class KVTaskEngine(KVTaskManager):
                     counter_id: int = 0,
                     mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
                     pp_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None,
-                    pp_mamba_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None) -> List[int]:
+                    pp_mamba_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None,
+                    mamba_draft_gpu_blocks: Optional[List[Optional[np.ndarray]]] = None) -> List[int]:
         assert isinstance(slot_mappings[0], np.ndarray)
         # trace launch tasks
         self.tracer.trace_launch_tasks(task_ids, slot_mappings, as_batch)
@@ -2284,7 +2345,9 @@ class KVTaskEngine(KVTaskManager):
             **({"pp_slot_mappings": pp_slot_mappings}
                if pp_slot_mappings is not None else {}),
             **({"pp_mamba_slot_mappings": pp_mamba_slot_mappings}
-               if pp_mamba_slot_mappings is not None else {}))
+               if pp_mamba_slot_mappings is not None else {}),
+            **({"mamba_draft_gpu_blocks": mamba_draft_gpu_blocks}
+               if mamba_draft_gpu_blocks is not None else {}))
 
         # Batch optimization: collect all transfer graphs first
         nvtx_range = nvtx.start_range(message=f"KVTaskEngine.launch_tasks batch={len(task_ids)}", color="blue")
@@ -2337,6 +2400,7 @@ class KVTaskEngine(KVTaskManager):
         mamba_slot_mapping: Optional[np.ndarray] = None,
         layerwise_transfer: bool = False,
         counter_id: int = 0,
+        mamba_draft_gpu_blocks: Optional[np.ndarray] = None,
     ) -> int:
         """Launch a stage-local restore, optionally using the shared layerwise path.
 
@@ -2345,7 +2409,6 @@ class KVTaskEngine(KVTaskManager):
         have completed their stage-local H2D transfers.
         """
         from flexkv.cache.cache_engine import TransferPlanHandle
-        from flexkv.common.pool import PoolId
         from flexkv.common.transfer import LayerwiseTransferOp, TransferOp
 
         parent = self.tasks.get(parent_task_id)
@@ -2385,6 +2448,8 @@ class KVTaskEngine(KVTaskManager):
                 continue
             if orig_op.pool_id == PoolId.MAMBA and not has_stage_mamba:
                 continue
+            if orig_op.mamba_draft_only_slot is not None and pp_rank != pp_size - 1:
+                continue
             cloned = TransferOp(
                 graph_id=stage_graph.graph_id,
                 transfer_type=orig_op.transfer_type,
@@ -2397,6 +2462,9 @@ class KVTaskEngine(KVTaskManager):
                 layer_id=orig_op.layer_id,
                 layer_granularity=orig_op.layer_granularity,
                 target_pp_rank=int(pp_rank),
+                mamba_draft_only_slot=orig_op.mamba_draft_only_slot,
+                mamba_draft_range=(orig_op.mamba_draft_range
+                                   if pp_rank == pp_size - 1 else None),
             )
             stage_graph.add_transfer_op(cloned)
             last_op_id = cloned.op_id
@@ -2408,7 +2476,15 @@ class KVTaskEngine(KVTaskManager):
             if (mamba_slots.dtype != np.int64 or mamba_slots.ndim != 1
                     or np.any(mamba_slots < 0)):
                 raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
-        stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
+        draft_pages = graph_ids
+        if getattr(mamba_config, "draft_ring", False):
+            expected = next((op.mamba_draft_range[2] for op in stage_graph._op_map.values()
+                             if op.mamba_draft_range is not None), 0)
+            if expected or mamba_draft_gpu_blocks is not None:
+                validate_mamba_draft_gpu_blocks(mamba_draft_gpu_blocks, expected)
+            draft_pages = mamba_draft_gpu_blocks
+        stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots,
+                                   mamba_draft_gpu_blocks=draft_pages)
         if layerwise_transfer:
             if stage_graph.num_ops:
                 stage_graph, last_op_id, _ = merge_to_batch_graph(
@@ -2660,8 +2736,7 @@ class KVTaskEngine(KVTaskManager):
             f"staging_state={getattr(parent, '_pp_staging_state', 'none')}"
         )
         if stage_graph.num_ops == 0:
-            child_task.status = TaskStatus.COMPLETED
-            _on_stage_done()
+            self._mark_completed(child_task_id)
         elif getattr(parent, "_pp_staging_state", "done") == "running":
             parent._pp_waiting_stage_loads.append((child_task, stage_graph, _on_stage_done))
         elif getattr(parent, "_pp_staging_state", "done") == "failed":

@@ -1270,6 +1270,7 @@ class GlobalCacheEngine(MambaPlannerMixin):
             self.ssd_cache_engine.reset()
         if self.remote_cache_engine:
             self.remote_cache_engine.reset()
+        self._update_mempool_metrics()
 
     def _update_mempool_metrics(self) -> None:
         """Update memory pool metrics for all cache engines."""
@@ -1283,6 +1284,11 @@ class GlobalCacheEngine(MambaPlannerMixin):
                     engine.mempool.num_total_blocks,
                     engine.mempool.num_free_blocks
                 )
+                mamba = getattr(engine, "mamba_pool", None)
+                if mamba is not None:
+                    self._metrics_collector.update_mempool_stats(
+                        f"{device_label}_mamba", mamba.num_slots, mamba.num_free
+                    )
 
     @_synchronized_cache_tree
     def get(self,
@@ -1295,10 +1301,17 @@ class GlobalCacheEngine(MambaPlannerMixin):
             namespace: Optional[List[str]] = None,
             swa_aware: bool = False, prepared_sequence=None,
             count_only: bool = False, unbound_gpu_slots: bool = False,
-            mamba_aware: bool = False) \
+            mamba_aware: bool = False, mamba_draft_only: bool = False) \
                  -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                     prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
+        if mamba_draft_only:
+            self._require_mamba_transfer(temp_cache_strategy, swa_aware, is_get=True)
+            if (not getattr(self.cache_config.mamba, "draft_ring", False)
+                    or token_mask is None or np.any(token_mask)
+                    or len(token_ids) % self.tokens_per_block):
+                raise ValueError("Draft-only GET requires a ring and an exact page-aligned checkpoint")
+            return self._get_mamba_draft_only(req.sequence_meta, len(token_ids), dp_client_id)
         if mamba_aware:
             self._require_mamba_transfer(temp_cache_strategy, swa_aware, is_get=True)
             if token_mask is not None:

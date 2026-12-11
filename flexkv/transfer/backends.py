@@ -914,8 +914,12 @@ class MooncakeStoreBackend(StorageBackend):
         pool_kind: Any,
         override_global_segment_size: Optional[int] = None,
     ) -> None:
+        from flexkv.external.mooncake_store_keys import PoolKind, build_mamba_draft_tail_tag
+
         self.cache_config = cache_config
         self.pool_kind = pool_kind
+        self.mamba_draft_tail_tag = (
+            build_mamba_draft_tail_tag(cache_config) if pool_kind == PoolKind.MAMBA else "")
         self.override_global_segment_size = override_global_segment_size
         self.mooncake_client: Any = None
         self._cpu_buffer: Any = None
@@ -1107,6 +1111,7 @@ class MooncakeStoreBackend(StorageBackend):
                 node_layer_end=self.node_layer_end,
                 total_layers=self.total_layers,
                 layout_version=self.layout_version or None,
+                mamba_draft_tail_tag=self.mamba_draft_tail_tag,
             )
             for h in raw[:len(ptrs)]
         ]

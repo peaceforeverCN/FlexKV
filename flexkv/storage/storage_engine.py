@@ -177,6 +177,7 @@ class StorageEngine:
         )
         host_layer_groups = self._model_config.layer_groups if opaque_host else None
         buffer_dtype = torch.uint8 if opaque_host else self._model_config.dtype
+        full_tp_size = model_config.effective_tp_size if self._mamba_layer_groups else model_config.tp_size
 
         if self._cache_config.enable_cpu:
             self._cpu_layout: Optional[KVCacheLayout] = KVCacheLayout(
@@ -189,7 +190,7 @@ class StorageEngine:
                 kv_dim=self._model_config.kv_dim,
                 num_kv_heads=self._model_config.num_kv_heads,
                 layer_groups=host_layer_groups,
-                tp_size=self._model_config.tp_size,
+                tp_size=full_tp_size,
             )
             if self._radix_client is not None:
                 self._attach_radix_pool(self._cpu_layout, buffer_dtype, is_swa=False)
@@ -213,7 +214,7 @@ class StorageEngine:
                 kv_dim=self._model_config.kv_dim,
                 num_kv_heads=self._model_config.num_kv_heads,
                 layer_groups=host_layer_groups,
-                tp_size=self._model_config.tp_size,
+                tp_size=full_tp_size,
             )
             self.allocate(
                 device_type=DeviceType.SSD,
@@ -242,7 +243,7 @@ class StorageEngine:
                     kv_dim=self._model_config.kv_dim,
                     num_kv_heads=self._model_config.num_kv_heads,
                     layer_groups=host_layer_groups,
-                    tp_size=self._model_config.tp_size,
+                    tp_size=full_tp_size,
                 )
                 self.allocate(
                     device_type=DeviceType.REMOTE,
@@ -268,7 +269,7 @@ class StorageEngine:
                     type=KVCacheLayoutType.BLOCKFIRST, num_layer=num_layers_per_pp_stage,
                     num_block=slots, tokens_per_block=1,
                     num_head=1, head_size=1, kv_dim=1, num_kv_heads=max(2, model_config.num_kv_heads),
-                    layer_groups=self._mamba_layer_groups, tp_size=model_config.tp_size,
+                    layer_groups=self._mamba_layer_groups, tp_size=model_config.effective_tp_size,
                 )
                 if (layout.get_block_stride() != mamba_cfg.snapshot_bytes
                         or layout.get_total_elements() != slots * mamba_cfg.snapshot_bytes):

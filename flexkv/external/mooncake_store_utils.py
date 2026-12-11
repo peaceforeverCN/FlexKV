@@ -37,7 +37,7 @@ from flexkv.common.debug import flexkv_logger
 from flexkv.common.type import MatchResultAccel
 
 # from flexkv.common.config import CacheConfig
-from flexkv.external.mooncake_store_keys import PoolKind, build_key
+from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_mamba_draft_tail_tag
 
 if TYPE_CHECKING:
     from flexkv.common.config import CacheConfig
@@ -858,6 +858,7 @@ class MooncakeStoreCacheEngine:
         self._swa_enabled = swa_cfg is not None and getattr(swa_cfg, "enabled", False)
         mamba_cfg = getattr(cache_config, "mamba", None)
         self._mamba_enabled = bool(getattr(mamba_cfg, "enabled", False))
+        self.mamba_draft_tail_tag = build_mamba_draft_tail_tag(cache_config)
         if self._mamba_enabled and self._swa_enabled:
             raise ValueError("Mooncake joint SWA + Mamba matching is not implemented")
 
@@ -892,6 +893,7 @@ class MooncakeStoreCacheEngine:
             node_layer_end=self.node_layer_end,
             total_layers=self.total_layers,
             layout_version=self.layout_version or None,
+            mamba_draft_tail_tag=getattr(self, "mamba_draft_tail_tag", ""),
         )
 
     def _longest_kv_prefix(self, exists: List[int], n_blocks: int) -> int:

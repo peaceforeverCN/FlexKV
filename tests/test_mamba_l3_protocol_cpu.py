@@ -14,7 +14,7 @@ import numpy as np
 
 from test_mamba_transport_cpu import Tensor, environment, load
 
-E = environment()
+E = environment("_mamba_l3_protocol_spec")
 E.update(StorageBackend=object, is_mooncake_fault_inject_enabled=lambda: False)
 load("flexkv/common/type.py", E, {"MatchResultAccel"})
 load("flexkv/external/mooncake_store_keys.py", E)
@@ -385,6 +385,7 @@ def backend(store, kind=PK.MAMBA):
     obj.pp_rank = obj.node_layer_start = obj.node_layer_end = obj.total_layers = 0
     obj.pp_size = 1
     obj.layout_version = ""
+    obj.mamba_draft_tail_tag = ""
     obj.mooncake_client = store
     return obj
 
