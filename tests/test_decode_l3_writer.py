@@ -1,0 +1,365 @@
+import ctypes
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from flexkv.common.hash_utils import Hasher, gen_hashes
+from flexkv.integration.sglang.decode_l3_writer import (
+    DecodeL3Writer,
+    WriteCheckpoint,
+    WriteFenceError,
+    WriteSettings,
+)
+
+
+class _Layout:
+    layout = property(lambda self: self)
+    page_size = 4
+    full_size = 3
+    state_size = 2
+    supports_state = True
+
+    def __init__(self, device="cpu"):
+        self.captures = []
+        self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+
+    def new_hasher(self, namespace):
+        hasher = Hasher()
+        if namespace:
+            hasher.update(np.frombuffer(":".join(namespace).encode(), dtype=np.uint8))
+        return hasher
+
+    def objects_for_hash(self, page_hash):
+        return SimpleNamespace(
+            full=SimpleNamespace(key=f"full-{page_hash}", size=self.full_size),
+            state=SimpleNamespace(key=f"state-{page_hash}", size=self.state_size),
+        )
+
+    def gather_full(self, pages, host, *, non_blocking):
+        self.captures.append(("full", host.shape[0]))
+        data = torch.tensor(pages, dtype=torch.uint8).view(-1, 1).expand(-1, self.full_size)
+        host.copy_(data, non_blocking=non_blocking)
+
+    def gather_state(self, slot, pages, host, *, checkpoint_pages, non_blocking):
+        self.captures.append(("state", slot, pages, checkpoint_pages))
+        host.copy_(torch.tensor([slot, pages[-1]], dtype=torch.uint8), non_blocking=non_blocking)
+
+    def keys(self, seq, pool, namespace=None):
+        hashes = gen_hashes(np.asarray(seq, dtype=np.int64), self.page_size, self.new_hasher(namespace))
+        return [getattr(self.objects_for_hash(int(h)), pool).key for h in hashes]
+
+
+class _Store:
+    def __init__(self):
+        self.data = {}
+        self.probes = []
+        self.puts = []
+        self.probe_errors = set()
+        self.put_errors = set()
+        self.arena = None
+        self.release_put = threading.Event()
+        self.release_put.set()
+        self.entered_put = threading.Event()
+
+    def register_buffer(self, arena):
+        assert self.arena is None
+        self.arena = arena
+
+    def unregister_buffer(self, arena):
+        assert self.arena is arena
+        self.arena = None
+
+    def probe_objects(self, keys):
+        self.probes.append(keys)
+        return ["error" if key in self.probe_errors else "hit" if key in self.data else "miss" for key in keys]
+
+    def put_objects(self, keys, pointers, sizes):
+        self.entered_put.set()
+        assert self.release_put.wait(2)
+        self.puts.append(keys)
+        for key, pointer, size in zip(keys, pointers, sizes, strict=True):
+            assert self.arena.data_ptr() <= pointer < pointer + size <= self.arena.data_ptr() + self.arena.numel()
+            if key not in self.put_errors:
+                self.data[key] = ctypes.string_at(pointer, size)
+        return [key not in self.put_errors for key in keys]
+
+
+def _req(prompt=(), first=10, generated=13, **kwargs):
+    return SimpleNamespace(origin_input_ids=list(prompt), output_ids=list(range(first, first + generated)), **kwargs)
+
+
+def _capture(writer, req, end=4, pages=None, *, state=WriteCheckpoint(7, (8,)), namespace=None):
+    if pages is None:
+        pages = torch.arange(1, end // 4 + 1, dtype=torch.int64)
+    return writer.checkpoint(req, end=end, state=state, page_indices=pages, namespace=namespace)
+
+
+@pytest.fixture
+def writer_factory():
+    writers = []
+
+    def make(layout=None, store=None, device="cpu", **settings):
+        layout = layout or _Layout(device)
+        store = store or _Store()
+        writer = DecodeL3Writer(layout, store, WriteSettings(**settings), device=device)
+        writers.append((writer, store))
+        return writer, layout, store
+
+    yield make
+    for writer, store in writers:
+        store.release_put.set()
+        assert writer.close()
+
+
+def test_full_only_layout_is_rejected_before_registration():
+    layout = _Layout()
+    layout.supports_state = False
+    store = _Store()
+    with pytest.raises(ValueError, match="complete FULL and joint state"):
+        DecodeL3Writer(layout, store, WriteSettings(), device="cpu")
+    assert store.arena is None
+
+
+def test_writer_uses_actual_glm53_bound_layout_and_legacy_keys(monkeypatch):
+    from test_glm53_decode_l3_layout_cpu import ID, d_fixture, p_fixture
+
+    from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
+
+    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3](), identity=ID)
+    target, draft, _, _ = d_fixture()
+    bound = layout.bind_sglang(target, draft)
+    store = _Store()
+    writer = DecodeL3Writer(bound, store, WriteSettings(), device="cpu")
+    try:
+        req = _req(prompt=(1, 2, 3, 4, 5), cache_salt="shard")
+        ns = ('["sglang-cache-v1",null,"shard"]',)
+        first, second = layout.page_objects(req.origin_input_ids + req.output_ids[:3], ns)
+        store.data[first.full.key] = b"old-full"
+        expected_full = torch.empty((1, layout.full_size), dtype=torch.uint8)
+        expected_state = torch.empty(layout.state_size, dtype=torch.uint8)
+        bound.gather_full((1,), expected_full)
+        bound.gather_state(2, (6, 2), expected_state, checkpoint_pages=2)
+        writer.begin_step()
+
+        def get_pages(start, stop):
+            assert (start, stop) == (1, 2)
+            return (1,)
+
+        writer.checkpoint(
+            req,
+            end=8,
+            state=WriteCheckpoint(2, (6, 2)),
+            page_indices=get_pages,
+            namespace=ns,
+        )
+        writer.finish_step()
+        assert writer.close()
+        assert store.puts == [[second.full.key], [second.state.key]]
+        assert store.data[second.full.key] == expected_full[0].numpy().tobytes()
+        assert store.data[second.state.key] == expected_state.numpy().tobytes()
+    finally:
+        assert writer.close()
+
+
+def test_checkpoint_only_touches_complete_supported_pages(writer_factory):
+    class _NoSlice(list):
+        def __getitem__(self, key):
+            raise AssertionError("must not inspect IDs during the non-boundary fast path")
+
+    writer, layout, store = writer_factory()
+    writer.begin_step()
+    req = _req(generated=4)
+    req.output_ids = _NoSlice(req.output_ids)
+    _capture(writer, req)
+    _capture(writer, _req(), end=5)
+    _capture(writer, _req(finished_len=3))
+    _capture(writer, _req(), state=None)
+    _capture(writer, _req(multimodal_inputs=object()))
+    _capture(writer, _req(extra_key="adapter"))
+    _capture(writer, _req(retraction_count=1))
+    writer.finish_step()
+    assert writer.close()
+    assert layout.captures == store.puts == store.probes == []
+
+
+def test_publish_order_de_dupe_and_incremental_hash(writer_factory):
+    writer, layout, store = writer_factory()
+    first = _req(extra_key="adapter")
+    duplicate = _req(extra_key="adapter")
+    other = _req(first=20, extra_key="adapter")
+    ns = ("adapter",)
+    writer.begin_step()
+    _capture(writer, first, namespace=ns)
+    _capture(writer, duplicate, namespace=ns)
+    _capture(writer, other, namespace=ns)
+    writer.finish_step()
+    writer.begin_step()
+    _capture(writer, first, end=8, namespace=ns)
+    writer.finish_step()
+    assert writer.close()
+    full = layout.keys(first.output_ids[:8], "full", ns)
+    state = layout.keys(first.output_ids[:8], "state", ns)
+    other_full = layout.keys(other.output_ids[:4], "full", ns)[0]
+    other_state = layout.keys(other.output_ids[:4], "state", ns)[0]
+    assert store.puts == [[full[0], other_full], [state[0], other_state], [full[1]], [state[1]]]
+    assert store.data[full[0]] == b"\x01" * 3
+    assert store.data[full[1]] == b"\x02" * 3
+    assert store.data[state[1]] == b"\x07\x08"
+
+
+@pytest.mark.parametrize("status", ["hit", "miss", "error"])
+def test_prompt_is_verified_and_never_backfilled(writer_factory, status):
+    writer, layout, store = writer_factory(batch_pages=1)
+    req = _req(prompt=[1, 2, 3, 4, 5, 6, 7, 8, 9])
+    seq = req.origin_input_ids + req.output_ids[:3]
+    k0, k1, k2 = layout.keys(seq, "full")
+    store.data[k0] = b"old"
+    if status == "hit":
+        store.data[k1] = b"old"
+    if status == "error":
+        store.probe_errors.add(k1)
+    writer.begin_step()
+    _capture(writer, req, end=12)
+    writer.finish_step()
+    assert writer.close()
+    if status == "hit":
+        assert store.puts == [[k2], [layout.keys(seq, "state")[-1]]]
+    else:
+        assert store.probes == [[k0], [k1]]
+        assert store.puts == []
+
+
+@pytest.mark.parametrize("failed_pool", ["full", "state", "probe"])
+def test_no_later_write_after_failed_dependency(writer_factory, failed_pool):
+    writer, layout, store = writer_factory()
+    broken, other = _req(), _req(first=40)
+    full = layout.keys(broken.output_ids[:12], "full")
+    state = layout.keys(broken.output_ids[:12], "state")
+    if failed_pool == "full":
+        store.put_errors.add(full[1])
+    elif failed_pool == "probe":
+        store.probe_errors.add(full[1])
+    else:
+        store.put_errors.add(state[1])
+    writer.begin_step()
+    _capture(writer, broken, end=8)
+    _capture(writer, other, end=8)
+    writer.finish_step()
+    writer.begin_step()
+    _capture(writer, broken, end=12)
+    writer.finish_step()
+    assert writer.close()
+    assert full[0] in store.data and full[2] not in store.data
+    assert all(key not in store.data for key in state)
+    assert layout.keys(other.output_ids[:8], "state")[-1] in store.data
+
+
+def test_budget_and_stalled_put_do_not_reuse_slots_or_restart_worker(writer_factory):
+    writer, layout, store = writer_factory(host_slots=2, pages_per_step=1, close_timeout_s=0.02)
+    store.release_put.clear()
+    writer.begin_step()
+    _capture(writer, _req(), end=8)  # cannot retain the terminal state for this step's partial capture
+    _capture(writer, _req(first=20))
+    _capture(writer, _req(first=30))  # page budget exhausted
+    writer.finish_step()
+    assert store.entered_put.wait(1)
+
+    writer.begin_step()
+    _capture(writer, _req(first=40))
+    writer.finish_step()
+    writer.begin_step()
+    _capture(writer, _req(first=50))  # both slots pinned by the backlog
+    writer.finish_step()
+    assert [item for item in layout.captures if item[0] == "full"] == [("full", 1)] * 2
+    assert writer.close() is False
+    assert writer.close() is False
+    assert writer._thread.is_alive() and store.arena is not None
+    store.release_put.set()
+    writer._thread.join(2)
+    assert writer.close() is True
+    assert store.arena is None and len(store.puts) == 4
+
+
+def test_invalid_state_does_not_publish_full_after_partial_capture(writer_factory, monkeypatch):
+    writer, layout, store = writer_factory()
+
+    def fail(*args, **kwargs):
+        raise ValueError("invalid draft page geometry")
+
+    monkeypatch.setattr(layout, "gather_state", fail)
+    writer.begin_step()
+    _capture(writer, _req())
+    writer.finish_step()
+    assert writer.close()
+    assert layout.captures == [("full", 1)]
+    assert store.probes == store.puts == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA pinned memory")
+def test_event_submission_failure_retains_arena_and_reports_unfenced_source(monkeypatch):
+    from flexkv.integration.sglang import decode_l3_writer
+
+    class _BrokenStream:
+        def record_event(self):
+            raise RuntimeError("unable to submit CUDA event")
+
+    layout, store = _Layout("cuda"), _Store()
+    writer = DecodeL3Writer(layout, store, WriteSettings(), device="cuda")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: _BrokenStream())
+    try:
+        writer.begin_step()
+        with pytest.raises(WriteFenceError, match="could not be fenced"):
+            _capture(writer, _req())
+        assert writer.close() is False
+        assert writer in decode_l3_writer._unsafe_writers
+        assert store.arena is not None and store.puts == []
+    finally:
+        # The fake stream did no GPU work and the fake Store retained no pointer.
+        writer.close()
+        decode_l3_writer._unsafe_writers.discard(writer)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA source/capture streams")
+def test_capture_fence_protects_full_and_state_slots_before_reuse(writer_factory):
+    writer, layout, store = writer_factory(device="cuda")
+    producer, capture, reuse = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
+    pages = torch.zeros(1, device="cuda", dtype=torch.int64)
+    state_src = torch.zeros(2, device="cuda", dtype=torch.uint8)
+
+    def read_full(page_ids, host, *, non_blocking):
+        assert page_ids == (1,)
+        data = pages.to(torch.uint8).view(-1, 1).expand(-1, layout.full_size)
+        host.copy_(data, non_blocking=non_blocking)
+
+    def read_state(slot, draft, host, *, checkpoint_pages, non_blocking):
+        host.copy_(state_src, non_blocking=non_blocking)
+
+    layout.gather_full = read_full
+    layout.gather_state = read_state
+    with torch.cuda.stream(producer):
+        pages.fill_(91)
+        state_src.fill_(92)
+        ready = producer.record_event()
+    with torch.cuda.stream(capture):
+        writer.begin_step()
+        fence = writer.checkpoint(
+            _req(),
+            end=4,
+            state=WriteCheckpoint(7, (8,)),
+            page_indices=lambda start, stop: (1,),
+            source_event=ready,
+        )
+    assert fence is not None
+    with torch.cuda.stream(reuse):
+        reuse.wait_event(fence)
+        pages.fill_(100)
+        state_src.fill_(101)
+    writer.finish_step()
+    reuse.synchronize()
+    assert writer.close()
+    assert list(store.data.values()) == [bytes([91]) * 3, bytes([92]) * 2]

@@ -417,6 +417,10 @@ class FlexKVConnector:
         pp_mamba_draft_cache: bool = False,
     ) -> None:
         self._pp_mamba_draft_cache = pp_mamba_draft_cache
+        self._decode_l3_linear_config = (
+            getattr(getattr(sgl_model_config, "hf_text_config", None), "linear_attn_config", None)
+            if pp_mamba_draft_cache else None
+        )
         self.page_size = int(page_size)
         self._mamba_state_groups = list(state_groups or [])
         self._attention_layer_ids = attention_layer_ids
@@ -5999,8 +6003,26 @@ class FlexKVConnector:
             if pp_draft:
                 # Draft layers extend the tail stage's layer-id range.
                 draft_layers = draft_plan.transfer_layers - stage_layers if draft_plan is not None else 0
+                full_pool = getattr(self._kvcache, "full_kv_pool", self._kvcache)
+                draft_pool = self._draft_kv_pools[0] if self._draft_kv_pools else None
+                # Shape metadata only. It is not used by the existing P data path.
+                object_formats = (
+                    tuple(kv_caches[0].shape[1:]),
+                    (str(getattr(full_pool, "dtype", None)),
+                     bool(getattr(full_pool, "dsa_kv_cache_store_fp8", False))),
+                    getattr(full_pool, "index_kpool", None),
+                    getattr(full_pool, "index_kpool_compress", False),
+                    tuple((g["name"], tuple(g["buffers"][0].shape[1:])) for g in self._mamba_state_groups),
+                    getattr(draft_pool, "kv_cache_layout", "nhd"),
+                    tuple(tuple(getattr(draft_pool, part)[0].shape[1:])
+                          for part in ("k_buffer", "v_buffer"))
+                    if all(getattr(draft_pool, part, None) is not None
+                           and len(getattr(draft_pool, part)) > 0 for part in ("k_buffer", "v_buffer")) else (),
+                    getattr(draft_pool, "flexkv_draft_window_tokens",
+                            getattr(getattr(draft_pool, "draft_ring_meta", None), "window_size", None)),
+                )
                 local += (draft_plan.fingerprint if draft_plan is not None else None, draft_layers, tail_pages,
-                          bool(draft_plan is not None and draft_plan.mamba_draft_ring))
+                          bool(draft_plan is not None and draft_plan.mamba_draft_ring), object_formats)
             gathered = self._sync_ctx.all_gather_pp(local)
             all_full_specs = [g for stage in gathered for g in stage[0]]
             full_pp_counts = tuple(len(stage[0]) for stage in gathered)
@@ -6058,6 +6080,7 @@ class FlexKVConnector:
 
                 layout = build_layout_fingerprint(model_config, self.cache_config)
                 self.cache_format_namespace = f"sglang-pp-draft-cache-v1:{layout}:{tail_fingerprint}"
+                self._decode_l3_stage_formats = tuple(stage[7] for stage in gathered)
         else:
             model_config = replace(self.model_config, layer_groups=full_specs)
             model_config.freeze()
@@ -6069,6 +6092,15 @@ class FlexKVConnector:
         self._mamba_draft_tail_pages = tail_pages
         self._mamba_registration = dict(mamba_layer_groups=specs, mamba_gpu_layouts=layouts,
                                         mamba_handles_per_group=handles)
+
+    def export_decode_l3_layout(self, *, identity):
+        """Describe the P Mooncake objects without opening another cache or Store."""
+        from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
+
+        return GLM53DecodeL3Layout.describe_prefill(
+            self.model_config, self.cache_config, self.cache_format_namespace,
+            self._decode_l3_stage_formats, linear_config=self._decode_l3_linear_config, identity=identity,
+        )
 
     def _mamba_slot_mapping(self, state_slot, *, required=False):
         if state_slot is None:

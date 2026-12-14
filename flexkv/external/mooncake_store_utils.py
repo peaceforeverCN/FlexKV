@@ -268,7 +268,9 @@ class MooncakeStoreClient:
     pickling of the config across process boundaries.
     """
 
-    def __init__(self, config: MooncakeStoreConfig, query_only: bool = False) -> None:
+    def __init__(
+        self, config: MooncakeStoreConfig, query_only: bool = False, *, defer_setup: bool = False
+    ) -> None:
         self._config = config
         concurrency = int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
         if not 1 <= concurrency <= 8:
@@ -289,6 +291,8 @@ class MooncakeStoreClient:
         self._store = None  # created lazily in setup()
         self._is_setup = False
         self._query_only = query_only
+        if defer_setup:
+            return
         try:
             self.setup()
             print("client setup done")
@@ -807,6 +811,74 @@ class MooncakeStoreClient:
         """Clear the store."""
         self._ensure_setup()
         self._store.remove_all()
+
+
+class DecodeL3Store(MooncakeStoreClient):
+    """A pure data client shared by the Decode reader and writer in one worker.
+
+    These synchronous methods are for bounded SDK workers, never the scheduler.
+    An owner holding an unconfirmed transfer must keep both this client and its
+    registered buffers alive; close is only valid after all owners have drained.
+    """
+
+    _GET_MISS_CODES = frozenset({-703, -704, -707, -710, -712, -713, -1100})
+
+    def __init__(self, config):
+        super().__init__(config, defer_setup=True)
+        # Decode supplies its own bounded GET workers; no nested executor.
+        self.shutdown_get_workers()
+        self._setup_lock = threading.Lock()
+        self._setup_error = None
+
+    @classmethod
+    def from_config(cls, cache_config=None):
+        return cls(MooncakeStoreConfig.from_file(cache_config, override_global_segment_size=0))
+
+    def _ensure_setup(self):
+        if self._is_setup:
+            return
+        with self._setup_lock:
+            if self._is_setup:
+                return
+            if self._setup_error is not None:
+                raise RuntimeError("Decode L3 Store setup failed") from self._setup_error
+            try:
+                self.setup()
+            except Exception as exc:
+                self._setup_error = exc
+                raise
+
+    def get_objects(self, keys, pointers, sizes):
+        codes = self.zero_copy_get_impl(keys, pointers, sizes)
+        result = []
+        for code, size in zip(codes, sizes, strict=True):
+            if not isinstance(code, (int, np.integer)) or isinstance(code, bool):
+                status = "error"
+            elif code == size:
+                status = "hit"
+            elif code in self._GET_MISS_CODES:
+                status = "miss"
+            elif code >= 0:
+                status = "short"
+            else:
+                status = "error"
+            result.append(status)
+        return result
+
+    def probe_objects(self, keys):
+        return [
+            "hit" if code == 1 else "miss" if code == 0 else "error"
+            for code in self.batch_exists_impl(keys)
+        ]
+
+    def put_objects(self, keys, pointers, sizes):
+        return [code == 0 for code in self.zero_copy_put_impl(keys, pointers, sizes)]
+
+    def close(self):
+        self.shutdown_get_workers()
+        if self._is_setup:
+            self._store.close()
+            self._is_setup = False
 
 
 # ---------------------------------------------------------------------------

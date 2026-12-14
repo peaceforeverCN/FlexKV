@@ -5,12 +5,16 @@ import threading
 
 import pytest
 
-from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
+from flexkv.external.mooncake_store_utils import (
+    DecodeL3Store,
+    MooncakeStoreClient,
+    MooncakeStoreConfig,
+)
 
 pytestmark = pytest.mark.unit
 
 
-def client(get_results=None, put_results=None, limit=8, exists=None):
+def client(get_results=None, put_results=None, limit=8, exists=None, *, cls=MooncakeStoreClient):
     calls = []
 
     def batch_get_into(keys, pointers, sizes):
@@ -21,7 +25,7 @@ def client(get_results=None, put_results=None, limit=8, exists=None):
         calls.append(("put", list(keys), list(pointers), list(sizes)))
         return [put_results[k] for k in keys] if put_results is not None else [0] * len(keys)
 
-    c = MooncakeStoreClient.__new__(MooncakeStoreClient)
+    c = cls.__new__(cls)
     c._is_setup = True
     c._get_lock = threading.Lock()
     c._get_closed = False
@@ -95,3 +99,41 @@ def test_empty_batch_does_not_call_sdk(operation):
 def test_invalid_budget_rejected(limit):
     with pytest.raises(ValueError, match="nonnegative integer"):
         MooncakeStoreConfig(max_get_batch_bytes=limit)
+
+
+def test_decode_store_classifies_each_object_without_retry():
+    c, calls = client(
+        get_results={"hit": 4, "miss": -704, "short": 3, "fault": -1},
+        cls=DecodeL3Store,
+    )
+    assert c.get_objects(["hit", "miss", "short", "fault"], [8, 16, 24, 32], [4] * 4) == [
+        "hit", "miss", "short", "error"
+    ]
+    assert [call[1] for call in calls] == [["hit", "miss"], ["short", "fault"]]
+
+
+def test_decode_store_keeps_metadata_probe_out_of_put():
+    c, calls = client(put_results={"a": 0, "b": -1}, cls=DecodeL3Store)
+    c._store.batch_is_exist = lambda keys: [1, 0, -1]
+    assert c.probe_objects(["a", "b", "c"]) == ["hit", "miss", "error"]
+    c._store.batch_is_exist = None
+    assert c.put_objects(["a", "b"], [8, 16], [4, 4]) == [True, False]
+    assert len(calls) == 1
+
+
+def test_decode_store_defers_shared_setup_until_first_io(monkeypatch):
+    calls = []
+
+    def setup(store):
+        calls.append(threading.current_thread())
+        store._is_setup = True
+
+    monkeypatch.setattr(DecodeL3Store, "setup", setup)
+    c = DecodeL3Store(MooncakeStoreConfig(global_segment_size=0))
+    assert not calls
+    workers = [threading.Thread(target=c._ensure_setup) for _ in range(8)]
+    for thread in workers:
+        thread.start()
+    for thread in workers:
+        thread.join()
+    assert len(calls) == 1 and calls[0] in workers
