@@ -1401,15 +1401,17 @@ def configure_mamba_pool(
             or cache_config.enable_3rd_remote or cache_config.enable_kv_sharing
             or (cache_config.swa is not None and cache_config.swa.enabled)):
         raise ValueError("Mamba requires CPU staging without SWA/GDS/P2P/3rd_remote sharing")
-    joint_cp2 = (
-        (model_config.pp_size, model_config.tp_size, model_config.cp_size) == (4, 1, 2)
+    joint_cp = (
+        model_config.pp_size > 1 and model_config.tp_size == 1
         and cache_config.mamba is not None and cache_config.mamba.draft_tail_pages > 0
+        and (cache_config.mamba.draft_ring
+             or (model_config.pp_size, model_config.cp_size) == (4, 2))
         and bool(model_config.layer_groups)
         and all(g.tp_replicated for g in model_config.layer_groups)
         and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
     )
-    if model_config.nnodes != 1 or (model_config.cp_size != 1 and not joint_cp2):
-        raise ValueError("Mamba requires CP=nnodes=1 except single-node PP4 CP2 with a joint draft tail")
+    if model_config.nnodes != 1 or (model_config.cp_size != 1 and not joint_cp):
+        raise ValueError("Mamba requires CP=nnodes=1 except single-node PP with a replicated joint draft tail")
     if pp_stage_group_counts is not None:
         counts_tuple = tuple(int(c) for c in pp_stage_group_counts)
         if (len(counts_tuple) != model_config.pp_size

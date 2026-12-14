@@ -200,6 +200,39 @@ def test_request_ring_does_not_become_a_prefix_sidecar():
         plan(target, draft)
 
 
+def test_dflash2_ring_fingerprint_uses_actual_encoding_not_cli_dtype():
+    target = mla(2)
+    draft = NS(
+        layer_num=1, page_size=4, kv_cache_layout="nhd",
+        k_buffer=[torch.zeros(16, 2, 8, dtype=torch.uint8)],
+        v_buffer=[torch.zeros(16, 2, 8, dtype=torch.uint8)],
+        tp_replicated_draft_kv=True, draft_ring_meta=NS(window_size=8),
+    )
+
+    def build(requested):
+        return module.build_draft_cache_plan(
+            target_pool=target, draft_pools=(draft,), target_layers=2, page_size=4,
+            target_groups=module.standard_target_groups(target, 4, 2), is_dsv4=False,
+            share_tp_replicas=True, mamba_draft_window=8,
+            identity={"speculative_draft_kv_cache_dtype": requested},
+        )
+
+    draft.dflash2_ring_format = '["torch.float8_e4m3fn","torch.uint8","nhd",4,8]'
+    e4m3 = build(None)
+    assert e4m3.mamba_draft_ring and e4m3.mamba_draft_tail_pages == 2
+    assert e4m3.fingerprint == build("fp8_e4m3").fingerprint
+    assert [g["bytes_per_token"] for g in e4m3.full_groups[-2:]] == [16, 16]
+    draft.dflash2_ring_format = '["torch.float8_e5m2","torch.uint8","nhd",4,8]'
+    assert e4m3.fingerprint != build(None).fingerprint
+    draft.k_buffer = [draft.k_buffer[0].to(torch.bfloat16)]
+    draft.v_buffer = [draft.v_buffer[0].to(torch.bfloat16)]
+    draft.dflash2_ring_format = '["torch.bfloat16","torch.bfloat16","nhd",4,8]'
+    assert [g["bytes_per_token"] for g in build(None).full_groups[-2:]] == [32, 32]
+    draft.k_scale_buffer = [torch.ones(4, 2)]
+    with pytest.raises(NotImplementedError, match="block scales"):
+        build(None)
+
+
 @pytest.mark.parametrize("aliases", [False, True])
 def test_partial_skip_topk_preserves_target_and_draft_logical_layer_ids(aliases):
     target, draft = mla(2), mla(3)

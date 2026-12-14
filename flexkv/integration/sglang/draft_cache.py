@@ -261,6 +261,10 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
             identity = {**identity, "mamba_draft_window": (mamba_draft_window,)}
     if ring and not mamba_draft_tail_pages:
         raise NotImplementedError("FlexKV draft rings require replicated MHA K/V in the joint Mamba slot")
+    if ring and (ring_format := getattr(draft_pools[0], "dflash2_ring_format", None)):
+        identity = {key: value for key, value in identity.items()
+                    if key != "speculative_draft_kv_cache_dtype"}
+        identity["dflash2_ring_format"] = ring_format
     description = {
         "version": 1,
         "identity": identity,

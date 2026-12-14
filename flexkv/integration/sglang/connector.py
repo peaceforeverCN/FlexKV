@@ -5429,13 +5429,16 @@ class FlexKVConnector:
             and bool(getattr(self.flexkv_config, "server_recv_port", None))
         )
 
-    def _supports_mamba_draft_tail(self) -> bool:
+    def _supports_mamba_draft_tail(self, *, ring: bool = False) -> bool:
+        model = self.model_config
         return (
             getattr(self, "_pp_mamba_draft_cache", False)
             and self._uses_pp_stage_layout()
-            and self.model_config.pp_size == 4
-            and self.model_config.effective_tp_size == 2
             and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
+            and (
+                (self._share_full_dsa_tp_replicas() and (model.cp_size == 1 or model.tp_size == 1))
+                if ring else (model.pp_size == 4 and model.effective_tp_size == 2)
+            )
         )
 
     def _build_local_draft_cache_plan(self, server_args, indexer_group):
@@ -5470,12 +5473,12 @@ class FlexKVConnector:
                     group["tp_replicated"] = True
         window = 0
         if (os.getenv("FLEXKV_MAMBA_DRAFT_TAIL", "1") == "1"
-                and self._supports_mamba_draft_tail()
                 and self.page_size == self.cache_config.tokens_per_block
                 and len(self._draft_kv_pools) == 1):
             pool = self._draft_kv_pools[0]
-            window = getattr(pool, "flexkv_draft_window_tokens",
-                             getattr(getattr(pool, "draft_ring_meta", None), "window_size", 0))
+            if self._supports_mamba_draft_tail(ring=bool(getattr(pool, "dflash2_ring_format", None))):
+                window = getattr(pool, "flexkv_draft_window_tokens",
+                                 getattr(getattr(pool, "draft_ring_meta", None), "window_size", 0))
         return build_draft_cache_plan(
             target_pool=target_pool, draft_pools=self._draft_kv_pools,
             target_layers=target_layers, page_size=self.page_size,
@@ -5923,8 +5926,8 @@ class FlexKVConnector:
         tail_groups = []
         tail_pages = 0
         require_tail = self.model_config.cp_size > 1 or os.getenv("FLEXKV_MAMBA_DRAFT_TAIL") == "1"
-        if require_tail and not self._supports_mamba_draft_tail():
-            raise ValueError("Mamba draft tail requires PP4 and two ranks with sharded draft replicas")
+        if require_tail and not getattr(self, "_pp_mamba_draft_cache", False):
+            raise ValueError("Mamba draft tail requires single-node PP draft registration")
         if draft_plan is not None:
             tail_pages = draft_plan.mamba_draft_tail_pages
             if tail_pages:
@@ -6016,6 +6019,9 @@ class FlexKVConnector:
                 full_pp_layers = (*full_pp_layers[:-1], full_pp_layers[-1] + tail_draft_layers)
                 model_layers += tail_draft_layers
                 agreed_tail_pages = gathered[-1][5]
+                if require_tail and not self._supports_mamba_draft_tail(ring=gathered[-1][6]):
+                    raise ValueError("Mamba draft tail requires PP4 and two ranks with sharded draft replicas, "
+                                     "or a compatible replicated DFlash2 Ring layout")
                 if any(stage[5] for stage in gathered[:-1]) or (require_tail and not agreed_tail_pages):
                     raise ValueError("Mamba draft tail requires page-aligned sliding DFlash2 TP replicas")
                 if agreed_tail_pages:
