@@ -653,8 +653,9 @@ def test_tp2_compact_draft_roundtrip(native_backend, monkeypatch):
                 assert torch.equal(row.cpu().view(torch.uint8), expected.view(torch.uint8))
 
 
-@pytest.mark.parametrize("draft_only", [False, True], ids=["joint", "draft_only_ring"])
-def test_cp2_joint_slot_roundtrip(monkeypatch, draft_only):
+@pytest.mark.parametrize("draft_dtype", [torch.uint8, torch.bfloat16], ids=["fp8_e4m3_bytes", "bf16"])
+@pytest.mark.parametrize("restore_mode", ["joint_layerwise", "joint_block", "draft_only_ring"])
+def test_cp2_joint_slot_roundtrip(monkeypatch, draft_dtype, restore_mode):
     import numpy as np
     from flexkv.common.config import LayerGroupSpec
     from flexkv.common.pool import PoolId
@@ -662,35 +663,55 @@ def test_cp2_joint_slot_roundtrip(monkeypatch, draft_only):
     from flexkv.transfer.completion import CompletionContract
     from flexkv.transfer.workers.gpu_cpu import GPUCPUTransferWorker
 
+    if os.environ.get("FLEXKV_TEST_SKIP_KERNEL"):
+        pytest.skip("CUDA kernel test disabled via FLEXKV_TEST_SKIP_KERNEL")
     monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
-    tp, layers, slots = 2, 3, 4
-    specs = [LayerGroupSpec(1, 1, 32, [0], dtype=torch.bfloat16)] + [
-        LayerGroupSpec(2, 1, 64, [1, 2], dtype=torch.bfloat16, tp_replicated=True)
-        for _ in range(4)
-    ]
-    layout = KVCacheLayout(KVCacheLayoutType.BLOCKFIRST, layers, slots, 1, 1, 1,
+    tp, layers, host_slots, state_slots = 2, 3, 4, 5
+    # Per-head FP8 bytes are opaque in SGLang's uint8 NHD storage.
+    page_width, ring_pages, window_pages = 256 * 8 * 128, 23, 8
+    state_specs = [LayerGroupSpec(1, 1, width, [0], dtype=torch.bfloat16)
+                   for width in (32, 64)]
+    draft_specs = [LayerGroupSpec(2, 1, page_width, [1, 2], dtype=draft_dtype,
+                                  tp_replicated=True) for _ in range(2)]
+    specs = state_specs + draft_specs * window_pages
+    layout = KVCacheLayout(KVCacheLayoutType.BLOCKFIRST, layers, host_slots, 1, 1, 1,
                            kv_dim=1, layer_groups=specs, tp_size=tp)
     host = torch.full(layout.kv_shape, 255, dtype=torch.uint8, pin_memory=True)
-    buffers, layouts = [], []
+    src_state, dst_state, host_slot = 1, 3, 2
+    # Two separate 11-page request rows, with page zero reserved; both wrap.
+    src_pages = [9, 10, 11, 1, 2, 3, 4, 5]
+    dst_pages = [20, 21, 22, 12, 13, 14, 15, 16]
+    draft_only = restore_mode == "draft_only_ring"
+    if draft_only:
+        src_pages, dst_pages = src_pages[:4], dst_pages[:4]
     rng = torch.Generator().manual_seed(192)
-    for gi, spec in enumerate(specs):
-        rows = [torch.rand((slots, 1, spec.head_size), generator=rng).bfloat16()
-                for _ in spec.layer_indices]
-        buffers.append([[(row + rank).to(f"cuda:{rank}") for row in rows]
-                        for rank in range(tp)])
-        layouts.append([KVCacheLayout(KVCacheLayoutType.LAYERFIRST, spec.num_layers, slots,
-                                      1, 1, spec.head_size, kv_dim=1,
-                                      num_kv_heads=2 if gi == 0 else 1)] * tp)
-    src_state, dst_state, host_slot = 0, 2, 3
-    src_page, dst_page = 1, 3
-    expected_state = [[row[src_state].cpu().clone() for row in rank_rows]
-                      for rank_rows in buffers[0]]
-    expected_draft = [
-        [torch.cat([row[src_page].cpu().chunk(tp, dim=-1)[rank]
-                    for rank, row in enumerate(layer_rows)], dim=-1)
-         for layer_rows in zip(*group)]
-        for group in buffers[1:3]
-    ]
+
+    def make_rows(spec, slots, replica):
+        expected, gpu_rows = [], []
+        for rank in range(tp):
+            rows = []
+            for _ in spec.layer_indices:
+                if rank and replica:
+                    raw = expected[0][len(rows)]
+                else:
+                    raw = torch.randint(0, 256, (slots, 1, spec.head_size * spec.dtype.itemsize),
+                                        dtype=torch.uint8, generator=rng)
+                    if not replica:
+                        # -0, min subnormal, infinity and a NaN with payload.
+                        raw[src_state, 0, :8] = torch.tensor([0, 128, 1, 0, 128, 127, 193, 127],
+                                                            dtype=torch.uint8)
+                rows.append(raw)
+            expected.append(rows)
+            gpu_rows.append([raw.to(f"cuda:{rank}").view(spec.dtype) for raw in rows])
+        layouts = [KVCacheLayout(KVCacheLayoutType.LAYERFIRST, spec.num_layers, slots, 1,
+                                 1, spec.head_size, kv_dim=1, num_kv_heads=1 if replica else 2)] * tp
+        return expected, gpu_rows, layouts
+
+    state = [make_rows(spec, state_slots, False) for spec in state_specs]
+    draft = [make_rows(spec, ring_pages, True) for spec in draft_specs]
+    # All checkpoint ordinals address the same live K and V arenas.
+    buffers = [group[1] for group in state + draft * window_pages]
+    layouts = [group[2] for group in state + draft * window_pages]
     worker = GPUCPUTransferWorker.__new__(GPUCPUTransferWorker)
     worker.num_gpus = worker.tp_group_size = tp
     worker.num_layers = worker._num_original_layers = layers
@@ -711,44 +732,62 @@ def test_cp2_joint_slot_roundtrip(monkeypatch, draft_only):
     worker._request_cache = {}
     worker._layer_milestones = worker._build_layer_milestones()
 
+    def mapping(pages):
+        return np.array([[host_slot, ordinal, page] for ordinal, page in enumerate(pages)], dtype=np.int64)
+
     src_ids, dst_ids, host_ids = [torch.tensor([i]).pin_memory()
                                  for i in (src_state, dst_state, host_slot)]
-    for region in pool.regions[1:]:
-        assert region.cpu_layer_stride == region.gpu_chunk_sizes[0] == region.gpu_chunk_sizes[1]
-    worker._transfer_impl(src_ids, host_ids, TransferType.D2H, pool,
-                          np.array([[host_slot, 0, src_page]], dtype=np.int64))
-    start, end = pool.draft_page_spans[0]
-    assert end - start == 2 * 2 * 64 * torch.bfloat16.itemsize
-    packed = torch.cat([row.view(torch.uint8) for group in expected_draft for row in group], dim=-1)
-    assert torch.equal(host[host_slot, start:end], packed.flatten())
-    dead_start, dead_end = pool.draft_page_spans[1]
-    assert not host[host_slot, dead_start:dead_end].any()
-    assert host[host_slot - 1].eq(255).all()
-    for gi, group in enumerate(buffers):
-        for rank_rows in group:
-            for row in rank_rows:
-                row[dst_state if gi == 0 else dst_page].zero_()
     sync_all(tp)
-    draft_ids = worker._draft_region_ids(np.array([[host_slot, 0, dst_page]], dtype=np.int64))
-    with Fds(num_counters=1, tp_size=tp, num_layers=layers) as fds:
-        worker.region_batch.set_layer_eventfds(fds.tensor(), tp, layers, "hostfunc")
-        worker._layerwise_transfer_impl(
-            None, None, None, None, 0,
-            mamba_cpu_block_ids=None if draft_only else host_ids,
-            mamba_gpu_block_ids=None if draft_only else dst_ids,
-            mamba_draft_ids=draft_ids,
-        )
-        assert all(fds.units(layer) == [1, 1] for layer in range(layers))
-    for gi, group in enumerate(buffers):
-        for rank, rows in enumerate(group):
-            for li, row in enumerate(rows):
-                restored = row[dst_state if gi == 0 else dst_page].cpu()
-                if gi == 0 and not draft_only:
-                    assert torch.equal(restored, expected_state[rank][li])
-                elif 0 < gi < 3:
-                    assert torch.equal(restored, expected_draft[gi - 1][li])
-                else:
-                    assert not restored.any()
+    worker._transfer_impl(src_ids, host_ids, TransferType.D2H, pool, mapping(src_pages))
+    expected_host = torch.full(host.shape, 255, dtype=torch.uint8)
+    state_bytes = torch.cat([row[src_state].flatten() for rank in range(tp)
+                             for original, _, _ in state for row in original[rank]])
+    expected_host[host_slot, :state_bytes.numel()] = state_bytes
+    assert pool.draft_page_spans[0][0] == state_bytes.numel()
+    for ordinal, (start, end) in enumerate(pool.draft_page_spans):
+        assert end - start == 2 * 2 * page_width * draft_dtype.itemsize
+        if ordinal < len(src_pages):
+            expected_host[host_slot, start:end] = torch.cat([
+                row[src_pages[ordinal]].flatten() for original, _, _ in draft for row in original[0]
+            ])
+        else:
+            expected_host[host_slot, start:end].zero_()
+    assert torch.equal(host, expected_host), "D2H snapshot changed bytes or a non-target host slot"
+
+    for groups, destinations in ((state, [dst_state]), (draft, dst_pages)):
+        for _, gpu_rows, _ in groups:
+            for rank_rows in gpu_rows:
+                for row in rank_rows:
+                    row.view(torch.uint8).index_fill_(0, torch.tensor(destinations, device=row.device), 165)
+    sync_all(tp)
+    if restore_mode != "joint_layerwise":
+        cpu_ids, gpu_ids = (host_ids[:0], dst_ids[:0]) if draft_only else (host_ids, dst_ids)
+        worker._transfer_impl(cpu_ids, gpu_ids, TransferType.H2D, pool, mapping(dst_pages))
+    else:
+        draft_ids = worker._draft_region_ids(mapping(dst_pages))
+        with Fds(num_counters=1, tp_size=tp, num_layers=layers) as fds:
+            worker.region_batch.set_layer_eventfds(fds.tensor(), tp, layers, "hostfunc")
+            worker._layerwise_transfer_impl(
+                None, None, None, None, 0, mamba_cpu_block_ids=host_ids,
+                mamba_gpu_block_ids=dst_ids, mamba_draft_ids=draft_ids,
+            )
+            assert all(fds.units(layer) == [1, 1] for layer in range(layers))
+
+    for kind, groups, sources, destinations in (
+        ("Mamba BF16", state, [src_state], [dst_state]), ("draft K/V", draft, src_pages, dst_pages),
+    ):
+        for gi, (original, gpu_rows, _) in enumerate(groups):
+            for rank, rank_rows in enumerate(gpu_rows):
+                for li, row in enumerate(rank_rows):
+                    before = original[rank][li]
+                    expected = before.clone()
+                    if kind == "Mamba BF16" and draft_only:
+                        expected[dst_state].fill_(165)
+                    else:
+                        expected[destinations] = before[sources]
+                    actual = row.view(torch.uint8).cpu()
+                    assert torch.equal(actual, expected), (kind, gi, rank, li, destinations)
+    assert torch.equal(host, expected_host), "H2D modified the host checkpoint"
 
 
 # Round-trip tests (D2H -> clear GPU -> H2D -> verify)

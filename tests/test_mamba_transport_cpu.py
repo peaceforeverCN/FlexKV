@@ -1247,7 +1247,15 @@ class MambaConnectorTests(unittest.TestCase):
               self.assertRaisesRegex(NotImplementedError, "joint Mamba slot")):
             self._check_pp4_draft_registration(False, 2048, "sharded", cp=2, ring=True)
 
-    def _check_pp4_draft_registration(self, joint, window, mode, cp=1, ring=False):
+    def test_dflash2_ring_registration_uses_actual_cp_and_fp8_storage_width(self):
+        with patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1"):
+            for cp in (2, 4):
+                with self.subTest(cp=cp):
+                    self._check_pp4_draft_registration(
+                        True, 2048, "sharded", cp=cp, ring=True, draft_dtype=np.uint8,
+                    )
+
+    def _check_pp4_draft_registration(self, joint, window, mode, cp=1, ring=False, draft_dtype=np.float16):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
         from flexkv.external.mooncake_store_keys import build_layout_fingerprint
 
@@ -1260,7 +1268,7 @@ class MambaConnectorTests(unittest.TestCase):
             raise StopIteration
 
         for rank, (start, width) in enumerate(zip((0, 6, 12, 18), (6, 6, 6, 7))):
-            c, _, _ = self.dsa_registration_connector(0, 2 // cp, dtype)
+            c, _, _ = self.dsa_registration_connector(0, 2 if cp == 1 else 1, dtype)
             c.model_config = replace(c.model_config, cp_size=cp, pp_size=4, num_layers=25)
             c.rank_info = E["RankInfo"](c.model_config, pp_rank=rank,
                                        pp_start_layer=start, pp_end_layer=start + width)
@@ -1280,12 +1288,16 @@ class MambaConnectorTests(unittest.TestCase):
             if rank == 3:
                 # The ring's independently sized GPU arena need not match the Full pool.
                 slots = 12 * 256 if ring else 768
-                rows = lambda base: [Tensor(np.full((slots, 2, 16), base + i, dtype=np.float16)) for i in range(5)]
+                rows = lambda base: [Tensor(np.full((slots, 2, 16), base + i, dtype=draft_dtype)) for i in range(5)]
                 c._draft_kv_pools = (types.SimpleNamespace(
                     layer_num=5, page_size=c.page_size, kv_cache_layout="nhd",
                     k_buffer=rows(40), v_buffer=rows(60), tp_replicated_draft_kv=True),)
                 if ring:
                     c._draft_kv_pools[0].draft_ring_meta = types.SimpleNamespace(window_size=window)
+                    if draft_dtype == np.uint8:
+                        c._draft_kv_pools[0].dflash2_ring_format = (
+                            '["torch.float8_e4m3fn","torch.uint8","nhd",256,2048]'
+                        )
                 elif window is not None:
                     c._draft_kv_pools[0].flexkv_draft_window_tokens = window
             kv, indexer = c._resolve_kv_buffers(c._kvcache)
@@ -1335,8 +1347,8 @@ class MambaConnectorTests(unittest.TestCase):
                 self.assertEqual(c.has_mamba_draft_tail, rank == 3)
                 draft_groups = [g for g in cfg.layer_groups if g.tp_replicated]
                 self.assertEqual(len(draft_groups), 16)
-                draft_bytes = 8 * 2 * 5 * 256 * 2 * 16 * 2
-                state_bytes = sum(2 * g.num_layers * g.head_size * g.dtype.itemsize
+                draft_bytes = 8 * 2 * 5 * 256 * 2 * 16 * np.dtype(draft_dtype).itemsize
+                state_bytes = sum(max(cp, 2) * g.num_layers * g.head_size * g.dtype.itemsize
                                   for g in cfg.layer_groups if not g.tp_replicated)
                 self.assertEqual(cfg.snapshot_bytes, state_bytes + draft_bytes)
                 if rank == 3:
