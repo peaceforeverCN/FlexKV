@@ -1,4 +1,5 @@
 """CPU byte-level contracts for A PP4/CP2 → Decode PP1/CP1 Mooncake reuse."""
+
 import copy
 import json
 from types import SimpleNamespace as NS
@@ -11,44 +12,98 @@ from flexkv.common.block import SequenceMeta
 from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV, LayerGroupSpec
 from flexkv.common.hash_utils import gen_hashes
 from flexkv.common.storage import KVCacheLayoutType
-from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_layout_fingerprint
+from flexkv.external.mooncake_store_keys import (
+    PoolKind,
+    build_key,
+    build_layout_fingerprint,
+)
 from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
-
 
 ID = {"target": "glm5.3@revision-a", "draft": "dflash2@revision-b"}
 PAGE = 4
 
 
 def p_fixture(monkeypatch):
-    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
-    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "cpu_layout_type", KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(
+        GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded"
+    )
+    monkeypatch.setattr(
+        GLOBAL_CONFIG_FROM_ENV, "cpu_layout_type", KVCacheLayoutType.BLOCKFIRST
+    )
     full, state, formats = [], [], []
     for rank in range(4):
         # Intentionally register in order 2,0 rather than global layer order.
-        full += [LayerGroupSpec(2, 1, 8, [2, 0], torch.uint8, 1, True),
-                 LayerGroupSpec(1, 1, 16, [2], torch.uint8, PAGE, True)]
-        state += [LayerGroupSpec(1, 1, 48, [1], torch.bfloat16),
-                  LayerGroupSpec(1, 1, 32, [1], torch.float32)]
-        formats.append(((1, 8), (str(torch.float8_e4m3fn), False), 2, False,
-                        (("conv0", (2, 24)), ("temporal1", (2, 4, 4))),
-                        "nhd", ((1, 4), (1, 4)) if rank == 3 else (), 8 if rank == 3 else None))
+        full += [
+            LayerGroupSpec(2, 1, 8, [2, 0], torch.uint8, 1, True),
+            LayerGroupSpec(1, 1, 16, [2], torch.uint8, PAGE, True),
+        ]
+        state += [
+            LayerGroupSpec(1, 1, 48, [1], torch.bfloat16),
+            LayerGroupSpec(1, 1, 32, [1], torch.float32),
+        ]
+        formats.append(
+            (
+                (1, 8),
+                (str(torch.float8_e4m3fn), False),
+                2,
+                False,
+                (("conv0", (2, 24)), ("temporal1", (2, 4, 4))),
+                "nhd",
+                ((1, 4), (1, 4)) if rank == 3 else (),
+                8 if rank == 3 else None,
+            )
+        )
     # Two extras in tail stage, two planes per oldest-to-newest ordinal.
-    state += [LayerGroupSpec(2, 1, 16, [3, 4], torch.bfloat16, 1, True) for _ in range(4)]
-    model = NS(nnodes=1, pp_size=4, tp_size=1, cp_size=2, kv_dim=1, num_kv_heads=1,
-               enable_dp_attention=False, num_layers=14, dtype=torch.uint8,
-               pp_stage_num_layers=(3, 3, 3, 5), pp_stage_group_counts=(2, 2, 2, 2), layer_groups=full)
-    mamba = NS(enabled=True, draft_tail_pages=2, draft_tail_fingerprint="a" * 64, layer_groups=state,
-               pp_stage_group_counts=(2, 2, 2, 6), snapshot_bytes=4 * 2 * (96 + 128) + 4 * 2 * 32)
-    cache = NS(mamba=mamba, enable_remote=True, use_mooncake_store_backend=True, tokens_per_block=PAGE,
-               mooncake_store_node_layer_start=0, mooncake_store_node_layer_end=12,
-               mooncake_store_total_layers=12, mooncake_store_pp_size=4, mooncake_store_pp_rank=0,
-               mooncake_store_layout_version="deployment_explicit_v3")
+    state += [
+        LayerGroupSpec(2, 1, 16, [3, 4], torch.bfloat16, 1, True) for _ in range(4)
+    ]
+    model = NS(
+        nnodes=1,
+        pp_size=4,
+        tp_size=1,
+        cp_size=2,
+        kv_dim=1,
+        num_kv_heads=1,
+        enable_dp_attention=False,
+        num_layers=14,
+        dtype=torch.uint8,
+        pp_stage_num_layers=(3, 3, 3, 5),
+        pp_stage_group_counts=(2, 2, 2, 2),
+        layer_groups=full,
+    )
+    mamba = NS(
+        enabled=True,
+        draft_tail_pages=2,
+        draft_tail_fingerprint="a" * 64,
+        layer_groups=state,
+        pp_stage_group_counts=(2, 2, 2, 6),
+        snapshot_bytes=4 * 2 * (96 + 128) + 4 * 2 * 32,
+    )
+    cache = NS(
+        mamba=mamba,
+        enable_remote=True,
+        use_mooncake_store_backend=True,
+        tokens_per_block=PAGE,
+        mooncake_store_node_layer_start=0,
+        mooncake_store_node_layer_end=12,
+        mooncake_store_total_layers=12,
+        mooncake_store_pp_size=4,
+        mooncake_store_pp_rank=0,
+        mooncake_store_layout_version="deployment_explicit_v3",
+    )
     namespace = f"sglang-pp-draft-cache-v1:{build_layout_fingerprint(model, cache)}:{mamba.draft_tail_fingerprint}"
     linear_config = dict(num_heads=4, head_dim=4, short_conv_kernel_size=3)
+
     def describe():
         return GLM53DecodeL3Layout.describe_prefill(
-            model, cache, namespace, formats, linear_config=linear_config, identity=ID,
+            model,
+            cache,
+            namespace,
+            formats,
+            linear_config=linear_config,
+            identity=ID,
         )
+
     return model, cache, namespace, describe
 
 
@@ -59,23 +114,44 @@ def d_fixture(device="cpu"):
 
     attention = [layer for layer in range(12) if layer % 3 != 1]
     kv = [tensor((4 * PAGE, 1, 8), torch.uint8, layer * 11) for layer in attention]
-    idx = [tensor((4, 16), torch.uint8, layer * 17) if layer % 3 == 2 else torch.empty((0, 16))
-           for layer in attention]
+    idx = [
+        (
+            tensor((4, 16), torch.uint8, layer * 17)
+            if layer % 3 == 2
+            else torch.empty((0, 16))
+        )
+        for layer in attention
+    ]
     conv = tensor((4, 5, 2, 48), torch.bfloat16, 9)
     temporal = tensor((4, 5, 4, 4, 4), torch.float32, 61)
+
     def state_entries():
         for field, storage, axis in (("conv", conv, 1), ("temporal", temporal, 0)):
             for idx, layer in enumerate(range(1, 12, 3)):
                 yield field, storage[idx], axis, layer
-    pool = NS(page_size=PAGE, use_dsa=True,
-              full_attention_layer_id_mapping={layer: n for n, layer in enumerate(attention)},
-              full_kv_pool=NS(kv_buffer=kv, index_k_with_scale_buffer=idx,
-                              dtype=torch.float8_e4m3fn, dsa_kv_cache_store_fp8=False,
-                              skip_topk_layers=[layer % 3 == 0 for layer in attention], index_kpool=2),
-              mamba_pool=NS(_iter_transfer_state_entries=state_entries, conv_shard_groups=[16, 16, 16]))
-    draft = NS(page_size=PAGE, kv_cache_layout="nhd",
-               k_buffer=[tensor((8 * PAGE, 1, 4), torch.bfloat16, 3 + i) for i in range(2)],
-               v_buffer=[tensor((8 * PAGE, 1, 4), torch.bfloat16, 92 + i) for i in range(2)])
+
+    pool = NS(
+        page_size=PAGE,
+        use_dsa=True,
+        full_attention_layer_id_mapping={layer: n for n, layer in enumerate(attention)},
+        full_kv_pool=NS(
+            kv_buffer=kv,
+            index_k_with_scale_buffer=idx,
+            dtype=torch.float8_e4m3fn,
+            dsa_kv_cache_store_fp8=False,
+            skip_topk_layers=[layer % 3 == 0 for layer in attention],
+            index_kpool=2,
+        ),
+        mamba_pool=NS(
+            _iter_transfer_state_entries=state_entries, conv_shard_groups=[16, 16, 16]
+        ),
+    )
+    draft = NS(
+        page_size=PAGE,
+        kv_cache_layout="nhd",
+        k_buffer=[tensor((8 * PAGE, 1, 4), torch.bfloat16, 3 + i) for i in range(2)],
+        v_buffer=[tensor((8 * PAGE, 1, 4), torch.bfloat16, 92 + i) for i in range(2)],
+    )
     return pool, draft, conv, temporal
 
 
@@ -88,18 +164,27 @@ def test_actual_mooncake_key_arguments_and_incremental_xxh64(monkeypatch):
     desc = describe()
     cache.mooncake_store_pp_rank = 3
     assert describe() == desc  # no per-PP key or description on the tail rank
-    layout = GLM53DecodeL3Layout.from_description(json.loads(json.dumps(desc)), identity=ID)
+    layout = GLM53DecodeL3Layout.from_description(
+        json.loads(json.dumps(desc)), identity=ID
+    )
     caller = [json.dumps(["sglang-cache-v1", "a:b", "x\x00y"], separators=(",", ":"))]
     tokens = np.arange(11, dtype=np.int64)
     sequence = SequenceMeta(tokens, PAGE, [namespace, *caller])
     objects = layout.page_objects(tokens, caller)
     assert len(objects) == 2
     for i, page in enumerate(objects):
-        kwargs = dict(pp_rank=3, pp_size=4, node_layer_end=12, total_layers=12,
-                      layout_version=cache.mooncake_store_layout_version,
-                      mamba_draft_tail_tag=desc["state_tag"])
+        kwargs = dict(
+            pp_rank=3,
+            pp_size=4,
+            node_layer_end=12,
+            total_layers=12,
+            layout_version=cache.mooncake_store_layout_version,
+            mamba_draft_tail_tag=desc["state_tag"],
+        )
         assert page.full.key == build_key(sequence.get_hash(i), PoolKind.KV, **kwargs)
-        assert page.state.key == build_key(sequence.get_hash(i), PoolKind.MAMBA, **kwargs)
+        assert page.state.key == build_key(
+            sequence.get_hash(i), PoolKind.MAMBA, **kwargs
+        )
         assert "_pp_rank_" not in page.full.key + page.state.key
         assert page.full.size == 320
         assert page.state.size == 2048
@@ -108,13 +193,51 @@ def test_actual_mooncake_key_arguments_and_incremental_xxh64(monkeypatch):
     rest = gen_hashes(tokens[4:], PAGE, h)
     assert tuple(layout.objects_for_hash(n) for n in [*first, *rest]) == objects
     assert layout.page_objects(tokens) != objects
-    assert layout.objects_for_hash(2**64 - 1).full.key.startswith("18446744073709551615_")
+    for different in (
+        [json.dumps(["sglang-cache-v1", "a:b", "different"], separators=(",", ":"))],
+        [json.dumps(["sglang-cache-v1", "a", "b:x\x00y"], separators=(",", ":"))],
+    ):
+        assert {p.full.key for p in layout.page_objects(tokens, different)}.isdisjoint(
+            p.full.key for p in objects
+        )
+    assert layout.objects_for_hash(2**64 - 1).full.key.startswith(
+        "18446744073709551615_"
+    )
     with pytest.raises(ValueError):
         layout.new_hasher([namespace, *caller])
 
 
+def test_bound_pd_registrations_and_physical_page_coverage(monkeypatch):
+    layout = GLM53DecodeL3Layout.from_description(
+        p_fixture(monkeypatch)[3](), identity=ID
+    )
+    target, *_ = d_fixture()
+    pool = target.full_kv_pool
+
+    # Use PD's actual buffer convention: FULL is per-token, Index-K is per-page;
+    # placeholder layers have a zero item length.
+    def info(buffers, item_len):
+        return (
+            [row.data_ptr() for row in buffers],
+            [row.nbytes for row in buffers],
+            [item_len(row) if len(row) else 0 for row in buffers],
+        )
+
+    full = info(pool.kv_buffer, lambda row: row[0].nbytes * PAGE)
+    index = info(pool.index_k_with_scale_buffer, lambda row: row[0].nbytes)
+    bound = layout.bind_sglang(target, full_only=True)
+    assert bound.matches_pd_buffers(full, index)
+    assert bound.validate_full_pages(np.array([3, 1])) == (3, 1)
+    assert not bound.matches_pd_buffers(full, (index[0], index[1], [0] * len(index[2])))
+    for pages in ([0], [1, 1], [4], [True]):
+        with pytest.raises(ValueError):
+            bound.validate_full_pages(pages)
+
+
 def test_gather_matches_independent_p_order_and_scatter(monkeypatch):
-    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3](), identity=ID)
+    layout = GLM53DecodeL3Layout.from_description(
+        p_fixture(monkeypatch)[3](), identity=ID
+    )
     pool, draft, conv, temporal = d_fixture()
     bound = layout.bind_sglang(pool, draft)
     full = torch.empty((2, layout.full_size), dtype=torch.uint8)
@@ -124,9 +247,15 @@ def test_gather_matches_independent_p_order_and_scatter(monkeypatch):
     index = pool.full_kv_pool.index_k_with_scale_buffer
     for dst, physical in zip(full, pages):
         at = slice(physical * PAGE, (physical + 1) * PAGE)
-        entries = [row for stage in range(4) for row in (
-            raw(kv[2 * stage + 1][at]), raw(kv[2 * stage][at]), raw(index[2 * stage + 1][physical]),
-        )]
+        entries = [
+            row
+            for stage in range(4)
+            for row in (
+                raw(kv[2 * stage + 1][at]),
+                raw(kv[2 * stage][at]),
+                raw(index[2 * stage + 1][physical]),
+            )
+        ]
         assert torch.equal(dst, torch.cat(entries))
 
     state = torch.full((layout.state_size,), 255, dtype=torch.uint8)
@@ -138,12 +267,16 @@ def test_gather_matches_independent_p_order_and_scatter(monkeypatch):
             # Expected P TP2 slot bytes: each Q/K/V group stores this rank's
             # 8 channels within each independent convolution row.
             base = rank * 8
-            cols = [x for start in (0, 16, 32) for x in range(start + base, start + base + 8)]
+            cols = [
+                x
+                for start in (0, 16, 32)
+                for x in range(start + base, start + base + 8)
+            ]
             entries.append(raw(conv[stage, state_slot][:, cols]))
-            entries.append(raw(temporal[stage, state_slot, rank * 2:rank * 2 + 2]))
+            entries.append(raw(temporal[stage, state_slot, rank * 2 : rank * 2 + 2]))
     for page in (6, 2):
         for plane in (draft.k_buffer, draft.v_buffer):
-            entries.extend(raw(t[page * PAGE:(page + 1) * PAGE]) for t in plane)
+            entries.extend(raw(t[page * PAGE : (page + 1) * PAGE]) for t in plane)
     assert torch.equal(state, torch.cat(entries))
 
     d2, draft2, conv2, temporal2 = d_fixture()
@@ -155,17 +288,21 @@ def test_gather_matches_independent_p_order_and_scatter(monkeypatch):
     dst.scatter_full((1, 2), full)
     dst.scatter_state(3, (2, 7), state, checkpoint_pages=7)
     for a, b in zip(kv, kv2):
-        assert torch.equal(a[3 * PAGE:4 * PAGE], b[PAGE:2 * PAGE])
-        assert torch.equal(a[PAGE:2 * PAGE], b[2 * PAGE:3 * PAGE])
+        assert torch.equal(a[3 * PAGE : 4 * PAGE], b[PAGE : 2 * PAGE])
+        assert torch.equal(a[PAGE : 2 * PAGE], b[2 * PAGE : 3 * PAGE])
         assert not torch.count_nonzero(b[:PAGE])
     for a, b in zip(index, idx2):
         if a.numel():
             assert torch.equal(a[3], b[1]) and torch.equal(a[1], b[2])
-    assert torch.equal(conv[:, 2], conv2[:, 3]) and torch.equal(temporal[:, 2], temporal2[:, 3])
+    assert torch.equal(conv[:, 2], conv2[:, 3]) and torch.equal(
+        temporal[:, 2], temporal2[:, 3]
+    )
     assert not torch.count_nonzero(conv2[:, 2])
-    for a, b in zip([*draft.k_buffer, *draft.v_buffer], [*draft2.k_buffer, *draft2.v_buffer]):
-        assert torch.equal(a[6 * PAGE:7 * PAGE], b[2 * PAGE:3 * PAGE])
-        assert torch.equal(a[2 * PAGE:3 * PAGE], b[7 * PAGE:8 * PAGE])
+    for a, b in zip(
+        [*draft.k_buffer, *draft.v_buffer], [*draft2.k_buffer, *draft2.v_buffer]
+    ):
+        assert torch.equal(a[6 * PAGE : 7 * PAGE], b[2 * PAGE : 3 * PAGE])
+        assert torch.equal(a[2 * PAGE : 3 * PAGE], b[7 * PAGE : 8 * PAGE])
     bound.gather_state(state_slot, (6,), state, checkpoint_pages=1)
     assert not torch.count_nonzero(state[-128:])
     assert torch.equal(state[:-128], torch.cat(entries[:-4]))
@@ -179,11 +316,16 @@ def test_unverified_geometry_and_partial_slots_fail_before_copy(monkeypatch):
     with pytest.raises(ValueError, match="identity"):
         GLM53DecodeL3Layout.from_description(desc, identity={"target": "other"})
     bad = copy.deepcopy(desc)
-    bad["stages"][0]["full_format"][0] = str(torch.float8_e5m2)  # same byte dtype, different encoding
+    bad["stages"][0]["full_format"][0] = str(
+        torch.float8_e5m2
+    )  # same byte dtype, different encoding
     with pytest.raises(ValueError, match="FP8"):
         GLM53DecodeL3Layout.from_description(bad, identity=ID)
     bad = copy.deepcopy(desc)
-    bad["stages"][0]["state_formats"][0][1] = [4, 12]  # same bytes, wrong TP slice axis geometry
+    bad["stages"][0]["state_formats"][0][1] = [
+        4,
+        12,
+    ]  # same bytes, wrong TP slice axis geometry
     with pytest.raises(ValueError, match="KDA"):
         GLM53DecodeL3Layout.from_description(bad, identity=ID)
     layout = GLM53DecodeL3Layout.from_description(desc, identity=ID)
@@ -195,7 +337,13 @@ def test_unverified_geometry_and_partial_slots_fail_before_copy(monkeypatch):
         with pytest.raises(ValueError):
             bound.gather_full(pages, full)
         assert torch.all(full == 255)
-    for slot, draft_pages in ((0, (1, 2)), (1, (1,)), (1, (1, 1)), (1, (1, 8)), (1, (0, 1))):
+    for slot, draft_pages in (
+        (0, (1, 2)),
+        (1, (1,)),
+        (1, (1, 1)),
+        (1, (1, 8)),
+        (1, (0, 1)),
+    ):
         with pytest.raises(ValueError):
             bound.gather_state(slot, draft_pages, state, checkpoint_pages=2)
         assert torch.all(state == 255)
@@ -224,7 +372,9 @@ def test_cuda_pinned_roundtrip_with_mixed_physical_runs(monkeypatch):
 
     if _cuda_copy_2d() is None:
         pytest.skip("optional CUDA pitched-copy symbol unavailable")
-    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3](), identity=ID)
+    layout = GLM53DecodeL3Layout.from_description(
+        p_fixture(monkeypatch)[3](), identity=ID
+    )
     target, draft, *_ = d_fixture("cuda:0")
     dest_target, dest_draft, *_ = d_fixture("cuda:0")
     source = layout.bind_sglang(target, draft)
