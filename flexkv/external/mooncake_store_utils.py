@@ -17,11 +17,13 @@ Three public objects are exposed:
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import threading
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import suppress
-from dataclasses import dataclass, field
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
+from dataclasses import astuple, dataclass, replace
 from typing import Optional, Set, Union, Any, List, Tuple, TYPE_CHECKING
 
 import base64
@@ -44,6 +46,32 @@ if TYPE_CHECKING:
 
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600
+_DECODE_SETUP_TIMEOUT = 5.0  # Optional feature: fail open rather than delaying serving.
+_readiness_slots = threading.BoundedSemaphore(8)
+_cluster_id_lock = threading.Lock()
+
+
+def _setup_timeout(default):
+    raw = os.getenv("FLEXKV_MOONCAKE_SETUP_TIMEOUT_S")
+    if raw:
+        try:
+            value = float(raw)
+            if math.isfinite(value) and value > 0:
+                return value
+        except ValueError:
+            pass
+        flexkv_logger.warning("Ignoring invalid FLEXKV_MOONCAKE_SETUP_TIMEOUT_S=%r", raw)
+    return default
+
+
+def _canonical_master_addr(addr: str) -> str:
+    addr = addr.strip()
+    if not addr.startswith("etcd://"):
+        return addr
+    endpoints = {part.strip().removeprefix("etcd://").rstrip("/")
+                 for part in addr.removeprefix("etcd://").replace(";", ",").split(",")}
+    return "etcd://" + ",".join(sorted(endpoints - {""}))
+
 
 # --- etcd-based master discovery (HA deployments) --------------------------
 ETCD_DEFAULT_PORT = 2379
@@ -53,6 +81,7 @@ DEFAULT_CLUSTER_ID = "mooncake_cluster"
 MASTER_VIEW_KEY_TEMPLATE = "mooncake-store/{cluster_id}/master_view"
 # Fields to probe when master_view holds a JSON document instead of "host:port".
 MASTER_VIEW_ADDRESS_FIELDS = (
+    "leader_address",
     "master_address",
     "address",
     "rpc_address",
@@ -83,7 +112,7 @@ def _parse_master_view_value(raw: str) -> Optional[str]:
     forms are accepted so the probe keeps working across mooncake versions.
     """
     raw = raw.strip()
-    if not raw:
+    if not raw or raw.startswith("__mooncake_service_warming__:"):
         return None
     if raw.startswith("{"):
         try:
@@ -99,11 +128,20 @@ def _parse_master_view_value(raw: str) -> Optional[str]:
                 break
         else:
             return None
-    host, _ = _split_host_port(raw)
-    return host or None
+    elif raw.startswith("ha::MasterView{"):
+        view = re.fullmatch(
+            r'ha::MasterView\{\s*leader_address:\s*"([^"]+)"\s*,?\s*view_version:\s*\d+\s*\}', raw
+        )
+        if view is None:
+            return None
+        raw = view.group(1)
+    endpoint = re.fullmatch(r"(\[[\w:.%\-]+\]|[\w.-]+)(?::\d+)?", raw.strip())
+    return endpoint.group(1) if endpoint else None
 
 
-def _query_etcd_master_view(endpoint: str, key: str) -> Optional[str]:
+def _query_etcd_master_view(
+    endpoint: str, key: str, timeout_s: float = ETCD_REQUEST_TIMEOUT,
+) -> Optional[str]:
     """Read ``key`` through the etcd v3 gRPC-gateway and return the master host.
 
     Uses the HTTP gateway instead of an etcd client library so the adapter
@@ -140,7 +178,7 @@ def _query_etcd_master_view(endpoint: str, key: str) -> Optional[str]:
     response = requests.post(
         f"{endpoint}/v3/kv/range",
         json={"key": base64.b64encode(key.encode()).decode()},
-        timeout=ETCD_REQUEST_TIMEOUT,
+        timeout=timeout_s,
     )
     response.raise_for_status()
     kvs = response.json().get("kvs") or []
@@ -190,8 +228,15 @@ class MooncakeStoreConfig:
     # Provider-specific allocation overhead is deliberately not estimated here.
     max_get_batch_bytes: int = 0
     max_put_batch_bytes: int = 0
+    cluster_id: str = ""
 
     def __post_init__(self) -> None:
+        self.master_addr = _canonical_master_addr(self.master_addr)
+        self.metadata_server = self.metadata_server.strip()
+        if not isinstance(self.cluster_id, str) or (
+            self.cluster_id and not re.fullmatch(r"[\w.-]+/?", self.cluster_id)
+        ):
+            raise ValueError("Invalid Mooncake cluster_id")
         for name in ("max_get_batch_bytes", "max_put_batch_bytes"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -251,6 +296,7 @@ class MooncakeStoreConfig:
             master_metrics_port=config["master_metrics_port"],
             max_get_batch_bytes=config.get("max_get_batch_bytes", 0),
             max_put_batch_bytes=config.get("max_put_batch_bytes", 0),
+            cluster_id=config.get("cluster_id", ""),
         )
 
 
@@ -322,6 +368,7 @@ class MooncakeStoreClient:
             ) from exc
 
         cfg = self._config
+        self._effective_cluster_id = self._apply_cluster_id(cfg.cluster_id)
         protocol = "rpc_only" if self._query_only else cfg.protocol
         global_segment_size = 0 if self._query_only else cfg.global_segment_size
         local_segment_size = 0 if self._query_only else DEFAULT_LOCAL_BUFFER_SIZE
@@ -342,6 +389,8 @@ class MooncakeStoreClient:
                 f"[MooncakeStoreClient] MooncakeDistributedStore.setup() failed "
                 f"with error code: {ret_code}"
             )
+        if self._effective_cluster_id != self._cluster_id():
+            raise RuntimeError("MC_STORE_CLUSTER_ID changed during Mooncake Store setup")
         self._is_setup = True
         flexkv_logger.info(
             "[MooncakeStoreClient] Store initialised: "
@@ -358,6 +407,17 @@ class MooncakeStoreClient:
         if cluster_id.endswith("/"):
             cluster_id = cluster_id[:-1]
         return cluster_id
+
+    @classmethod
+    def _apply_cluster_id(cls, configured: str) -> str:
+        with _cluster_id_lock:
+            env = os.getenv("MC_STORE_CLUSTER_ID")
+            if configured:
+                if env and cls._cluster_id() != configured.removesuffix("/"):
+                    raise ValueError("Mooncake cluster_id conflicts with MC_STORE_CLUSTER_ID")
+                if not env:
+                    os.environ["MC_STORE_CLUSTER_ID"] = configured
+            return cls._cluster_id()
 
     def _etcd_endpoints(self) -> List[str]:
         """Return etcd base URLs when ``master_addr`` points at etcd, else [].
@@ -399,7 +459,7 @@ class MooncakeStoreClient:
 
         return endpoints if is_etcd else []
 
-    def _resolve_master_host(self) -> Optional[str]:
+    def _resolve_master_host(self, deadline: Optional[float] = None) -> Optional[str]:
         """Resolve the host exposing the master metrics endpoint.
 
         With direct addressing ``master_addr`` already is the master. In etcd
@@ -412,10 +472,14 @@ class MooncakeStoreClient:
             host, _ = _split_host_port(self._config.master_addr)
             return host or None
 
-        key = MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id())
+        cluster = getattr(self, "_effective_cluster_id", None) or self._apply_cluster_id(self._config.cluster_id)
+        key = MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=cluster)
         for endpoint in endpoints:
+            remaining = min(ETCD_REQUEST_TIMEOUT, deadline - time.monotonic()) if deadline is not None else ETCD_REQUEST_TIMEOUT
+            if remaining <= 0:
+                break
             try:
-                master_host = _query_etcd_master_view(endpoint, key)
+                master_host = _query_etcd_master_view(endpoint, key, remaining)
             except Exception as exc:  # unreachable endpoint, try the next one
                 # WARNING (not debug): a failing etcd query (endpoint down, HTTP
                 # 401 once auth is enabled, TLS error) otherwise gets swallowed
@@ -434,67 +498,54 @@ class MooncakeStoreClient:
                 return master_host
         return None
 
-    def check_server(self) -> None:
-        # Segment providers mount their own pool; only pure clients must wait for
-        # an existing segment to show up in the master metrics endpoint.
-        require_existing_segments = self._config.global_segment_size == 0
+    def check_server(self, *, deadline: Optional[float] = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + _setup_timeout(SETUP_TIMEOUT)
+        # requests bounds socket inactivity, not the total DNS/header/body time.
+        # The daemon can outlive the wait, but owns no registered memory.
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and _readiness_slots.acquire(timeout=remaining):
+            ready = Future()
 
-        start_time = time.perf_counter()
-        check_result = False
-        while time.perf_counter() - start_time < SETUP_TIMEOUT:
-            # Re-resolved every round: in HA setups the master may not have won
-            # the election yet, and the leader can change while we wait.
-            master_server_ip = self._resolve_master_host()
-            if master_server_ip is None:
-                flexkv_logger.info(
-                    "[MooncakeStoreClient] waiting for mooncake master election "
-                    "(no %s in etcd at %s), cost_time: %.2f seconds.",
-                    MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id()),
-                    self._config.master_addr,
-                    time.perf_counter() - start_time,
-                )
-                time.sleep(3)
-                continue
+            def probe():
+                try:
+                    ready.set_result(self._check_server_until(deadline))
+                except BaseException as exc:
+                    ready.set_exception(exc)
+                finally:
+                    _readiness_slots.release()
 
-            segments_url = (
-                f"http://{master_server_ip}:"
-                f"{self._config.master_metrics_port}/get_all_segments"
-            )
             try:
-                check_segments_resp = requests.get(segments_url, timeout=3)
-            except Exception:
-                flexkv_logger.info(
-                    "[MooncakeStoreClient] waiting mooncake store server started "
-                    "(%s unreachable), cost_time: %.2f seconds.",
-                    segments_url,
-                    time.perf_counter() - start_time,
-                )
-                time.sleep(3)
-                continue
+                threading.Thread(target=probe, name="flexkv-mooncake-readiness", daemon=True).start()
+            except BaseException:
+                _readiness_slots.release()
+                raise
+            if (wait((ready,), timeout=max(0, deadline - time.monotonic())).done
+                and ready.result() and time.monotonic() < deadline):
+                flexkv_logger.info("[MooncakeStoreClient] Mooncake store server started successfully.")
+                return
+        raise ValueError("[MooncakeStoreClient] Launch mooncake store server timeout")
 
-            if require_existing_segments and check_segments_resp.text == "":
-                flexkv_logger.info(
-                    "[MooncakeStoreClient] waiting mooncake store server started "
-                    "(no segment mounted yet, %s), cost_time: %.2f seconds.",
-                    segments_url,
-                    time.perf_counter() - start_time,
-                )
-                time.sleep(3)
-                continue
-
-            flexkv_logger.info(
-                "[MooncakeStoreClient] Mooncake store server started successfully."
-            )
-            check_result = True
-            break
-
-        if not check_result:
-            flexkv_logger.error(
-                "[MooncakeStoreClient] Launch mooncake store server timeout"
-            )
-            raise ValueError(
-                "[MooncakeStoreClient] Launch mooncake store server timeout"
-            )
+    def _check_server_until(self, deadline: float) -> bool:
+        pure_client = self._config.global_segment_size == 0
+        while time.monotonic() < deadline:
+            host = self._resolve_master_host(deadline)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if host:
+                url = f"http://{host}:{self._config.master_metrics_port}/get_all_segments"
+                try:
+                    response = requests.get(url, timeout=min(3.0, remaining))
+                    if (getattr(response, "status_code", 200) == 200
+                        and (not pure_client or bool((response.text or "").strip()))):
+                        return time.monotonic() < deadline
+                except Exception:
+                    pass
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(3.0, remaining))
+        return False
 
     def warm_up(self):
         flexkv_logger.info(
@@ -745,7 +796,7 @@ class MooncakeStoreClient:
                 f"Mooncake {operation} returned {actual} results for {expected} keys"
             )
 
-    def _bounded_io(self, operation, keys, pointers, sizes, limit: int) -> List[int]:
+    def _bounded_io(self, operation, keys, pointers, sizes, limit: int, deadline=None) -> List[int]:
         self._ensure_setup()
         self._validate_buffers(keys, pointers, sizes)
         # Validate before submitting any slice so an oversized block cannot
@@ -757,6 +808,8 @@ class MooncakeStoreClient:
         batch_bytes = 0
         for end, size in enumerate(sizes):
             if limit and batch_bytes + size > limit:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Mooncake PUT deadline expired between SDK batches")
                 batch = operation(keys[start:end], pointers[start:end], sizes[start:end])
                 self._check_result_count(batch, end - start, operation.__name__)
                 results.extend(batch)
@@ -764,18 +817,20 @@ class MooncakeStoreClient:
                 batch_bytes = 0
             batch_bytes += size
         if start < len(keys):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Mooncake PUT deadline expired before SDK batch")
             batch = operation(keys[start:], pointers[start:], sizes[start:])
             self._check_result_count(batch, len(keys) - start, operation.__name__)
             results.extend(batch)
         return results
 
     def zero_copy_put_impl(
-        self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int]
+        self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int], *, deadline=None
     ) -> List[int]:
         """Write byte-bounded batches, preserving the SDK's per-key statuses."""
         return self._bounded_io(
             self._store.batch_put_from, keys_strs, buffer_ptrs, buffer_sizes,
-            self._config.max_put_batch_bytes,
+            self._config.max_put_batch_bytes, deadline,
         )
 
     def zero_copy_get_impl(
@@ -813,43 +868,304 @@ class MooncakeStoreClient:
         self._store.remove_all()
 
 
-class DecodeL3Store(MooncakeStoreClient):
-    """A pure data client shared by the Decode reader and writer in one worker.
+class StoreRpcLane:
+    """One daemon RPC, no queued backlog. Deadline bounds the wait, not the SDK."""
 
-    These synchronous methods are for bounded SDK workers, never the scheduler.
-    An owner holding an unconfirmed transfer must keep both this client and its
-    registered buffers alive; close is only valid after all owners have drained.
+    def __init__(self, name):
+        self._name = name
+        self._condition = threading.Condition()
+        self._running = self._job = self._thread = None
+
+    def submit(self, deadline, operation, *args, finish=None) -> Future:
+        with self._condition:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{self._name} deadline expired before submission")
+            if self._running is not None and not self._running.done():
+                raise TimeoutError(f"{self._name} already has an outstanding call")
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+                try:
+                    self._thread.start()
+                except BaseException:
+                    self._thread = None
+                    raise
+            result = Future()
+            result.set_running_or_notify_cancel()
+            self._running = result
+            self._job = (result, operation, args, deadline, finish)
+            self._condition.notify()
+            return result
+
+    def _run(self):
+        while True:
+            with self._condition:
+                if not self._condition.wait_for(lambda: self._job is not None, timeout=1.0):
+                    self._thread = self._running = None
+                    return
+                result, operation, args, deadline, finish = self._job
+                self._job = None
+            self._invoke(result, operation, args, deadline, finish)
+            del result, operation, args, finish
+
+    @staticmethod
+    def _invoke(result, operation, args, deadline=None, finish=None):
+        try:
+            try:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Mooncake RPC expired before SDK dispatch")
+                value = operation(*args)
+            finally:
+                if finish is not None:
+                    finish()
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(value)
+
+    @classmethod
+    def start(cls, name, operation, *args) -> Future:
+        result = Future()
+        result.set_running_or_notify_cancel()
+        threading.Thread(target=cls._invoke, args=(result, operation, args), name=name, daemon=True).start()
+        return result
+
+    @staticmethod
+    def wait(future, deadline):
+        if not wait((future,), timeout=max(0, deadline - time.monotonic())).done:
+            raise TimeoutError("Mooncake RPC deadline expired")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Mooncake RPC result arrived past its deadline")
+        return future.result()
+
+
+@dataclass
+class _DecodeRegistration:
+    tensor: torch.Tensor
+    end: int
+    users: int = 0
+    changing: bool = True
+    usable: bool = False
+
+
+_decode_owner_lock = threading.Lock()
+_decode_owners = {}
+
+
+def _reset_decode_locks_after_fork():
+    # A lease from the parent is rejected by PID. Keep its references intact
+    # in the child rather than invoking an inherited native destructor.
+    global _decode_owner_lock, _cluster_id_lock, _readiness_slots
+    _decode_owner_lock = threading.Lock()
+    _cluster_id_lock = threading.Lock()
+    _readiness_slots = threading.BoundedSemaphore(8)
+
+
+os.register_at_fork(after_in_child=_reset_decode_locks_after_fork)
+
+
+class _DecodeOwner:
+    def __init__(self, config, key):
+        self.client = MooncakeStoreClient(config, defer_setup=True)
+        self.client.shutdown_get_workers()  # Reader owns native GET concurrency.
+        self.lock = threading.Lock()
+        self.key = key
+        self.refs = 0
+        # Keep the tensor even if startup fails after SDK registration and the
+        # scheduler loses its lease or the consumer constructor never returns.
+        self.registrations = {}
+        self.startup = self.shutdown = None
+        self.deadline = None
+        self.lanes = {kind: StoreRpcLane(f"decode-l3-{kind}") for kind in ("prompt-probe", "put-dedup", "put")}
+
+    def ready(self):
+        with self.lock:
+            if self.startup is None:
+                self.deadline = time.monotonic() + _setup_timeout(_DECODE_SETUP_TIMEOUT)
+                self.startup = StoreRpcLane.start("decode-l3-setup", self._setup)
+            future, deadline = self.startup, self.deadline
+        # A completed successful setup remains usable after the original deadline.
+        if future.done():
+            future.result()
+        else:
+            StoreRpcLane.wait(future, deadline)
+
+    def _setup(self):
+        client = self.client
+        if client._config.global_segment_size == 0:
+            client.check_server(deadline=self.deadline)
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("Decode L3 Store setup deadline expired")
+        client.setup()
+        if client._config.global_segment_size != 0:
+            client.check_server(deadline=self.deadline)
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("Decode L3 Store setup deadline expired")
+
+    def finish_close(self):
+        # This lock order is shared by acquisition and closing; nothing performs
+        # native I/O under either lock. A closing owner cannot be replaced early.
+        with _decode_owner_lock, self.lock:
+            if self.shutdown is None:
+                self.shutdown = StoreRpcLane.start("decode-l3-close", self._drain_startup_and_close)
+            future = self.shutdown
+        if not wait((future,), timeout=0.05).done:
+            return False
+        try:
+            future.result()
+        except Exception:
+            return False
+        return True
+
+    def _drain_startup_and_close(self):
+        if self.startup is not None:
+            with suppress(BaseException):
+                self.startup.result()
+        self._close_native()
+        with _decode_owner_lock:
+            if _decode_owners.get(self.key) is self:
+                del _decode_owners[self.key]
+
+    def _close_native(self):
+        # Even partially initialized SDK objects may own resources.
+        store = self.client._store
+        if store is not None:
+            result = store.close()
+            if result is False or (type(result) is int and result != 0):
+                raise RuntimeError(f"Mooncake Store close was not confirmed: {result}")
+            self.client._store = None
+            self.client._is_setup = False
+
+
+class DecodeL3Store:
+    """One scheduler lease on a process-local, compatible native data client.
+
+    SDK data methods are synchronous, including error returns. Any caller
+    imposing a deadline must retain the original running operation and arena.
     """
 
     _GET_MISS_CODES = frozenset({-703, -704, -707, -710, -712, -713, -1100})
+    _PROBE_STATUS = {1: "hit", 0: "miss"}
 
     def __init__(self, config):
-        super().__init__(config, defer_setup=True)
-        # Decode supplies its own bounded GET workers; no nested executor.
-        self.shutdown_get_workers()
-        self._setup_lock = threading.Lock()
-        self._setup_error = None
+        self._pid = os.getpid()
+        with _decode_owner_lock:
+            cluster = MooncakeStoreClient._apply_cluster_id(config.cluster_id)
+            config = replace(config, cluster_id=cluster)
+            key = (self._pid, *astuple(config))
+            owner = _decode_owners.get(key)
+            if owner is None:
+                # Another native watcher for this etcd cluster in the same
+                # process is unsafe, even if the caller has different options.
+                if config.master_addr.startswith("etcd://") and any(
+                    k[0] == self._pid and existing.client._config.master_addr.startswith("etcd://")
+                    and existing.client._config.cluster_id == cluster
+                    for k, existing in _decode_owners.items()
+                ):
+                    raise RuntimeError("Incompatible Decode L3 Store already owns this etcd cluster")
+                owner = _decode_owners[key] = _DecodeOwner(config, key)
+            elif owner.refs == 0:
+                raise RuntimeError("Decode L3 Store owner is still closing")
+            owner.refs += 1
+        self._owner = owner
+        self._registrations = {}
+        self._active = 0
+        self._closing = self._released = False
+        self._last_lease = False
 
     @classmethod
     def from_config(cls, cache_config=None):
-        return cls(MooncakeStoreConfig.from_file(cache_config, override_global_segment_size=0))
+        # Existing P configurations may describe a segment contributed by P.
+        # Decode is a pure client unless explicitly given its own segment size.
+        raw = os.getenv("FLEXKV_DECODE_L3_STORE_SEGMENT_GIB", "0")
+        segment_gib = int(raw)
+        if segment_gib < 0:
+            raise ValueError("FLEXKV_DECODE_L3_STORE_SEGMENT_GIB must be nonnegative")
+        return cls(MooncakeStoreConfig.from_file(cache_config, override_global_segment_size=segment_gib << 30))
+
+    def _check_pid(self):
+        if os.getpid() != self._pid:
+            raise RuntimeError("Decode L3 Store lease cannot cross a process boundary")
 
     def _ensure_setup(self):
-        if self._is_setup:
-            return
-        with self._setup_lock:
-            if self._is_setup:
-                return
-            if self._setup_error is not None:
-                raise RuntimeError("Decode L3 Store setup failed") from self._setup_error
+        self._owner.ready()
+
+    @contextmanager
+    def _use(self, pointers=(), sizes=()):
+        self._check_pid()
+        owner = self._owner
+        with owner.lock:
+            if self._closing:
+                raise RuntimeError("Decode L3 Store lease is closing")
+            borrowed = {}
+            for pointer, size in zip(pointers, sizes, strict=True):
+                ptr = int(pointer)
+                for begin, registration in self._registrations.items():
+                    if registration.usable and begin <= ptr and ptr + int(size) <= registration.end:
+                        borrowed[begin] = registration
+                        break
+                else:
+                    raise ValueError("Decode L3 buffer is outside a registered, usable arena")
+            for registration in borrowed.values():
+                registration.users += 1
+            self._active += 1
+        try:
+            self._ensure_setup()
+            yield owner.client
+        finally:
+            with owner.lock:
+                for registration in borrowed.values():
+                    registration.users -= 1
+                self._active -= 1
+
+    def register_buffer(self, tensor):
+        self._check_pid()
+        start, end = tensor.data_ptr(), tensor.data_ptr() + tensor.nbytes
+        if not start or end <= start or not tensor.is_contiguous():
+            raise ValueError("Expected a nonempty contiguous Decode L3 registration")
+        with self._use() as client:
+            with self._owner.lock:
+                if self._closing or any(
+                    begin < end and start < registered.end
+                    for (_, begin), registered in self._owner.registrations.items()
+                ):
+                    raise RuntimeError("Cannot register an overlapping Decode L3 arena or a closing lease")
+                item = self._registrations[start] = _DecodeRegistration(tensor, end)
+                self._owner.registrations[(self, start)] = item
             try:
-                self.setup()
-            except Exception as exc:
-                self._setup_error = exc
+                client.register_buffer(tensor)
+            except BaseException:
+                # A thrown native call might have registered before failing.
+                # Keep the original tensor and require explicit unregister.
+                with self._owner.lock:
+                    item.changing = False
                 raise
+            with self._owner.lock:
+                item.changing = False
+                item.usable = True
+
+    def unregister_buffer(self, tensor):
+        self._check_pid()
+        start = tensor.data_ptr()
+        owner = self._owner
+        with owner.lock:
+            item = self._registrations.get(start)
+            if item is None or item.changing or item.users:
+                raise RuntimeError("Decode L3 arena is unknown or still in use")
+            item.changing = True
+            item.usable = False
+        try:
+            owner.client.unregister_buffer(tensor)
+        except BaseException:
+            with owner.lock:
+                item.changing = False
+            raise
+        with owner.lock:
+            del self._registrations[start]
+            del owner.registrations[(self, start)]
 
     def get_objects(self, keys, pointers, sizes):
-        codes = self.zero_copy_get_impl(keys, pointers, sizes)
+        with self._use(pointers, sizes) as client:
+            codes = client.zero_copy_get_impl(keys, pointers, sizes)
         result = []
         for code, size in zip(codes, sizes, strict=True):
             if not isinstance(code, (int, np.integer)) or isinstance(code, bool):
@@ -866,19 +1182,63 @@ class DecodeL3Store(MooncakeStoreClient):
         return result
 
     def probe_objects(self, keys):
+        with self._use() as client:
+            codes = client.batch_exists_impl(keys)
         return [
-            "hit" if code == 1 else "miss" if code == 0 else "error"
-            for code in self.batch_exists_impl(keys)
+            self._PROBE_STATUS.get(code, "error")
+            if isinstance(code, (int, np.integer)) and not isinstance(code, bool) else "error"
+            for code in codes
         ]
 
-    def put_objects(self, keys, pointers, sizes):
-        return [code == 0 for code in self.zero_copy_put_impl(keys, pointers, sizes)]
+    def submit_probe(self, kind, keys, deadline) -> Future:
+        if kind not in ("prompt-probe", "put-dedup"):
+            raise ValueError(f"Unknown Decode metadata lane: {kind}")
+        return self._submit(kind, deadline, self.probe_objects, tuple(keys))
 
-    def close(self):
-        self.shutdown_get_workers()
-        if self._is_setup:
-            self._store.close()
-            self._is_setup = False
+    def _submit(self, kind, deadline, operation, *args):
+        self._check_pid()
+        with self._owner.lock:
+            if self._closing:
+                raise RuntimeError("Decode L3 Store lease is closing")
+            self._active += 1
+        try:
+            return self._owner.lanes[kind].submit(deadline, operation, *args, finish=self._complete)
+        except BaseException:
+            self._complete()
+            raise
+
+    def _complete(self):
+        with self._owner.lock:
+            self._active -= 1
+
+    def submit_put(self, keys, pointers, sizes, deadline) -> Future:
+        # Keep lists for the existing SDK batching contract and freeze caller
+        # mutations by copying the arguments before handing off to the daemon.
+        return self._submit("put", deadline, self._put_objects, list(keys), list(pointers), list(sizes), deadline)
+
+    def put_objects(self, keys, pointers, sizes):
+        return self._put_objects(keys, pointers, sizes, None)
+
+    def _put_objects(self, keys, pointers, sizes, deadline):
+        with self._use(pointers, sizes) as client:
+            codes = client.zero_copy_put_impl(keys, pointers, sizes, deadline=deadline)
+        return [
+            isinstance(code, (int, np.integer)) and not isinstance(code, bool) and int(code) == 0
+            for code in codes
+        ]
+
+    def close(self) -> bool:
+        self._check_pid()
+        owner = self._owner
+        with _decode_owner_lock, owner.lock:
+            self._closing = True
+            if self._active or self._registrations:
+                return False
+            if not self._released:
+                self._released = True
+                owner.refs -= 1
+                self._last_lease = owner.refs == 0
+        return not self._last_lease or owner.finish_close()
 
 
 # ---------------------------------------------------------------------------

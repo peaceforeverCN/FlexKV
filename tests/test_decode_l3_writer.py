@@ -1,5 +1,6 @@
 import ctypes
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -283,6 +284,196 @@ def test_budget_and_stalled_put_do_not_reuse_slots_or_restart_worker(writer_fact
     writer._thread.join(2)
     assert writer.close() is True
     assert store.arena is None and len(store.puts) == 4
+
+
+def _wait_for(predicate, timeout=1):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        threading.Event().wait(0.002)
+    assert predicate()
+
+
+def test_timed_out_put_quarantines_only_touched_capture_and_has_no_late_state(writer_factory):
+    writer, layout, store = writer_factory(
+        host_slots=2, put_timeout_s=0.03, cooldown_s=0.03, close_timeout_s=0.02, batch_pages=1,
+    )
+    store.release_put.clear()
+    stuck, queued = _req(), _req(first=30)
+    writer.begin_step()
+    _capture(writer, stuck)
+    _capture(writer, queued)
+    writer.finish_step()
+    assert store.entered_put.wait(1)
+    _wait_for(lambda: writer.snapshot()["quarantined_slots"] == 1 and writer.snapshot()["slots_used"] == 1)
+    assert stuck._decode_l3_write_prefix.broken and queued._decode_l3_write_prefix.broken
+    writer.begin_step()
+    _capture(writer, _req(first=40))
+    writer.finish_step()
+    assert writer.snapshot()["captured_pages"] == 2
+    assert writer.snapshot()["put_timeouts"] == writer.snapshot()["breaker_trips"] == 1
+    assert not writer.close() and store.arena is not None
+    store.release_put.set()
+    writer._thread.join(1)
+    assert writer.close()
+    assert len(store.puts) == 1 and all(key.startswith("full-") for key in store.data)
+
+
+def test_late_put_drains_then_new_chain_recovers_without_retry(writer_factory):
+    writer, layout, store = writer_factory(host_slots=1, put_timeout_s=0.06, cooldown_s=0.02)
+    old, new = _req(), _req(first=30)
+    store.release_put.clear()
+    writer.begin_step()
+    _capture(writer, old)
+    writer.finish_step()
+    assert store.entered_put.wait(1)
+    _wait_for(lambda: writer.snapshot()["put_timeouts"] == 1)
+    _wait_for(lambda: time.monotonic() >= writer._recovery_at)
+    writer.begin_step()
+    _capture(writer, new)
+    writer.finish_step()
+    assert writer.snapshot()["captured_pages"] == 1
+    store.release_put.set()
+    _wait_for(lambda: writer.snapshot()["slots_used"] == 0)
+    writer.begin_step()
+    _capture(writer, new)
+    writer.finish_step()
+    _wait_for(lambda: not writer.snapshot()["breaker_open"])
+    writer.begin_step()
+    _capture(writer, old, end=8)
+    writer.finish_step()
+    assert writer.close()
+    assert store.puts == [
+        layout.keys(old.output_ids[:4], "full"),
+        layout.keys(new.output_ids[:4], "full"),
+        layout.keys(new.output_ids[:4], "state"),
+    ]
+
+
+def test_stalled_prompt_probe_releases_slots_without_cold_backfill(writer_factory, monkeypatch):
+    writer, layout, store = writer_factory(host_slots=1, probe_timeout_s=0.03, cooldown_s=0.03)
+    gate, entered = threading.Event(), threading.Event()
+    original = store.probe_objects
+
+    def blocked(keys):
+        if threading.current_thread().name == "decode-l3-prompt-probe":
+            entered.set()
+            assert gate.wait(2)
+        return original(keys)
+
+    monkeypatch.setattr(store, "probe_objects", blocked)
+    try:
+        req = _req(prompt=(1, 2, 3, 4))
+        writer.begin_step()
+        _capture(writer, req, end=8)
+        writer.finish_step()
+        assert entered.wait(1)
+        _wait_for(lambda: writer.snapshot()["probe_timeouts"] == 1 and writer.snapshot()["slots_used"] == 0)
+        assert writer.snapshot()["quarantined_slots"] == 0
+        writer.begin_step()
+        _capture(writer, _req(first=30))
+        writer.finish_step()
+        assert writer.snapshot()["captured_pages"] == 1
+        assert req._decode_l3_write_prefix.broken and store.puts == []
+    finally:
+        gate.set()
+
+
+def test_rapid_dedup_failure_cools_down_before_capture_then_recovers(writer_factory):
+    writer, layout, store = writer_factory(failure_threshold=1, cooldown_s=0.06)
+    failed, healthy = _req(), _req(first=30)
+    store.probe_errors.update(layout.keys(failed.output_ids[:4], "full"))
+    writer.begin_step()
+    _capture(writer, failed)
+    writer.finish_step()
+    _wait_for(lambda: writer.snapshot()["breaker_open"] and writer.snapshot()["slots_used"] == 0)
+    writer.begin_step()
+    _capture(writer, healthy)
+    writer.finish_step()
+    assert writer.snapshot()["captured_pages"] == 1
+    assert writer.snapshot()["breaker_drops"] == 1
+    _wait_for(lambda: time.monotonic() >= writer._recovery_at)
+    writer.begin_step()
+    _capture(writer, healthy)
+    _capture(writer, _req(first=40))  # a single half-open capture
+    writer.finish_step()
+    _wait_for(lambda: not writer.snapshot()["breaker_open"])
+    writer.begin_step()
+    _capture(writer, failed, end=8)
+    writer.finish_step()
+    assert writer.close()
+    assert store.puts == [[layout.keys(healthy.output_ids[:4], pool)[0]] for pool in ("full", "state")]
+    assert writer.snapshot()["captured_pages"] == 2
+
+
+def test_snapshot_distinguishes_existing_and_new_objects(writer_factory):
+    writer, layout, store = writer_factory()
+    old, new = _req(), _req(first=30)
+    for pool in ("full", "state"):
+        store.data[layout.keys(old.output_ids[:4], pool)[0]] = b"existing"
+    writer.begin_step()
+    _capture(writer, old)
+    _capture(writer, new)
+    writer.finish_step()
+    assert writer.close()
+    stats = writer.snapshot()
+    assert stats["published_objects"] == 4 and stats["put_objects"] == 2
+    assert stats["full_existing"] == stats["state_existing"] == 1
+    assert stats["full_put_success"] == stats["state_put_success"] == 1
+    assert stats["d2h_ns"] > 0 and stats["put_ns"] > 0
+
+
+def test_translation_failure_releases_safe_slot_within_same_step(writer_factory):
+    writer, layout, store = writer_factory(host_slots=1, pages_per_step=1)
+    failed, healthy = _req(), _req(first=30)
+
+    def translate(*args):
+        raise ValueError("bad physical page mapping")
+
+    writer.begin_step()
+    _capture(writer, failed, pages=translate)
+    assert writer.snapshot()["slots_used"] == 0
+    assert failed._decode_l3_write_prefix.broken
+    _capture(writer, healthy)
+    writer.finish_step()
+    assert writer.close()
+    assert store.puts == [[layout.keys(healthy.output_ids[:4], pool)[0]] for pool in ("full", "state")]
+
+
+def test_missing_intermediate_state_does_not_skip_full_or_invent_state(writer_factory):
+    writer, layout, store = writer_factory()
+    req = _req()
+    writer.begin_step()
+    _capture(writer, req, state=None)
+    writer.finish_step()
+    writer.begin_step()
+    _capture(writer, req, end=8)
+    writer.finish_step()
+    assert writer.close()
+    full = layout.keys(req.output_ids[:8], "full")
+    state = layout.keys(req.output_ids[:8], "state")
+    assert store.puts == [[full[0]], [full[1]], [state[1]]]
+    assert state[0] not in store.data
+
+
+def test_concurrent_close_cannot_unregister_during_capture(writer_factory):
+    writer, layout, store = writer_factory(close_timeout_s=0.03)
+    entered, release = threading.Event(), threading.Event()
+
+    def mapping(*args):
+        entered.set()
+        assert release.wait(2)
+        return (1,)
+
+    writer.begin_step()
+    thread = threading.Thread(target=_capture, args=(writer, _req()), kwargs={"pages": mapping})
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert writer.close() is False and store.arena is not None
+    finally:
+        release.set()
+        thread.join(1)
+    assert writer.close() is True and store.arena is None
 
 
 def test_invalid_state_does_not_publish_full_after_partial_capture(writer_factory, monkeypatch):

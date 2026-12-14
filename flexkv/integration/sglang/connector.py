@@ -6093,6 +6093,14 @@ class FlexKVConnector:
         self._mamba_registration = dict(mamba_layer_groups=specs, mamba_gpu_layouts=layouts,
                                         mamba_handles_per_group=handles)
 
+    def acquire_decode_l3_store(self):
+        """Acquire a caller-owned Decode lease using the resolved Store config."""
+        from flexkv.external.mooncake_store_utils import DecodeL3Store
+
+        if getattr(self, "_shutdown_done", False):
+            raise RuntimeError("Cannot acquire a Decode L3 Store from a closed connector")
+        return DecodeL3Store.from_config(self.cache_config)
+
     def export_decode_l3_layout(self, *, identity):
         """Describe the P Mooncake objects without opening another cache or Store."""
         from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout

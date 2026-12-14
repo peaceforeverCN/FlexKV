@@ -1,20 +1,24 @@
 """SDK contract tests; no Mooncake server or device transfer is started."""
 
-from types import SimpleNamespace
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
+import torch
 
+from flexkv.external import mooncake_store_utils as mc
 from flexkv.external.mooncake_store_utils import (
     DecodeL3Store,
     MooncakeStoreClient,
     MooncakeStoreConfig,
+    StoreRpcLane,
 )
 
 pytestmark = pytest.mark.unit
 
 
-def client(get_results=None, put_results=None, limit=8, exists=None, *, cls=MooncakeStoreClient):
+def client(get_results=None, put_results=None, limit=8, exists=None):
     calls = []
 
     def batch_get_into(keys, pointers, sizes):
@@ -25,7 +29,7 @@ def client(get_results=None, put_results=None, limit=8, exists=None, *, cls=Moon
         calls.append(("put", list(keys), list(pointers), list(sizes)))
         return [put_results[k] for k in keys] if put_results is not None else [0] * len(keys)
 
-    c = cls.__new__(cls)
+    c = MooncakeStoreClient.__new__(MooncakeStoreClient)
     c._is_setup = True
     c._get_lock = threading.Lock()
     c._get_closed = False
@@ -101,39 +105,239 @@ def test_invalid_budget_rejected(limit):
         MooncakeStoreConfig(max_get_batch_bytes=limit)
 
 
-def test_decode_store_classifies_each_object_without_retry():
-    c, calls = client(
-        get_results={"hit": 4, "miss": -704, "short": 3, "fault": -1},
-        cls=DecodeL3Store,
-    )
-    assert c.get_objects(["hit", "miss", "short", "fault"], [8, 16, 24, 32], [4] * 4) == [
-        "hit", "miss", "short", "error"
-    ]
-    assert [call[1] for call in calls] == [["hit", "miss"], ["short", "fault"]]
+@pytest.fixture
+def decode_sdk(monkeypatch):
+    legacy, calls = client()
+    sdk = legacy._store
+    sdk.register_buffer = lambda ptr, size: 0
+    sdk.unregister_buffer = lambda ptr: 0
+    closed, setup = [], []
+    sdk.close = lambda: closed.append(True)
 
-
-def test_decode_store_keeps_metadata_probe_out_of_put():
-    c, calls = client(put_results={"a": 0, "b": -1}, cls=DecodeL3Store)
-    c._store.batch_is_exist = lambda keys: [1, 0, -1]
-    assert c.probe_objects(["a", "b", "c"]) == ["hit", "miss", "error"]
-    c._store.batch_is_exist = None
-    assert c.put_objects(["a", "b"], [8, 16], [4, 4]) == [True, False]
-    assert len(calls) == 1
-
-
-def test_decode_store_defers_shared_setup_until_first_io(monkeypatch):
-    calls = []
-
-    def setup(store):
-        calls.append(threading.current_thread())
+    def fake_setup(store):
+        setup.append(threading.current_thread())
+        store._store = sdk
         store._is_setup = True
 
-    monkeypatch.setattr(DecodeL3Store, "setup", setup)
-    c = DecodeL3Store(MooncakeStoreConfig(global_segment_size=0))
+    monkeypatch.setattr(MooncakeStoreClient, "setup", fake_setup)
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda store, deadline: None)
+    monkeypatch.delenv("MC_STORE_CLUSTER_ID", raising=False)
+    cfg = MooncakeStoreConfig(global_segment_size=0, max_get_batch_bytes=8, max_put_batch_bytes=8)
+    return cfg, sdk, calls, setup, closed
+
+
+def test_decode_store_classifies_each_object_without_retry(decode_sdk):
+    cfg, sdk, calls, _, _ = decode_sdk
+    result = {"hit": 4, "miss": -704, "short": 3, "fault": -1}
+
+    def get(keys, pointers, sizes):
+        calls.append(list(keys))
+        return [result[key] for key in keys]
+
+    sdk.batch_get_into = get
+    c = DecodeL3Store(cfg)
+    host = torch.empty(16, dtype=torch.uint8)
+    c.register_buffer(host)
+    assert c.get_objects(list(result), [host.data_ptr() + i for i in range(0, 16, 4)], [4] * 4) == [
+        "hit", "miss", "short", "error"
+    ]
+    assert calls == [["hit", "miss"], ["short", "fault"]]
+    c.unregister_buffer(host)
+    assert c.close()
+
+
+def test_decode_store_keeps_metadata_probe_out_of_put(decode_sdk):
+    cfg, sdk, _, _, _ = decode_sdk
+    c = DecodeL3Store(cfg)
+    sdk.batch_is_exist = lambda keys: [1, 0, -1]
+    assert c.probe_objects(["a", "b", "c"]) == ["hit", "miss", "error"]
+    sdk.batch_is_exist = None
+    sdk.batch_put_from = lambda keys, ptrs, sizes: [0, -1]
+    host = torch.empty(8, dtype=torch.uint8)
+    c.register_buffer(host)
+    assert c.put_objects(["a", "b"], [host.data_ptr(), host.data_ptr() + 4], [4, 4]) == [True, False]
+    c.unregister_buffer(host)
+    assert c.close()
+
+
+def test_decode_store_shares_setup_and_closes_only_last_lease(decode_sdk):
+    cfg, _, _, calls, closed = decode_sdk
+    a = DecodeL3Store(cfg)
+    b = DecodeL3Store(cfg)
     assert not calls
-    workers = [threading.Thread(target=c._ensure_setup) for _ in range(8)]
-    for thread in workers:
-        thread.start()
-    for thread in workers:
-        thread.join()
-    assert len(calls) == 1 and calls[0] in workers
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor() as pool:
+        assert list(pool.map(lambda store: store.probe_objects(["k"]), [a, b] * 4)) == [["miss"]] * 8
+    assert len(calls) == 1
+    assert a.close() and a.close() and not closed
+    with pytest.raises(RuntimeError, match="closing"):
+        a.probe_objects(["k"])
+    assert b.probe_objects(["k"]) == ["miss"]
+    assert b.close() and b.close() and closed == [True]
+
+
+def test_decode_store_close_cannot_unbind_accepted_get(decode_sdk):
+    cfg, sdk, _, _, closed = decode_sdk
+    store = DecodeL3Store(cfg)
+    host = torch.empty(4, dtype=torch.uint8)
+    store.register_buffer(host)
+    entered, release = threading.Event(), threading.Event()
+
+    def get(keys, ptrs, sizes):
+        entered.set()
+        assert release.wait(2)
+        return [4]
+
+    sdk.batch_get_into = get
+    results = []
+    thread = threading.Thread(target=lambda: results.extend(store.get_objects(["key"], [host.data_ptr()], [4])))
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert not store.close() and not closed
+        with pytest.raises(RuntimeError, match="still in use"):
+            store.unregister_buffer(host)
+        with pytest.raises(RuntimeError, match="closing"):
+            store.get_objects(["key"], [host.data_ptr()], [4])
+    finally:
+        release.set()
+        thread.join(2)
+    assert results == ["hit"]
+    store.unregister_buffer(host)
+    assert store.close() and closed == [True]
+
+
+def test_decode_store_concurrent_native_close_is_bounded_and_single_call(decode_sdk):
+    cfg, sdk, _, _, closed = decode_sdk
+    entered, release = threading.Event(), threading.Event()
+
+    def close():
+        closed.append(True)
+        entered.set()
+        assert release.wait(2)
+
+    sdk.close = close
+    store = DecodeL3Store(cfg)
+    assert store.probe_objects(["key"]) == ["miss"]
+    try:
+        assert not store.close() and entered.is_set()
+        assert not store.close() and closed == [True]
+        with pytest.raises(RuntimeError, match="still closing"):
+            DecodeL3Store(cfg)
+    finally:
+        release.set()
+    assert store.close() and closed == [True]
+
+
+def test_metadata_lanes_are_independent_and_single_flight(decode_sdk):
+    cfg, sdk, _, _, _ = decode_sdk
+    store = DecodeL3Store(cfg)
+    entered, release = threading.Event(), threading.Event()
+
+    def probe(keys):
+        if keys == ("prompt",):
+            entered.set()
+            assert release.wait(2)
+        return [1]
+
+    sdk.batch_is_exist = probe
+    try:
+        deadline = time.monotonic() + 0.05
+        blocked = store.submit_probe("prompt-probe", ["prompt"], deadline)
+        assert entered.wait(1)
+        with pytest.raises(TimeoutError):
+            StoreRpcLane.wait(blocked, deadline)
+        assert not blocked.done() and not blocked.cancel()
+        deadline = time.monotonic() + 1
+        with pytest.raises(TimeoutError, match="outstanding"):
+            store.submit_probe("prompt-probe", ["other"], deadline)
+        healthy = store.submit_probe("put-dedup", ["write"], deadline)
+        assert StoreRpcLane.wait(healthy, deadline) == ["hit"]
+        assert not store.close()
+    finally:
+        release.set()
+    assert blocked.result(1) == ["hit"]
+    assert store.close()
+
+
+def test_timed_out_split_put_does_not_issue_next_native_batch(decode_sdk):
+    cfg, sdk, calls, _, _ = decode_sdk
+    first, second = DecodeL3Store(cfg), DecodeL3Store(cfg)
+    host = torch.empty(10, dtype=torch.uint8)
+    first.register_buffer(host)
+    entered, release = threading.Event(), threading.Event()
+
+    def put(keys, ptrs, sizes):
+        calls.append(list(keys))
+        entered.set()
+        assert release.wait(2)
+        return [0]
+
+    sdk.batch_put_from = put
+    deadline = time.monotonic() + 0.05
+    try:
+        future = first.submit_put(["a", "b"], [host.data_ptr(), host.data_ptr() + 5], [5, 5], deadline)
+        assert entered.wait(1)
+        with pytest.raises(TimeoutError):
+            StoreRpcLane.wait(future, deadline)
+        with pytest.raises(TimeoutError, match="outstanding"):
+            second.submit_put(["c"], [host.data_ptr()], [5], time.monotonic() + 1)
+        with pytest.raises(RuntimeError, match="still in use"):
+            first.unregister_buffer(host)
+    finally:
+        release.set()
+    with pytest.raises(TimeoutError):
+        future.result(1)
+    assert calls == [["a"]]
+    first.unregister_buffer(host)
+    assert first.close() and second.close()
+
+
+def test_decode_setup_deadline_is_shared_and_late_native_setup_is_not_reused(decode_sdk, monkeypatch):
+    cfg, sdk, _, _, closed = decode_sdk
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setenv("FLEXKV_MOONCAKE_SETUP_TIMEOUT_S", "0.05")
+
+    def setup(client):
+        client._store = sdk
+        entered.set()
+        assert release.wait(2)
+        client._is_setup = True
+
+    monkeypatch.setattr(MooncakeStoreClient, "setup", setup)
+    a, b = DecodeL3Store(cfg), DecodeL3Store(cfg)
+    try:
+        with pytest.raises(TimeoutError):
+            a.probe_objects(["a"])
+        assert entered.is_set()
+        with pytest.raises(TimeoutError):
+            b.probe_objects(["b"])
+        assert a.close() and not b.close() and not closed
+        with pytest.raises(RuntimeError, match="still closing"):
+            DecodeL3Store(cfg)
+    finally:
+        release.set()
+    with pytest.raises(TimeoutError):
+        b._owner.startup.result(1)
+    assert b.close() and closed == [True]
+
+
+def test_absolute_readiness_deadline_bounds_slow_http_body(monkeypatch):
+    store = MooncakeStoreClient(MooncakeStoreConfig(master_addr="host:15152"), defer_setup=True)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_get(url, *, timeout):
+        assert 0 < timeout <= 0.05
+        entered.set()
+        assert release.wait(2)
+        return SimpleNamespace(status_code=200, text="segment")
+
+    monkeypatch.setattr(mc.requests, "get", slow_get)
+    before = time.monotonic()
+    try:
+        with pytest.raises(ValueError, match="timeout"):
+            store.check_server(deadline=before + 0.05)
+        assert entered.is_set() and time.monotonic() - before < 0.5
+    finally:
+        release.set()

@@ -545,8 +545,24 @@ class _BoundLayout:
         else:
             dev.copy_(host, non_blocking=non_blocking)
 
+    def matches_pd_buffers(self, full_buffers, index_buffers):
+        """Compare actual Mooncake registrations, ignoring non-allocating layers."""
+        for kind, registration in (("full", full_buffers), ("index", index_buffers)):
+            pointers, totals, widths = registration
+            pd_rows = [(ptr, size, width) for ptr, size, width in
+                       zip(pointers, totals, widths, strict=True) if width]
+            bound_rows = [(rows.data_ptr(), rows.nbytes, member.size)
+                          for member, rows in self._full if member.kind == kind]
+            if sorted(pd_rows) != sorted(bound_rows):
+                return False
+        return True
+
+    def validate_full_pages(self, page_ids):
+        """Prove page addressability across every bound FULL and Index-K row."""
+        return self._pages(page_ids, min(len(rows) for _, rows in self._full))
+
     def _copy_full(self, page_ids, host, gather, non_blocking):
-        pages = self._pages(page_ids, min(len(rows) for _, rows in self._full))
+        pages = self.validate_full_pages(page_ids)
         self._host(host, (len(pages), self.layout.full_size))
         copy_2d = (_cuda_copy_2d() if pages and self.device.type == "cuda" and non_blocking else None)
         if copy_2d is not None:

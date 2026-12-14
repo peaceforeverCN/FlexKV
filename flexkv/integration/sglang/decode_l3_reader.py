@@ -54,8 +54,15 @@ class PullSettings:
     pd_rdma_bw_mbps: float = 5000.0
     min_net_gain_ms: float = 0.25
     max_decode_load: float = 0.90
+    max_wedged_slots: int = 2  # Full-size backups; recovery reserves at most one small wave separately.
+    max_wedged_workers: int | None = None  # Defaults to max_wedged_slots.
 
     def __post_init__(self):
+        if type(self.max_wedged_slots) is not int or self.max_wedged_slots < 0:
+            raise ValueError("max_wedged_slots must be a nonnegative integer")
+        workers = self.max_wedged_workers
+        if workers is not None and (type(workers) is not int or workers < 0):
+            raise ValueError("max_wedged_workers must be None or a nonnegative integer")
         for name in (
             "wave_pages",
             "get_wave_pages",
@@ -131,8 +138,16 @@ class _Bucket:
 
 
 @dataclass(eq=False)
+class _GetWorker:
+    job: _Attempt | None = None
+    detached: bool = False
+    recovery: bool = False
+
+
+@dataclass(eq=False)
 class _Attempt:
     slot: int
+    host: torch.Tensor | None
     start: int
     target_end: int
     ready: int
@@ -142,9 +157,10 @@ class _Attempt:
     wait_started_at: float | None = None
     stop_get: bool = False
     get_done: bool = False
-    get_running: bool = False
+    worker: _GetWorker | None = None
     in_store: bool = False
     get_fault: bool = False
+    wedged: bool = False
     fetched_pages: int = 0
     cancelled: bool = False
     retired: bool = False
@@ -158,7 +174,7 @@ class _Attempt:
 
 
 class DecodeL3Reader:
-    """One bounded host arena per rank. Store and scatter run on fixed daemon lanes.
+    """Bounded registered host storage per rank; scatter and Store use separate daemon lanes.
 
     Layout provides ``page_size``, ``page_bytes``, ``keys(req, start, end)`` and
     ``scatter(cpu_pages, full_page_ids, *, stream)``. The key request is a snapshot
@@ -190,8 +206,22 @@ class DecodeL3Reader:
         self._jobs = set()
         self._free = list(range(settings.host_slots))
         self._host = None
-        self._closed = self._closed_drained = False
+        self._overflow_hosts = {}
+        self._recovery_slot = settings.host_slots + settings.max_wedged_slots
+        self._recovery_slot_pages = min(self.get_wave_pages, settings.probe_wave_pages)
+        self._recovery_slot_retained = False
+        self._registration_pending = False
+        self._retained_host_bytes = self._retained_overflow_slots = 0
+        self._overflow_retry_at = 0.0
+        self._closed = self._closed_drained = self._closed_local_drained = False
+        self._quarantine_until = 0.0  # Infinity means this reader must not reopen.
         self._get_queue = deque()
+        self._recovery_queue = deque()
+        self._get_workers = set()
+        self._normal_get_workers = min(settings.get_concurrency, settings.host_slots)
+        self._max_wedged_workers = (
+            settings.max_wedged_slots if settings.max_wedged_workers is None else settings.max_wedged_workers
+        )
         self._copy_queue = deque()
         self._active_h2d = 0
         self._pod_fds = []
@@ -200,13 +230,17 @@ class DecodeL3Reader:
         self._errors = Counter()
         self._outcomes = {lane: deque(maxlen=settings.window_size) for lane in self._cooldown_until}
         self.stats = Counter()
-        for name, count, target in (
-            ("get", min(settings.get_concurrency, settings.host_slots), self._get_loop),
-            ("h2d", min(settings.max_inflight, settings.host_slots), self._copy_loop),
-            ("control", 1, self._manage),
-        ):
-            for index in range(count):
-                threading.Thread(target=target, name=f"decode-l3-{name}-{index}", daemon=True).start()
+        with self._condition:
+            for _ in range(self._normal_get_workers):
+                if not self._start_get_worker():
+                    self.close()
+                    break
+        for index in range(min(settings.max_inflight, settings.host_slots)):
+            threading.Thread(target=self._copy_loop, name=f"decode-l3-h2d-{index}", daemon=True).start()
+        threading.Thread(target=self._manage, name="decode-l3-control", daemon=True).start()
+
+    def _allocate_host(self, shape):
+        return torch.empty(shape, dtype=torch.uint8, pin_memory=self.device.type == "cuda")
 
     def _manage(self):
         host = None
@@ -221,16 +255,16 @@ class DecodeL3Reader:
                 pod_fds.append(
                     os.open(root / f"flexkv-pull-{pod}-{i}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                 )
-            host = torch.empty(
-                (self.settings.host_slots, self.slot_pages, self.page_bytes),
-                dtype=torch.uint8,
-                pin_memory=self.device.type == "cuda",
-            )
+            with self._condition:
+                if self._closed:
+                    return
+                self._pod_fds, pod_fds = pod_fds, []
+            host = self._allocate_host((self.settings.host_slots, self.slot_pages, self.page_bytes))
             registration_attempted = True
             self.store.register_buffer(host)
             with self._condition:
-                self._host, self._pod_fds = host, pod_fds
-                while not self._closed or self._jobs:
+                self._host = host
+                while not self._closed or self._jobs or self._registration_pending:
                     now = time.monotonic()
                     deadline = math.inf
                     for job in tuple(self._jobs):
@@ -239,29 +273,103 @@ class DecodeL3Reader:
                             deadline = min(deadline, job.deadline)
                         if not job.copy_drained and not job.copy_fault:
                             deadline = min(deadline, job.copy_deadline)
+                    if self._closed and not (self._jobs or self._registration_pending):
+                        break
                     self._condition.wait(None if deadline == math.inf else max(0, deadline - now))
-                self._host = None
-        except Exception:
+        except BaseException:
             logger.exception("Decode L3 reader initialization or control failed")
             with self._condition:
                 self.stats["control_errors"] += 1
                 self.close()
-                while self._jobs:
-                    self._condition.wait()
+                self._condition.wait_for(lambda: not self._jobs and not self._registration_pending)
         finally:
             for fd in pod_fds:
                 os.close(fd)
-            drained = True
+            # Only enter native teardown after GET and H2D ownership of every
+            # arena is proved gone. Pod locks have their own local drain path.
             if registration_attempted:
-                try:
-                    self.store.unregister_buffer(host)
-                except Exception:
-                    drained = False
-                    _retained_registrations.append((self.store, host))
-                    logger.exception("Cannot unregister Decode L3 reader arena; retaining storage")
+                self._unregister_host(host)
+            for slot, extra in self._overflow_hosts.items():
+                self._unregister_host(extra, slot=slot)
             with self._condition:
                 self._host = None
-                self._closed_drained = drained
+                self._overflow_hosts.clear()
+                self._free.clear()
+                self._closed_drained = self._retained_host_bytes == 0
+                self._condition.notify_all()
+
+    def _unregister_host(self, host, *, slot=None):
+        try:
+            self.store.unregister_buffer(host)
+        except BaseException:
+            _retained_registrations.append((self.store, host))
+            with self._condition:
+                self.stats["unregister_errors"] += 1
+                self._retained_host_bytes += host.nbytes
+                if slot == self._recovery_slot:
+                    self._recovery_slot_retained = True
+                elif slot is not None:
+                    self._retained_overflow_slots += 1
+            logger.exception("Cannot unregister Decode L3 reader arena; retaining storage")
+
+    def _queue_overflow_slot(self, now, *, recovery=False):
+        if self._registration_pending or now < self._overflow_retry_at:
+            return
+        if recovery:
+            # Reserve one probe-wave buffer for the all-normal-workers-wedged
+            # case. It is not consumed by ordinary admissions or their backups.
+            if not self.settings.max_wedged_slots or self._recovery_slot_retained:
+                return
+            if self._recovery_slot in self._overflow_hosts:
+                return
+            slot = self._recovery_slot
+        else:
+            target = min(sum(job.wedged for job in self._jobs), self.settings.max_wedged_slots)
+            allocated = len(self._overflow_hosts) - int(self._recovery_slot in self._overflow_hosts)
+            used = allocated + self._retained_overflow_slots
+            if used >= target:
+                return
+            slot = self.settings.host_slots + allocated
+        self._registration_pending = True
+        try:
+            threading.Thread(
+                target=self._allocate_overflow_slot, args=(slot,), name="decode-l3-overflow", daemon=True
+            ).start()
+        except RuntimeError:
+            self._overflow_failed()
+            self._registration_pending = False
+            logger.exception("Cannot start Decode L3 overflow allocator")
+
+    def _overflow_failed(self):
+        self.stats["overflow_slot_errors"] += 1
+        self._overflow_retry_at = time.monotonic() + max(0.05, self.settings.cooldown_s)
+
+    def _allocate_overflow_slot(self, slot):
+        host = None
+        registration_attempted = published = False
+        try:
+            pages = self._recovery_slot_pages if slot == self._recovery_slot else self.slot_pages
+            host = self._allocate_host((pages, self.page_bytes))
+            registration_attempted = True
+            self.store.register_buffer(host)
+            with self._condition:
+                if not self._closed:
+                    self._overflow_hosts[slot] = host
+                    self._free.append(slot)
+                    published = True
+                    counter = "recovery_slots_allocated" if slot == self._recovery_slot else "overflow_slots_allocated"
+                    self.stats[counter] += 1
+                    self._condition.notify_all()
+        except Exception:
+            with self._condition:
+                self._overflow_failed()
+            logger.exception("Cannot initialize Decode L3 overflow slot")
+        finally:
+            if registration_attempted and not published:
+                self._unregister_host(host, slot=slot)
+            with self._condition:
+                self._registration_pending = False
+                self._condition.notify_all()
 
     def _outcome(self, lane, ok):
         history = self._outcomes[lane]
@@ -282,6 +390,60 @@ class DecodeL3Reader:
             self.stats["store_timeouts" if timeout else "store_errors"] += 1
             self._outcome("store", False)
 
+    def _start_get_worker(self, *, recovery=False):
+        worker = _GetWorker(recovery=recovery)
+        self._get_workers.add(worker)
+        try:
+            name = "decode-l3-get-recovery" if recovery else "decode-l3-get"
+            threading.Thread(target=self._get_loop, args=(worker,), name=name, daemon=True).start()
+            return True
+        except RuntimeError:
+            self._get_workers.remove(worker)
+            self.stats["get_worker_start_errors"] += 1
+            logger.exception("Cannot start Decode L3 GET worker")
+            return False
+
+    @staticmethod
+    def _worker_wedged(worker):
+        return worker.job is not None and worker.job.wedged and worker.job.in_store
+
+    def _normal_worker_available(self):
+        return any(
+            not (worker.detached or worker.recovery or self._worker_wedged(worker))
+            for worker in self._get_workers
+        )
+
+    def _repair_get_workers(self):
+        if self._closed:
+            return
+        detached = sum(worker.detached for worker in self._get_workers)
+        for worker in tuple(self._get_workers):
+            if worker.detached or worker.recovery or not self._worker_wedged(worker):
+                continue
+            if detached == self._max_wedged_workers or not self._start_get_worker():
+                break
+            # The old daemon retains its job and registration until the SDK
+            # returns. It will never dequeue another job or join its replacement.
+            worker.detached = True
+            detached += 1
+            self.stats["escaped_get_workers"] += 1
+        if (
+            self._max_wedged_workers
+            and not self._normal_worker_available()
+            and not any(worker.recovery for worker in self._get_workers)
+        ):
+            # Keep one separate lane for the all-normal-workers-wedged case,
+            # even after the ordinary detachment budget is exhausted. This
+            # lane itself is never detached or replaced while it is blocked.
+            if self._start_get_worker(recovery=True):
+                self.stats["get_recovery_workers_started"] += 1
+
+    def _observe_elapsed(self, lane, seconds):
+        elapsed_ms = seconds * 1000
+        self.stats[f"{lane}_ms_sum"] += elapsed_ms
+        self.stats[f"{lane}_ms_max"] = max(elapsed_ms, self.stats[f"{lane}_ms_max"])
+        self.stats[f"{lane}_ms_count"] += 1
+
     def _copy_error(self, job, *, timeout=False):
         if not job.copy_fault:
             job.copy_fault = True
@@ -294,16 +456,50 @@ class DecodeL3Reader:
         # A late wave still owns the raw pointer even after commit or cancel.
         return not job.get_done and not job.get_fault and (not job.stop_get or job.in_store)
 
-    def _expire(self, job, now):
+    def _expire(self, job, now, *, store_returned=False):
         if self._get_deadline_active(job) and now >= job.deadline:
             self._store_error(job, timeout=True)
-            self.stats["wedged_gets"] += int(job.in_store)
+            if job.in_store and not store_returned:
+                job.wedged = True
+                self.stats["wedged_gets"] += 1
+                if not job.worker.recovery and (
+                    sum(worker.detached for worker in self._get_workers) >= self._max_wedged_workers
+                ):
+                    self.stats["wedged_worker_cap_hits"] += 1
+                self._repair_get_workers()
+            if not job.commit_pages:
+                job.retired = True
             self._stop_get(job)
+            self._recycle(job)
         if not job.copy_drained and now >= job.copy_deadline:
             self._copy_error(job, timeout=True)
 
     def _usable(self, job):
         return job in self._jobs and not job.stop_get and not self._closed
+
+    def _is_quarantined(self, now):
+        if not self._closed and self._quarantine_until and now >= self._quarantine_until:
+            self._quarantine_until = 0.0
+            self.stats["quarantine_recoveries"] += 1
+        return bool(self._quarantine_until)
+
+    def quarantine(self, pages=0, cooldown_s: float | None = None):
+        """Disable new pulls after unsafe destinations; never abandon an active copy fence."""
+        if cooldown_s is not None and (
+            isinstance(cooldown_s, bool)
+            or not isinstance(cooldown_s, (int, float))
+            or not math.isfinite(cooldown_s)
+            or cooldown_s < 0
+        ):
+            raise ValueError("Invalid Decode L3 quarantine cooldown")
+        with self._condition:
+            self.stats["quarantines"] += 1
+            self.stats["quarantined_private_pages"] += pages
+            until = math.inf if cooldown_s is None else time.monotonic() + cooldown_s
+            self._quarantine_until = max(self._quarantine_until, until)
+            for job in tuple(self._jobs):
+                if not job.commit_pages:
+                    self.cancel(job)
 
     def _take_pod(self, *, probe=False):
         busy = 0
@@ -332,19 +528,46 @@ class DecodeL3Reader:
             self._pod_owned.remove(index)
             job.pod_slot = None
             self._active_h2d -= 1
+            self._finish_local_close()
+
+    def _finish_local_close(self):
+        if self._closed and not self._active_h2d and not self._closed_local_drained:
+            for fd in self._pod_fds:
+                os.close(fd)
+            self._pod_fds.clear()
+            self._closed_local_drained = True
+            self._condition.notify_all()
 
     def submit(self, req, start_page, end_page, *, decode_load=None):
         """Take a host slot and freeze the hash input; key construction is off-thread."""
         with self._condition:
             now = time.monotonic()
-            if self._closed or self._host is None or now < max(self._cooldown_until.values()):
+            if (
+                self._closed or self._host is None or self._is_quarantined(now)
+                or now < max(self._cooldown_until.values())
+            ):
                 self.stats["skip_unavailable"] += 1
                 return None
-            if not self._free:
+            self._repair_get_workers()
+            recovery = not self._normal_worker_available()
+            if recovery and not any(w.recovery and not self._worker_wedged(w) for w in self._get_workers):
+                self.stats["skip_get_workers"] += 1
+                return None
+            # The recovery-only buffer cannot be consumed by ordinary attempts.
+            recovery_free = self._recovery_slot in self._free
+            regular_free = len(self._free) - int(recovery_free)
+            # Prefer the original arena after it recovers instead of keeping
+            # optional slots active on the normal path indefinitely.
+            slot = min(self._free) if regular_free else None
+            if slot is None and recovery and recovery_free:
+                slot = self._recovery_slot
+            if slot is None:
+                self._queue_overflow_slot(now, recovery=recovery)
                 self.stats["skip_host_slots"] += 1
                 return None
             tokens = req.origin_input_ids
-            end = min(end_page, len(tokens) // self.page_size, start_page + self.slot_pages)
+            pages = self._recovery_slot_pages if slot == self._recovery_slot else self.slot_pages
+            end = min(end_page, len(tokens) // self.page_size, start_page + pages)
             if not 0 <= start_page < end:
                 return None
             load = getattr(req, "decode_load", 0.0) if decode_load is None else decode_load
@@ -353,8 +576,8 @@ class DecodeL3Reader:
                 admit, reason = self.cost_model.evaluate_admission(
                     end - start_page,
                     self.page_bytes,
-                    len(self._free),
-                    self.settings.host_slots,
+                    regular_free if slot != self._recovery_slot else 1,
+                    self.settings.host_slots if slot != self._recovery_slot else 1,
                     self._active_h2d,
                     self.settings.max_inflight,
                     decode_load=load,
@@ -371,24 +594,39 @@ class DecodeL3Reader:
                 extra_key=getattr(req, "extra_key", None),
                 cache_salt=getattr(req, "cache_salt", None),
             )
-            job = _Attempt(
-                self._free.pop(), start_page, end, start_page, now + self.settings.prefetch_timeout_s, load, suffix
-            )
+            host = self._host[slot] if slot < self.settings.host_slots else self._overflow_hosts[slot]
+            deadline = now + self.settings.prefetch_timeout_s
+            job = _Attempt(slot, host, start_page, end, start_page, deadline, load, suffix)
+            self._free.remove(slot)
             self._jobs.add(job)
-            self._get_queue.append((job, snapshot))
+            queue = self._recovery_queue if recovery else self._get_queue
+            queue.append((job, snapshot))
+            if recovery:
+                self.stats["get_recovery_attempts"] += 1
             self.stats["prefetch_attempts"] += 1
+            self.stats["candidate_pages"] += end - start_page
             self._condition.notify_all()
             return job
 
-    def _get_loop(self):
-        while True:
+    def _get_loop(self, worker):
+        queue = self._recovery_queue if worker.recovery else self._get_queue
+        try:
+            while True:
+                with self._condition:
+                    self._condition.wait_for(lambda: self._closed or worker.detached or queue)
+                    if self._closed or worker.detached:
+                        return
+                    job, req = queue.popleft()
+                    worker.job = job
+                    job.worker = worker
+                self._get(job, req)
+                with self._condition:
+                    worker.job = job.worker = None
+        finally:
             with self._condition:
-                self._condition.wait_for(lambda: self._closed or self._get_queue)
-                if not self._get_queue:
-                    return
-                job, req = self._get_queue.popleft()
-                job.get_running = True
-            self._get(job, req)
+                self._get_workers.remove(worker)
+                self._repair_get_workers()
+                self._condition.notify_all()
 
     def _pace(self, job, nbytes, *, store):
         deadline = job.deadline if store else job.copy_deadline
@@ -413,7 +651,7 @@ class DecodeL3Reader:
         observed = 0
         finished_search = False
         try:
-            base = self._host[job.slot].data_ptr()
+            base = job.host.data_ptr()
             keys = self.layout.keys(req, job.start, job.target_end)
             if len(keys) != job.target_end - job.start:
                 raise ValueError("Incorrect number of Decode L3 keys")
@@ -427,25 +665,39 @@ class DecodeL3Reader:
                 if not self._pace(job, count * size, store=True):
                     break
                 started = time.monotonic()
-                result = self.store.get_objects(
-                    batch, [base + (observed + i) * size for i in range(count)], [size] * count
-                )
+                try:
+                    result = self.store.get_objects(
+                        batch, [base + (observed + i) * size for i in range(count)], [size] * count
+                    )
+                finally:
+                    returned = time.monotonic()
+                    with self._condition:
+                        self._observe_elapsed("store_get", returned - started)
+                        self._expire(job, returned, store_returned=True)
+                        job.in_store = False
                 if len(result) != count or any(s not in ("hit", "miss", "short", "error") for s in result):
                     raise ValueError("Invalid Decode L3 Store result")
                 hits = next((i for i, status in enumerate(result) if status != "hit"), count)
                 with self._condition:
                     now = time.monotonic()
                     self._expire(job, now)
-                    job.in_store = False
                     transfer_hits = result.count("hit")
                     job.fetched_pages += transfer_hits
-                    self.stats["store_short_objects"] += result.count("short")
-                    self.cost_model.observe_store_wave(
-                        count * size, hits, count, now - started, transfer_hit_pages=transfer_hits
-                    )
-                    observed += hits
-                    if "error" in result:
+                    if job.get_fault:
+                        self.stats["discarded_late_waves"] += 1
+                        break
+                    shorts, errors = result.count("short"), result.count("error")
+                    self.stats["store_short_objects"] += shorts
+                    self.stats["store_transport_error_objects"] += errors
+                    if errors:
+                        self.stats["store_transport_errors"] += 1
+                    if shorts or errors:
                         self._store_error(job)
+                    else:
+                        self.cost_model.observe_store_wave(
+                            count * size, hits, count, returned - started, transfer_hit_pages=transfer_hits
+                        )
+                    observed += hits
                     if not job.stop_get:
                         job.ready += hits
                         self.stats["prefetched_pages"] += hits
@@ -453,7 +705,7 @@ class DecodeL3Reader:
                     finished_search = not job.get_fault and (hits < count or observed == len(keys))
                     if job.stop_get or job.get_fault or finished_search:
                         break
-        except Exception:
+        except BaseException:
             logger.exception("Decode L3 prefetch failed")
             with self._condition:
                 self._store_error(job)
@@ -594,7 +846,7 @@ class DecodeL3Reader:
 
     def _copy(self, job, offset, targets, fence, *, stream):
         started = time.monotonic()
-        pages = self._host[job.slot, offset : offset + len(targets)]
+        pages = job.host[offset : offset + len(targets)]
         complete = False
         use_stream = False
         event = None
@@ -624,7 +876,7 @@ class DecodeL3Reader:
                     while not event.query():
                         with self._condition:
                             self._condition.wait(0.002)
-                except Exception:
+                except BaseException:
                     with self._condition:
                         # The proof failed: keep the scatter inputs, streams and
                         # ownership (including the Pod slot) for process lifetime.
@@ -637,9 +889,10 @@ class DecodeL3Reader:
                     self._expire(job, time.monotonic())
                     if not complete and not job.cancelled:
                         self._copy_error(job)
+                    elapsed = time.monotonic() - started
+                    self._observe_elapsed("h2d", elapsed)
                     if complete and not job.copy_fault and not job.cancelled:
-                        elapsed = (time.monotonic() - started) * 1000
-                        self.cost_model.observe_h2d_copy(pages.nbytes, elapsed)
+                        self.cost_model.observe_h2d_copy(pages.nbytes, elapsed * 1000)
                         self._outcome("h2d", True)
                     job.copy_drained = True
                     self._drop_pod(job)
@@ -658,17 +911,25 @@ class DecodeL3Reader:
 
     def _stop_get(self, job):
         job.stop_get = True
-        if not job.get_running:
+        if job.worker is None and not job.get_done:
             # A queued but unstarted job has never handed a pointer to the SDK.
-            self._get_queue = deque(entry for entry in self._get_queue if entry[0] is not job)
+            for queue in (self._get_queue, self._recovery_queue):
+                entry = next((entry for entry in queue if entry[0] is job), None)
+                if entry is not None:
+                    queue.remove(entry)
+                    break
             job.get_done = True
         self._condition.notify_all()
 
     def _recycle(self, job):
         if job in self._jobs and job.retired and job.copy_drained and job.get_done:
             self.cost_model.observe_adoption(job.adopted_pages, job.fetched_pages)
+            if job.wedged:
+                self.stats["wedged_gets_drained"] += 1
             self._free.append(job.slot)
             self._jobs.remove(job)
+            job.host = None
+            self._condition.notify_all()
 
     def cancel(self, attempt):
         """Stop both lanes without waiting, retaining any in-flight ownership."""
@@ -700,12 +961,56 @@ class DecodeL3Reader:
 
     def snapshot(self):
         with self._condition:
+            now = time.monotonic()
+            quarantined = self._is_quarantined(now)
+            permanent = self._quarantine_until == math.inf
+            recovery_slot = self._recovery_slot in self._overflow_hosts
+            store_cooldown = max(0.0, self._cooldown_until["store"] - now)
+            h2d_cooldown = max(0.0, self._cooldown_until["h2d"] - now)
+            stats = dict.fromkeys((
+                "wedged_gets", "wedged_gets_drained", "escaped_get_workers", "wedged_worker_cap_hits",
+                "discarded_late_waves", "get_recovery_attempts", "get_recovery_workers_started",
+                "overflow_slots_allocated", "overflow_slot_errors", "recovery_slots_allocated",
+                "quarantines", "quarantined_private_pages", "quarantine_recoveries", "store_timeouts",
+                "store_short_objects", "store_transport_errors", "store_misses", "store_partial_hits",
+                "store_breaker_trips", "h2d_breaker_trips", "unregister_errors",
+                "store_get_ms_sum", "store_get_ms_max", "store_get_ms_count",
+                "h2d_ms_sum", "h2d_ms_max", "h2d_ms_count",
+            ), 0)
+            stats.update(self.stats)
             return dict(
-                self.stats,
+                stats,
                 free_slots=len(self._free),
+                active_attempts=len(self._jobs),
+                wasted_pages=self.cost_model.wasted_prefetched_pages,
                 active_h2d=self._active_h2d,
+                active_get_workers=len(self._get_workers),
+                active_escaped_get_workers=sum(w.detached for w in self._get_workers),
+                active_recovery_get_workers=sum(w.recovery for w in self._get_workers),
+                wedged_slots=sum(job.wedged for job in self._jobs),
+                overflow_slots=len(self._overflow_hosts) - int(recovery_slot),
+                retained_overflow_slots=self._retained_overflow_slots,
+                recovery_slot=recovery_slot,
+                recovery_slot_retained=self._recovery_slot_retained,
+                overflow_allocating=self._registration_pending,
+                host_bytes=(self._host.nbytes if self._host is not None else 0)
+                + sum(host.nbytes for host in self._overflow_hosts.values()),
+                retained_host_bytes=self._retained_host_bytes,
+                quarantined=quarantined,
+                quarantine_permanent=permanent,
+                quarantine_remaining_s=0.0 if permanent else max(0.0, self._quarantine_until - now),
+                store_cooldown_remaining_s=store_cooldown,
+                h2d_cooldown_remaining_s=h2d_cooldown,
+                closed=self._closed,
+                closed_local_drained=self._closed_local_drained,
+                closed_drained=self._closed_drained,
                 cost_model=self.cost_model.snapshot(),
             )
+
+    @property
+    def closed_local_drained(self):
+        with self._condition:
+            return self._closed_local_drained
 
     @property
     def closed_drained(self):
@@ -719,5 +1024,6 @@ class DecodeL3Reader:
                 self._closed = True
                 for job in tuple(self._jobs):
                     self.cancel(job)
+                self._finish_local_close()
                 self._condition.notify_all()
             return self._closed_drained

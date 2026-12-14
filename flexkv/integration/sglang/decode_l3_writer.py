@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import logging
 import math
-from collections import deque
+import time
+from collections import Counter, deque
+from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass
-from queue import Queue
+from queue import Empty, Queue
 from threading import Lock, Thread
 
 import numpy as np
 import torch
 
 from flexkv.common.hash_utils import Hasher, gen_hashes
+from flexkv.external.mooncake_store_utils import StoreRpcLane
 
 logger = logging.getLogger(__name__)
 # An unregister failure can leave the store holding a raw pointer indefinitely.
@@ -31,13 +35,23 @@ class WriteSettings:
     host_slots: int = 16
     batch_pages: int = 8
     close_timeout_s: float = 0.25
+    probe_timeout_s: float = 1.0
+    dedup_timeout_s: float = 1.0
+    put_timeout_s: float = 30.0
+    failure_threshold: int = 3
+    cooldown_s: float = 5.0
 
     def __post_init__(self):
-        for value in (self.pages_per_step, self.host_slots, self.batch_pages):
+        for name in ("pages_per_step", "host_slots", "batch_pages", "failure_threshold"):
+            value = getattr(self, name)
             if type(value) is not int or value <= 0:
-                raise ValueError("Decode L3 writer page and slot limits must be positive integers")
+                raise ValueError(f"Decode L3 writer {name} must be a positive integer")
         if not math.isfinite(self.close_timeout_s) or self.close_timeout_s < 0:
             raise ValueError("Decode L3 writer close timeout must be finite and nonnegative")
+        for name in ("probe_timeout_s", "dedup_timeout_s", "put_timeout_s", "cooldown_s"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Decode L3 writer {name} must be finite and positive")
 
 
 @dataclass(frozen=True)
@@ -70,6 +84,8 @@ class _Capture:
     tokens: np.ndarray
     fence: torch.cuda.Event | None = None
     valid: bool = False
+    trial: bool = False
+    d2h_started_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -77,6 +93,8 @@ class _Object:
     key: str
     ptr: int
     size: int
+    capture: _Capture
+    pool: str = "full"
 
 
 class DecodeL3Writer:
@@ -109,13 +127,30 @@ class DecodeL3Writer:
             raise ValueError("Decode L3 writer and its source pools must use the same device")
 
         self._identity = object()
+        self._capture_lock = Lock()
         self._slot_lock = Lock()
+        self._health_lock = Lock()
+        self._stats = Counter(dict.fromkeys((
+            "captured_pages", "captured_bytes", "put_objects", "put_bytes", "published_objects",
+            "probe_timeouts", "dedup_timeouts", "put_timeouts", "breaker_trips", "breaker_drops",
+            "capture_failures", "probe_failures", "dedup_failures", "put_failures", "prompt_misses",
+            "d2h_ns", "put_ns", "full_put_success", "state_put_success", "full_existing", "state_existing",
+        ), 0))
+        self._failures = dict.fromkeys(("prompt-probe", "put-dedup", "put"), 0)
+        self._probe_lanes = {kind: StoreRpcLane(f"decode-l3-{kind}") for kind in ("prompt-probe", "put-dedup")}
+        self._put_lane = StoreRpcLane("decode-l3-put")
+        self._recovery_at = 0.0
+        self._trial = False
+        self._worker_trial = False
+        self._quarantined: dict[Future, tuple[_Capture, ...]] = {}
+        self._timed_out_probes: dict[str, Future] = {}
         self._slots = [False] * settings.host_slots
         self._pending: list[_Capture] = []
         self._remaining: int | None = None
         # Every job owns at least one slot; the extra entry is for shutdown.
         self._jobs: Queue[list[_Capture] | None] = Queue(maxsize=settings.host_slots + 1)
         self._closing = False
+        self._close_queued = False
         self._unsafe = False
         self._released = False
         full_bytes = settings.host_slots * self.full_size
@@ -142,28 +177,91 @@ class DecodeL3Writer:
         )
 
     def begin_step(self):
-        if self._closing or self._unsafe:
-            return
-        # A caller that missed finish_step must not strand previously captured
-        # slots or silently get an extra budget in the middle of the step.
-        if self._remaining is not None:
-            return
-        self._remaining = self.settings.pages_per_step
+        with self._capture_lock:
+            if self._closing or self._unsafe:
+                return
+            # Do not replenish an unfinished step.
+            if self._remaining is None:
+                self._remaining = self.settings.pages_per_step
 
-    def finish_step(self):
+    def _flush_step(self):
         if self._pending:
             self._jobs.put_nowait(self._pending)
             self._pending = []
         self._remaining = None
 
+    def finish_step(self):
+        with self._capture_lock:
+            self._flush_step()
+
     def close(self) -> bool:
         """Bounded shutdown. False means the shared store must remain alive."""
-        if not self._closing:
-            self._closing = True
-            self.finish_step()
-            self._jobs.put_nowait(None)
-        self._thread.join(self.settings.close_timeout_s)
+        deadline = time.monotonic() + self.settings.close_timeout_s
+        # Mark closing even if a concurrent capture takes longer than the
+        # caller's budget. A later close can retry the sentinel submission.
+        self._closing = True
+        if not self._capture_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            return False
+        try:
+            if self._remaining is not None or self._pending:
+                self._flush_step()
+            if not self._close_queued:
+                self._jobs.put_nowait(None)
+                self._close_queued = True
+        finally:
+            self._capture_lock.release()
+        self._thread.join(max(0, deadline - time.monotonic()))
         return not self._thread.is_alive() and self._released
+
+    def snapshot(self):
+        """Counters and gauges; published_objects includes observed dedup hits.
+
+        d2h_ns is host submission-to-fence observation (CPU capture latency on
+        CPU); put_ns is caller-observed RPC wait, capped at its deadline. Neither
+        is a device timer or a measure of time after an RPC timed out.
+        """
+        with self._health_lock, self._slot_lock:
+            return dict(
+                self._stats,
+                slots_used=sum(self._slots),
+                quarantined_slots=sum(job.stop - job.start for jobs in self._quarantined.values() for job in jobs),
+                breaker_open=bool(self._recovery_at),
+                breaker_trial=self._trial,
+                closed=self._closing,
+                unsafe=self._unsafe,
+            )
+
+    def _count(self, key, amount=1):
+        with self._health_lock:
+            self._stats[key] += amount
+
+    def _trial_blocked_locked(self):
+        return (
+            self._trial or self._quarantined or time.monotonic() < self._recovery_at
+            or any(not future.done() for future in self._timed_out_probes.values())
+        )
+
+    def _can_capture(self):
+        with self._health_lock:
+            if self._recovery_at and self._trial_blocked_locked():
+                self._stats["breaker_drops"] += 1
+                return False
+            return True
+
+    def _record_outcome(self, lane, *, failed=False, timeout=False):
+        counter = {"prompt-probe": "probe", "put-dedup": "dedup", "put": "put"}[lane]
+        with self._health_lock:
+            if not failed:
+                self._failures[lane] = 0
+                return
+            self._failures[lane] += 1
+            self._stats[f"{counter}_failures"] += 1
+            if timeout:
+                self._stats[f"{counter}_timeouts"] += 1
+            if timeout or self._recovery_at or self._failures[lane] >= self.settings.failure_threshold:
+                if not self._recovery_at:
+                    self._stats["breaker_trips"] += 1
+                self._recovery_at = time.monotonic() + self.settings.cooldown_s
 
     def _reserve(self, count: int) -> int | None:
         # Contiguous slots give each request a single FULL gather. This runs
@@ -216,6 +314,10 @@ class DecodeL3Writer:
         logical pages and returning their host page IDs. The writer does not
         implicitly synchronize CUDA page tables. No exact descriptor means no write.
         """
+        with self._capture_lock:
+            return self._checkpoint(req, end, state, page_indices, source_event, namespace)
+
+    def _checkpoint(self, req, end, state, page_indices, source_event, namespace):
         if self._closing or self._unsafe or self._remaining in (None, 0):
             return None
         origin, output = req.origin_input_ids, req.output_ids
@@ -268,6 +370,8 @@ class DecodeL3Writer:
         ):
             prefix.broken = True
             return None
+        if not self._can_capture():
+            return None
         slot = self._reserve(count)
         if slot is None:
             return None
@@ -280,27 +384,42 @@ class DecodeL3Writer:
             if tokens.size != count * self.page_size:
                 raise ValueError("Decode L3 token input no longer matches the checkpoint")
             job = _Capture(prefix, start, stop, slot, tokens)
-        except Exception:
-            self._release(slot, count)
-            prefix.broken = True
-            logger.exception("Decode L3 writer could not record checkpoint tokens")
-            return None
-
-        self._remaining -= count
-        cuda = self.device.type == "cuda"
-        stream = None
-        try:
-            if cuda:
-                stream = torch.cuda.current_stream(self.device)
-                if source_event is not None:
-                    stream.wait_event(source_event)
             rows = page_indices(start, stop) if callable(page_indices) else page_indices[start:stop]
             if isinstance(rows, torch.Tensor):
                 if rows.device.type != "cpu" or rows.ndim != 1:
                     raise ValueError("Decode L3 physical page IDs must be a host sequence")
                 rows = rows.tolist()
-            if len(rows) != count:
+            rows = tuple(rows)
+            if len(rows) != count or any(
+                isinstance(page, (bool, np.bool_)) or not isinstance(page, (int, np.integer)) or page <= 0
+                for page in rows
+            ) or len(set(rows)) != count:
                 raise ValueError("Decode L3 page table does not cover the captured range")
+        except Exception:
+            # Token/address translation has not submitted any operation using
+            # the arena. No fence or delayed worker cleanup is needed here.
+            self._release(slot, count)
+            prefix.broken = True
+            self._count("capture_failures")
+            logger.exception("Decode L3 writer could not translate the checkpoint")
+            return None
+
+        with self._health_lock:
+            if self._recovery_at:
+                if self._trial_blocked_locked():
+                    self._stats["breaker_drops"] += 1
+                    self._release(slot, count)
+                    return None
+                self._trial = job.trial = True
+        self._remaining -= count
+        cuda = self.device.type == "cuda"
+        stream = None
+        job.d2h_started_ns = time.monotonic_ns()
+        try:
+            if cuda:
+                stream = torch.cuda.current_stream(self.device)
+                if source_event is not None:
+                    stream.wait_event(source_event)
             self.bound.gather_full(rows, self._full[slot : slot + count], non_blocking=cuda)
             self.bound.gather_state(
                 state.mamba_slot,
@@ -311,8 +430,11 @@ class DecodeL3Writer:
             )
             job.valid = True
             prefix.queued = stop
+            self._count("captured_pages", count)
+            self._count("captured_bytes", count * self.full_size + self.state_size)
         except Exception:
             prefix.broken = True
+            self._count("capture_failures")
             logger.exception("Decode L3 checkpoint capture failed; abandoning this chain")
         finally:
             # Even a failed gather may have enqueued reads/writes to the slot.
@@ -323,6 +445,8 @@ class DecodeL3Writer:
                 except Exception:
                     self._disable_unsafe()
                     raise WriteFenceError("Decode L3 source capture could not be fenced")
+            else:
+                self._count("d2h_ns", time.monotonic_ns() - job.d2h_started_ns)
             self._pending.append(job)
         return job.fence
 
@@ -343,36 +467,111 @@ class DecodeL3Writer:
             _retained_arenas.append((self.store, self._arena))
             logger.exception("Decode L3 writer is retaining its still-registered host arena")
 
+    def _reap(self):
+        with self._health_lock:
+            for future, jobs in tuple(self._quarantined.items()):
+                if future.done():
+                    # A late result is only used as a drain proof, never as
+                    # a publication result and never to revive a broken chain.
+                    for job in jobs:
+                        self._release(job.slot, job.stop - job.start)
+                    del self._quarantined[future]
+            for lane, future in tuple(self._timed_out_probes.items()):
+                if future.done():
+                    del self._timed_out_probes[lane]
+
     def _run(self):
         try:
-            while (jobs := self._jobs.get()) is not None:
-                # Always drain fences before freeing their slots, including
-                # for requests whose earlier publication already failed.
+            while True:
+                self._reap()
+                try:
+                    jobs = self._jobs.get(timeout=0.01 if self._quarantined else None)
+                except Empty:
+                    continue
+                if jobs is None:
+                    # Accepted PUTs still own raw pointers after their deadline.
+                    # Only this daemon waits for them, never the close caller.
+                    for future in tuple(self._quarantined):
+                        with suppress(BaseException):
+                            future.result()
+                    self._reap()
+                    return
+                # Even dropped jobs may have submitted a D2H copy.
                 try:
                     for job in jobs:
                         if job.fence is not None:
                             job.fence.synchronize()
+                            self._count("d2h_ns", time.monotonic_ns() - job.d2h_started_ns)
                 except Exception:
                     self._disable_unsafe()
                     return
+                trial = next((job for job in jobs if job.trial), None)
                 try:
+                    with self._health_lock:
+                        open_ = bool(self._recovery_at)
                     if not self._unsafe:
-                        self._publish(jobs)
+                        if open_:
+                            for job in jobs:
+                                if job is not trial:
+                                    job.prefix.broken = True
+                            if trial is not None:
+                                self._worker_trial = True
+                                self._publish([trial])
+                        else:
+                            self._publish(jobs)
+                except TimeoutError:
+                    for job in jobs:
+                        job.prefix.broken = True
                 except Exception:
                     for job in jobs:
                         job.prefix.broken = True
                     logger.exception("Decode L3 writer rejected a failed publication batch")
                 finally:
-                    for job in jobs:
-                        self._release(job.slot, job.stop - job.start)
+                    self._worker_trial = False
+                    with self._health_lock:
+                        if trial is not None:
+                            self._trial = False
+                            if trial.valid and not trial.prefix.broken and trial.prefix.published == trial.stop:
+                                self._recovery_at = 0.0
+                                self._failures = dict.fromkeys(self._failures, 0)
+                            else:
+                                self._recovery_at = time.monotonic() + self.settings.cooldown_s
+                        retained = {id(job) for batch in self._quarantined.values() for job in batch}
+                        for job in jobs:
+                            if id(job) not in retained:
+                                self._release(job.slot, job.stop - job.start)
         finally:
             self._unregister()
+
+    def _probe(self, kind, keys, deadline):
+        future = None
+        try:
+            submit = getattr(self.store, "submit_probe", None)
+            if submit is None:
+                future = self._probe_lanes[kind].submit(deadline, self.store.probe_objects, keys)
+            else:
+                future = submit(kind, keys, deadline)
+            statuses = StoreRpcLane.wait(future, deadline)
+            if len(statuses) != len(keys) or any(status not in ("hit", "miss", "error") for status in statuses):
+                raise ValueError("Invalid Decode L3 metadata result")
+        except TimeoutError:
+            if future is not None:
+                with self._health_lock:
+                    self._timed_out_probes[kind] = future
+            self._record_outcome(kind, failed=True, timeout=True)
+            raise
+        except Exception:
+            self._record_outcome(kind, failed=True)
+            return ["error"] * len(keys)
+        self._record_outcome(kind, failed="error" in statuses)
+        return statuses
 
     def _verify_prompt(self, prefix: _Prefix) -> bool:
         # A owns this part of the chain on P. Decode never fills a hole in
         # those pages and never assumes that P has already published them.
         # Non-session origin_input_ids are fixed once admitted in SGLang.
         prefix.hasher = self.layout.new_hasher(prefix.namespace)
+        deadline = time.monotonic() + self.settings.probe_timeout_s
         width = self.settings.batch_pages
         for start in range(0, prefix.prompt_pages, width):
             stop = min(start + width, prefix.prompt_pages)
@@ -381,7 +580,10 @@ class DecodeL3Writer:
                 return False
             hashes = gen_hashes(tokens, self.page_size, prefix.hasher)
             keys = [self.layout.objects_for_hash(int(h)).full.key for h in hashes]
-            if self.store.probe_objects(keys) != ["hit"] * len(keys):
+            statuses = self._probe("prompt-probe", keys, deadline)
+            if statuses != ["hit"] * len(keys):
+                if "error" not in statuses:
+                    self._count("prompt_misses")
                 return False
         prefix.published = prefix.prompt_pages
         return True
@@ -393,21 +595,64 @@ class DecodeL3Writer:
         unique = list(by_key.values())
         width = self.settings.batch_pages
         for start in range(0, len(unique), width):
+            if self._publication_blocked():
+                break
             batch = unique[start : start + width]
             keys = [obj.key for obj in batch]
-            statuses = self.store.probe_objects(keys)
-            if len(statuses) != len(keys):
-                continue
-            ok.update(key for key, status in zip(keys, statuses, strict=True) if status == "hit")
+            statuses = self._probe("put-dedup", keys, time.monotonic() + self.settings.dedup_timeout_s)
+            existing = [obj for obj, status in zip(batch, statuses, strict=True) if status == "hit"]
+            self._count_publication(existing, "existing")
+            ok.update(obj.key for obj in existing)
             missing = [obj for obj, status in zip(batch, statuses, strict=True) if status == "miss"]
-            if not missing:
-                continue
-            results = self.store.put_objects(
-                [obj.key for obj in missing], [obj.ptr for obj in missing], [obj.size for obj in missing]
-            )
-            if len(results) == len(missing):
-                ok.update(obj.key for obj, success in zip(missing, results, strict=True) if success is True)
+            if missing and not self._publication_blocked():
+                ok.update(self._put(missing))
         return ok
+
+    def _count_publication(self, objects, suffix):
+        with self._health_lock:
+            self._stats["published_objects"] += len(objects)
+            for obj in objects:
+                self._stats[f"{obj.pool}_{suffix}"] += 1
+
+    def _publication_blocked(self):
+        with self._health_lock:
+            return bool(self._recovery_at) and (not self._worker_trial or time.monotonic() < self._recovery_at)
+
+    def _put(self, objects):
+        started_ns = time.monotonic_ns()
+        deadline = time.monotonic() + self.settings.put_timeout_s
+        future = None
+        try:
+            keys = [obj.key for obj in objects]
+            pointers = [obj.ptr for obj in objects]
+            sizes = [obj.size for obj in objects]
+            submit = getattr(self.store, "submit_put", None)
+            if submit is None:
+                future = self._put_lane.submit(deadline, self.store.put_objects, keys, pointers, sizes)
+            else:
+                future = submit(keys, pointers, sizes, deadline)
+            self._count("put_objects", len(objects))
+            self._count("put_bytes", sum(obj.size for obj in objects))
+            results = StoreRpcLane.wait(future, deadline)
+            if len(results) != len(objects) or any(type(value) is not bool for value in results):
+                raise ValueError("Invalid Decode L3 PUT result")
+        except TimeoutError:
+            if future is not None:
+                captures = {id(obj.capture): obj.capture for obj in objects}
+                with self._health_lock:
+                    self._quarantined[future] = tuple(captures.values())
+            self._record_outcome("put", failed=True, timeout=True)
+            raise
+        except Exception:
+            self._record_outcome("put", failed=True)
+            return set()
+        finally:
+            if future is not None:
+                self._count("put_ns", time.monotonic_ns() - started_ns)
+        self._record_outcome("put", failed=not all(results))
+        succeeded = [obj for obj, success in zip(objects, results, strict=True) if success]
+        self._count_publication(succeeded, "put_success")
+        return {obj.key for obj in succeeded}
 
     def _publish(self, jobs: list[_Capture]):
         # Admit only the head capture of each request. Each batch contains at
@@ -425,7 +670,8 @@ class DecodeL3Writer:
                 if not chain:
                     del chains[chain_id]
                 prefix = job.prefix
-                if prefix.broken:
+                if prefix.broken or self._publication_blocked():
+                    prefix.broken = True
                     continue
                 if prefix.hasher is None and not self._verify_prompt(prefix):
                     prefix.broken = True
@@ -440,7 +686,7 @@ class DecodeL3Writer:
                 for job, objects in active:
                     offset = job.prefix.published - job.start
                     obj = objects[offset].full
-                    wave.append(_Object(obj.key, self._full[job.slot + offset].data_ptr(), obj.size))
+                    wave.append(_Object(obj.key, self._full[job.slot + offset].data_ptr(), obj.size, job))
                 ok = self._write_wave(wave)
                 tails = []
                 remaining = []
@@ -450,7 +696,7 @@ class DecodeL3Writer:
                         prefix.broken = True
                     elif prefix.published + 1 == job.stop:
                         state = objects[-1].state
-                        tails.append((job, _Object(state.key, self._state[job.slot].data_ptr(), state.size)))
+                        tails.append((job, _Object(state.key, self._state[job.slot].data_ptr(), state.size, job, "state")))
                     else:
                         prefix.published += 1
                         remaining.append((job, objects))

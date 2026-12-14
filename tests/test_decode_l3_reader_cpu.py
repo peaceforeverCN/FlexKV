@@ -28,16 +28,19 @@ class Store:
     def __init__(self, read=None):
         self.read = read or (lambda keys: ["hit"] * len(keys))
         self.calls = []
-        self.host = None
+        self.hosts = {}
+
+    @property
+    def host(self):
+        return next(iter(self.hosts.values()), None)
 
     def register_buffer(self, host):
         assert threading.current_thread().daemon
-        self.host = host
+        self.hosts[host.data_ptr()] = host
 
     def unregister_buffer(self, host):
         assert threading.current_thread().daemon
-        assert host is self.host
-        self.host = None
+        assert self.hosts.pop(host.data_ptr()) is host
 
     def get_objects(self, keys, pointers, sizes):
         assert threading.current_thread().daemon
@@ -134,7 +137,7 @@ def test_zero_wait_during_wedged_get_and_feedback_only_after_late_wave(make_read
             assert unblock.wait(3)
         return ["hit"] * len(keys)
 
-    reader = build(store=Store(read), host_slots=1, prefetch_timeout_s=0.2)
+    reader = build(store=Store(read), host_slots=1, prefetch_timeout_s=0.2, max_wedged_slots=0)
     job = submit(reader)
     assert entered.wait(3)
     assert reader.ready_end(job, 0, 8) == 2
@@ -146,16 +149,26 @@ def test_zero_wait_during_wedged_get_and_feedback_only_after_late_wave(make_read
     eventually(lambda: reader.snapshot().get("wedged_gets") == 1)
     assert reader.submit(request(), 0, 4) is None
     assert reader.snapshot()["cost_model"]["settled_prefetched_pages"] == 0
+    before = reader.snapshot()["cost_model"]
     assert reader.close() is False
+    assert reader.closed_local_drained
     assert reader.store.host is not None
     unblock.set()
     eventually(reader.close)
     assert reader.store.host is None
-    assert reader.snapshot()["cost_model"]["settled_prefetched_pages"] == 4
-    assert reader.snapshot()["cost_model"]["wasted_prefetched_pages"] == 2
+    snap = reader.snapshot()
+    assert snap["discarded_late_waves"] == 1
+    assert snap["wasted_pages"] == 2
+    assert snap["store_get_ms_count"] == 2 and snap["store_get_ms_max"] > 0
+    assert snap["h2d_ms_count"] == 1 and snap["h2d_ms_max"] > 0
+    feedback = snap["cost_model"]
+    assert feedback["settled_prefetched_pages"] == 4
+    assert feedback["wasted_prefetched_pages"] == 2
+    assert feedback["ewma_store_rpc_ms"] == before["ewma_store_rpc_ms"]
+    assert feedback["ewma_hit_rate"] == before["ewma_hit_rate"]
 
 
-def test_fixed_workers_isolate_a_stuck_get_without_poisoning_other_slot(make_reader):
+def test_unwedged_worker_continues_without_allocating_another_slot(make_reader):
     build, gate = make_reader
     unblock = gate()
     entered = threading.Event()
@@ -182,6 +195,163 @@ def test_fixed_workers_isolate_a_stuck_get_without_poisoning_other_slot(make_rea
     assert reader.snapshot()["free_slots"] == 1
     unblock.set()
     eventually(lambda: reader.snapshot()["free_slots"] == 2)
+
+
+def test_wedged_workers_replace_then_use_bounded_recovery_lane(make_reader):
+    build, gate = make_reader
+    gates = {str(key): (threading.Event(), gate()) for key in (0, 20, 40)}
+
+    def read(keys):
+        if keys[0] in gates:
+            entered, unblock = gates[keys[0]]
+            entered.set()
+            assert unblock.wait(3)
+        return ["hit"] * len(keys)
+
+    store = Store(read)
+    reader = build(store=store, host_slots=1, max_wedged_slots=1, get_concurrency=1,
+                   prefetch_timeout_s=0.1, failure_threshold=4)
+    first = submit(reader, end=2)
+    assert gates["0"][0].wait(3)
+    assert len(store.hosts) == 1  # Backups are not allocated on launch or on healthy use.
+    eventually(lambda: reader.snapshot()["escaped_get_workers"] == 1)
+    replacement = submit(reader, req=request(20), end=2)
+    assert replacement.host.data_ptr() != first.host.data_ptr()
+    assert gates["20"][0].wait(3)
+    eventually(lambda: reader.snapshot()["wedged_worker_cap_hits"] == 1)
+
+    recovery = submit(reader, req=request(40), end=8)
+    assert gates["40"][0].wait(3)
+    assert recovery.target_end == 2  # The additional slot is only a probe wave.
+    assert len({job.host.data_ptr() for job in (first, replacement, recovery)}) == 3
+    eventually(lambda: reader.snapshot()["wedged_gets"] == 3)
+    snap = reader.snapshot()
+    assert snap["active_escaped_get_workers"] == 1
+    assert snap["active_get_workers"] == 3
+    assert snap["active_recovery_get_workers"] == 1
+    assert snap["overflow_slots"] == 1 and snap["recovery_slot"]
+    assert snap["host_bytes"] == (8 + 8 + 2) * 16
+    for _ in range(5):
+        assert reader.submit(request(60), 0, 2) is None
+    assert len(store.hosts) == 3
+
+    gates["40"][1].set()
+    eventually(lambda: recovery.get_done)
+    good = submit(reader, req=request(60), end=8)
+    assert good.slot == recovery.slot and good.target_end == 2
+    eventually(lambda: reader.ready_end(good, 0, 2) == 2)
+    assert reader.commit(good, 0, [10, 11], None) == 2
+    eventually(lambda: reader.poll(good) is ReaderStatus.READY)
+    assert reader.layout.values == {10: bytes([60] * 16), 11: bytes([62] * 16)}
+    reader.release(good)
+    assert reader.ready_end(first, 0, 2) == reader.ready_end(replacement, 0, 2) == 0
+
+    gates["0"][1].set()
+    eventually(lambda: reader.snapshot()["escaped_get_workers"] == 2)
+    assert reader.snapshot()["active_escaped_get_workers"] == 1
+    gates["20"][1].set()
+    eventually(lambda: reader.snapshot()["wedged_slots"] == 0)
+    assert reader.snapshot()["discarded_late_waves"] == 3
+
+
+def test_failed_spare_registration_is_retained_and_bounded(tmp_path):
+    entered, unblock = threading.Event(), threading.Event()
+
+    def read(keys):
+        entered.set()
+        assert unblock.wait(3)
+        return ["hit"] * len(keys)
+
+    class FailingStore(Store):
+        def register_buffer(self, host):
+            super().register_buffer(host)
+            if host.ndim == 2:
+                raise RuntimeError("registration may have partially succeeded")
+
+        def unregister_buffer(self, host):
+            if host.ndim == 2:
+                raise RuntimeError("unregistration unproven")
+            super().unregister_buffer(host)
+
+    store = FailingStore(read)
+    reader = DecodeL3Reader(
+        Layout(), store,
+        PullSettings(host_slots=1, slot_bytes=128, prefetch_timeout_s=0.1, max_wedged_slots=1,
+                     cooldown_s=0, pod_lock_dir=str(tmp_path)),
+        device="cpu",
+    )
+    try:
+        job = submit(reader, end=2)
+        assert entered.wait(3)
+        eventually(lambda: reader.snapshot()["wedged_gets"] == 1)
+        assert reader.submit(request(20), 0, 2) is None
+        eventually(lambda: reader.snapshot()["retained_overflow_slots"] == 1)
+        assert reader.submit(request(20), 0, 2) is None
+        assert reader.snapshot()["overflow_slot_errors"] == 1
+        assert len(store.hosts) == 2
+        assert reader.close() is False
+        assert reader.closed_local_drained and job.host is not None
+    finally:
+        unblock.set()
+        reader.close()
+    eventually(lambda: reader.snapshot()["host_bytes"] == 0)
+    assert reader.snapshot()["retained_host_bytes"] == 128
+    assert len(store.hosts) == 1 and not reader.closed_drained
+
+
+def test_short_trips_health_but_normal_miss_does_not(make_reader):
+    build, _ = make_reader
+    responses = {"0": "miss", "20": "short", "40": "error"}
+    reader = build(store=Store(lambda keys: [responses.get(keys[0], "hit")] * len(keys)),
+                   cooldown_s=0.1, failure_threshold=1)
+    for key, expected_trip in ((0, 0), (20, 1), (40, 2)):
+        job = submit(reader, req=request(key), end=2)
+        eventually(lambda: job.get_done)
+        reader.cancel(job)
+        assert reader.snapshot()["store_breaker_trips"] == expected_trip
+    snap = reader.snapshot()
+    assert snap["store_misses"] == 1 and snap["store_short_objects"] == 2
+    assert snap["store_transport_errors"] == 1 and snap["store_errors"] == 2
+    assert reader.submit(request(60), 0, 2) is None
+    healthy = submit(reader, req=request(60), end=2)
+    eventually(lambda: healthy.get_done)
+    assert reader.ready_end(healthy, 0, 2) == 2
+    reader.cancel(healthy)
+
+
+def test_quarantine_cools_without_releasing_an_active_copy(make_reader):
+    build, gate = make_reader
+    entered, unblock = threading.Event(), gate()
+
+    class SlowLayout(Layout):
+        def scatter(self, pages, targets, *, stream):
+            entered.set()
+            assert unblock.wait(3)
+            super().scatter(pages, targets, stream=stream)
+
+    reader = build(layout=SlowLayout())
+    copying, unused = submit(reader, end=2), submit(reader, end=2)
+    eventually(lambda: copying.get_done and unused.get_done)
+    assert reader.commit(copying, 0, [4, 5], None) == 2
+    assert entered.wait(3)
+    with pytest.raises(ValueError, match="quarantine cooldown"):
+        reader.quarantine(1, cooldown_s=True)
+    reader.quarantine(8, cooldown_s=0.1)
+    assert reader.ready_end(unused, 0, 2) == 0
+    assert reader.submit(request(), 0, 2) is None
+    assert reader.snapshot()["quarantined_private_pages"] == 8
+    assert not reader.drained(copying)
+    recovered = submit(reader, end=2)
+    assert reader.snapshot()["quarantine_recoveries"] == 1
+    assert not reader.drained(copying)
+    reader.quarantine(2)
+    reader.quarantine(3, cooldown_s=0)
+    assert reader.snapshot()["quarantine_permanent"] and reader.snapshot()["quarantined_private_pages"] == 13
+    assert reader.ready_end(recovered, 0, 2) == 0
+    assert reader.submit(request(), 0, 2) is None
+    unblock.set()
+    eventually(lambda: reader.poll(copying) is ReaderStatus.READY)
+    reader.release(copying)
 
 
 def test_rank_pod_limits_and_copy_timeout_do_not_recycle_live_destinations(make_reader):
@@ -218,6 +388,43 @@ def test_rank_pod_limits_and_copy_timeout_do_not_recycle_live_destinations(make_
     assert peer.commit(other_rank, 0, [3, 4], None) == 2
     eventually(lambda: peer.poll(other_rank) is ReaderStatus.READY)
     peer.release(other_rank)
+
+
+def test_close_drains_local_copy_and_unlocks_pod_before_blocked_get(make_reader):
+    build, gate = make_reader
+    get_entered, copy_entered = threading.Event(), threading.Event()
+    get_unblock, copy_unblock = gate(), gate()
+
+    def read(keys):
+        if keys[0] == "4":
+            get_entered.set()
+            assert get_unblock.wait(3)
+        return ["hit"] * len(keys)
+
+    class SlowLayout(Layout):
+        def scatter(self, pages, targets, *, stream):
+            copy_entered.set()
+            assert copy_unblock.wait(3)
+            super().scatter(pages, targets, stream=stream)
+
+    reader = build(layout=SlowLayout(), store=Store(read), pod_max_inflight=1)
+    peer = build(pod_max_inflight=1)
+    job, other = submit(reader), submit(peer, end=2)
+    assert get_entered.wait(3)
+    eventually(lambda: other.get_done)
+    assert reader.commit(job, 0, [4, 5], None) == 2 and copy_entered.wait(3)
+    assert not reader.close() and not reader.closed_local_drained
+    assert peer.commit(other, 0, [6, 7], None) == 0
+    copy_unblock.set()
+    eventually(lambda: reader.closed_local_drained)
+    assert reader.drained(job) and not reader.closed_drained
+    assert reader.store.host is not None and not job.get_done
+    assert peer.commit(other, 0, [6, 7], None) == 2
+    eventually(lambda: peer.poll(other) is ReaderStatus.READY)
+    peer.release(other)
+    get_unblock.set()
+    eventually(reader.close)
+    assert reader.store.host is None
 
 
 def test_hash_input_is_frozen_and_copy_is_split_into_waves(make_reader):
@@ -324,6 +531,7 @@ def test_gpu_query_failure_never_recycles_unproven_destination(tmp_path, monkeyp
     reader.cancel(job)
     assert not reader.drained(job)
     assert reader.close() is False
+    assert not reader.closed_local_drained
     assert reader.store.host is not None
     assert reader.snapshot()["free_slots"] == 0
     # The reader intentionally retains the unprovable transfer for process lifetime.
