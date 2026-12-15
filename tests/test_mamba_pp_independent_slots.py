@@ -522,6 +522,7 @@ def test_cancel_pp_stage_load_releases_parent_cpu_pin_and_blocks_later_stages():
     """When PP1 cancels/fails, PP2 launch sees abort and parent CPU pin releases once all 4 stages settle."""
     import itertools
     from types import SimpleNamespace
+    from flexkv.common.request import PPStageLoadNotSubmitted
     from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
 
     engine = KVTaskEngine.__new__(KVTaskEngine)
@@ -567,8 +568,13 @@ def test_cancel_pp_stage_load_releases_parent_cpu_pin_and_blocks_later_stages():
     assert pin_releases == []  # PP2 & PP3 not settled yet
 
     # PP2 tries to launch -> immediately rejected with abort error, settles PP2
-    with pytest.raises(RuntimeError, match="aborted: PP1 OOM"):
+    with pytest.raises(PPStageLoadNotSubmitted, match="aborted: PP1 OOM") as rejected:
         engine.launch_pp_stage_load(2, pp_rank=2, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([8]))
+    assert (rejected.value.parent_task_id, rejected.value.pp_rank) == (2, 2)
+    # A duplicate of PP0's previously claimed child is NOT no-submit evidence.
+    with pytest.raises(RuntimeError, match="aborted: PP1 OOM") as duplicate:
+        engine.launch_pp_stage_load(2, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([7]))
+    assert not isinstance(duplicate.value, PPStageLoadNotSubmitted)
     assert pin_releases == []  # PP3 not settled yet
 
     # PP3 cancels -> all 4 stages settled -> parent CPU/Mamba pin released ONCE!
@@ -837,8 +843,9 @@ def test_launch_pp_stage_load_l3_staging_failure_aborts_waiting_stages():
     assert parent.status == TaskStatus.FAILED
 
 
-def test_launch_pp_stage_load_single_stage_h2d_failure_fails_parent():
-    """If PP1 H2D aborts after PP0 succeeded, parent must end FAILED (not COMPLETED) and abort remaining stages."""
+@pytest.mark.parametrize("submit_raises", [False, True])
+def test_launch_pp_stage_load_single_stage_h2d_failure_fails_parent(submit_raises):
+    """A child failure stops new launches but cannot retire a submitted graph early."""
     from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
 
     engine = KVTaskEngine.__new__(KVTaskEngine)
@@ -858,16 +865,21 @@ def test_launch_pp_stage_load_single_stage_h2d_failure_fails_parent():
             return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
 
     class _FakeTH:
-        @staticmethod
-        def submit_batch(graphs):
-            pass
+        def __init__(self):
+            self.graph_ids = []
+
+        def submit_batch(self, graphs):
+            self.graph_ids.extend(graph.graph_id for graph in graphs)
+            if submit_raises and len(self.graph_ids) == 2:
+                raise RuntimeError("stage send is ambiguous")
 
         @staticmethod
         def shutdown():
             pass
 
     engine.cache_engine = _FakeCE()
-    engine.transfer_handles = [_FakeTH()]
+    handle = _FakeTH()
+    engine.transfer_handles = [handle]
 
     parent_graph = TransferOpGraph.create_empty_graph()
     parent_graph.add_transfer_op(TransferOp(
@@ -890,18 +902,26 @@ def test_launch_pp_stage_load_single_stage_h2d_failure_fails_parent():
     engine.tasks[7] = parent
 
     st0 = engine.launch_pp_stage_load(7, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([7]))
-    st1 = engine.launch_pp_stage_load(7, pp_rank=1, slot_mapping=np.arange(64, 128, dtype=np.int64), mamba_slot_mapping=np.array([12]))
-
-    # PP0 succeeds, PP1 H2D aborts
-    engine.tasks[st0].callback()
-    engine.tasks[st1].callback.abort()
+    engine._mark_completed(st0)
+    if submit_raises:
+        with pytest.raises(RuntimeError, match="stage send is ambiguous"):
+            engine.launch_pp_stage_load(7, pp_rank=1, slot_mapping=np.arange(64, 128, dtype=np.int64), mamba_slot_mapping=np.array([12]))
+        st1 = engine.graph_to_task[handle.graph_ids[1]]
+        assert engine.tasks[st1].status == TaskStatus.RUNNING
+    else:
+        st1 = engine.launch_pp_stage_load(7, pp_rank=1, slot_mapping=np.arange(64, 128, dtype=np.int64), mamba_slot_mapping=np.array([12]))
+        engine._fail_task(st1)
     assert pin_releases == []  # PP2 & PP3 not settled yet
 
-    # PP2 tries to launch -> rejected because PP1 failed
-    with pytest.raises(RuntimeError, match="pp_rank=1 H2D failed"):
+    # PP2 tries to launch -> rejected because PP1 failed or is uncertain.
+    with pytest.raises(RuntimeError, match="pp_rank=1 H2D"):
         engine.launch_pp_stage_load(7, pp_rank=2, slot_mapping=np.arange(128, 192, dtype=np.int64), mamba_slot_mapping=np.array([13]))
-    # PP3 cancels -> all 4 settled -> parent MUST be FAILED, not COMPLETED
     engine.cancel_pp_stage_load(7, pp_rank=3, reason="peer failed")
+    if submit_raises:
+        assert parent.status == TaskStatus.RUNNING
+        assert pin_releases == []
+        engine._mark_completed(st1)  # Late graph terminal does not turn the request into a hit.
+        assert engine.tasks[st1].status == TaskStatus.FAILED
     assert pin_releases == ["released"]
     assert parent.status == TaskStatus.FAILED
 
@@ -942,9 +962,10 @@ def test_layout_fingerprint_includes_mamba_num_kv_heads():
     assert build_layout_fingerprint(m_kvd1, c1) != build_layout_fingerprint(m_kvd2, c1)
 
 
-def test_launch_pp_stage_load_h2d_submit_exception_fails_queued_tasks():
-    """If submit_batch raises after L3 staging succeeds, queued child tasks must become FAILED, not stay RUNNING."""
-    from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+def test_launch_pp_stage_load_h2d_submit_exception_retains_queued_tasks():
+    """A send error is not a drain fence, even if another handle accepted the graphs."""
+    from flexkv.common.transfer import CompletedOp
+    from flexkv.kvtask import KVResponseStatus, KVTask, KVTaskEngine, TaskStatus, TaskType
 
     engine = KVTaskEngine.__new__(KVTaskEngine)
     engine.model_config = ModelConfig(
@@ -962,24 +983,31 @@ def test_launch_pp_stage_load_h2d_submit_exception_fails_queued_tasks():
         def slot_mapping_to_block_ids(sm, tpb):
             return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
 
-    call_count = {"n": 0}
-    staging_graphs = []
+    class _Handle:
+        def __init__(self, fail=False):
+            self.graphs = []
+            self.responses = []
+            self.fail = fail
 
-    class _FlakyTH:
-        @staticmethod
-        def submit_batch(graphs):
-            call_count["n"] += 1
-            if call_count["n"] == 1:
-                staging_graphs.extend(graphs)
-            else:
+        def submit_batch(self, graphs):
+            self.graphs.extend(graphs)
+            if self.fail and len(self.graphs) > 1:
+                # Even the throwing handle may have accepted this send.
                 raise RuntimeError("IPC pipe broken")
 
-        @staticmethod
-        def shutdown():
+        def wait(self, timeout):
+            completed, self.responses = self.responses, []
+            return completed
+
+        def shutdown(self):
             pass
 
+    accepted, uncertain = _Handle(), _Handle(fail=True)
     engine.cache_engine = _FakeCE()
-    engine.transfer_handles = [_FlakyTH()]
+    engine.transfer_handles = [accepted, uncertain]
+    engine.required_completed_count = 2
+    engine.uncompleted_graphs = {}
+    engine.uncompleted_ops = {}
 
     parent_graph = TransferOpGraph.create_empty_graph()
     parent_graph.add_transfer_op(TransferOp(
@@ -1011,18 +1039,38 @@ def test_launch_pp_stage_load_h2d_submit_exception_fails_queued_tasks():
     st0 = engine.launch_pp_stage_load(8, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([1]))
     st1 = engine.launch_pp_stage_load(8, pp_rank=1, slot_mapping=np.arange(64, 128, dtype=np.int64), mamba_slot_mapping=np.array([2]))
 
-    staging_tid = engine.graph_to_task[staging_graphs[0].graph_id]
-    engine.tasks[staging_tid].callback()
+    staging_graph_id = accepted.graphs[0].graph_id
+    for handle in (accepted, uncertain):
+        handle.responses = [CompletedOp.completed_graph(staging_graph_id)]
+    engine._update_tasks(timeout=0)
 
-    assert engine.tasks[st0].status == TaskStatus.FAILED
-    assert engine.tasks[st1].status == TaskStatus.FAILED
+    child_graph_ids = [graph.graph_id for graph in accepted.graphs[1:]]
+    assert len(child_graph_ids) == 2
+    for graph_id, tid in zip(child_graph_ids, (st0, st1), strict=True):
+        assert engine.graph_to_task[graph_id] == tid
+        assert engine.tasks[tid].status == TaskStatus.RUNNING
+    assert parent.status == TaskStatus.RUNNING
+    assert pin_releases == []
+
+    accepted.responses = [CompletedOp.completed_graph(gid) for gid in child_graph_ids]
+    replies = engine._wait_impl([st0, st1], timeout=0, completely=True)
+    assert all(reply.status == KVResponseStatus.TIMEOUT for reply in replies.values())
+    assert pin_releases == []
+    with pytest.raises(RuntimeError, match="drained transfers"):
+        engine.reset_cache()
+
+    # Only actual graph terminals from every handle are proof of drain.
+    uncertain.responses = [CompletedOp.failed_graph(gid) for gid in child_graph_ids]
+    replies = engine._wait_impl([st0, st1], timeout=0, completely=True)
+    assert all(reply.status == KVResponseStatus.FAILED for reply in replies.values())
     assert parent.status == TaskStatus.FAILED
     assert parent.request_returned is True
     assert pin_releases == ["released"]
 
 
-def test_launch_pp_stage_load_staging_submit_exception_does_not_hang_parent():
-    """If submitting the initial L3 staging graph raises, parent must abort cleanly and release on settle."""
+def test_launch_pp_stage_load_staging_submit_exception_requires_real_drain():
+    """Even an exception from the first handle does not prove staging never ran."""
+    from flexkv.common.request import PPStageLoadNotSubmitted
     from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
 
     engine = KVTaskEngine.__new__(KVTaskEngine)
@@ -1042,8 +1090,10 @@ def test_launch_pp_stage_load_staging_submit_exception_does_not_hang_parent():
             return np.asarray(sm, dtype=np.int64)[::tpb] // tpb
 
     class _BrokenTH:
-        @staticmethod
-        def submit_batch(graphs):
+        graph_id = None
+
+        def submit_batch(self, graphs):
+            self.graph_id = graphs[0].graph_id
             raise RuntimeError("staging submit failed")
 
         @staticmethod
@@ -1051,7 +1101,8 @@ def test_launch_pp_stage_load_staging_submit_exception_does_not_hang_parent():
             pass
 
     engine.cache_engine = _FakeCE()
-    engine.transfer_handles = [_BrokenTH()]
+    handle = _BrokenTH()
+    engine.transfer_handles = [handle]
 
     parent_graph = TransferOpGraph.create_empty_graph()
     parent_graph.add_transfer_op(TransferOp(
@@ -1081,13 +1132,27 @@ def test_launch_pp_stage_load_staging_submit_exception_does_not_hang_parent():
     engine.tasks[9] = parent
     engine.graph_to_task[parent_graph.graph_id] = 9
 
-    with pytest.raises(RuntimeError, match="staging submit failed"):
-        engine.launch_pp_stage_load(9, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64), mamba_slot_mapping=np.array([1]))
-    assert getattr(parent, "_pp_staging_state", None) == "failed"
-    assert pin_releases == []
+    def launch():
+        return engine.launch_pp_stage_load(
+            9, pp_rank=0, slot_mapping=np.arange(64, dtype=np.int64),
+            mamba_slot_mapping=np.array([1], dtype=np.int64),
+        )
 
-    # PP1 cancels -> last stage settles, parent graph is popped and resources released
+    with pytest.raises(RuntimeError, match="staging submit failed"):
+        launch()
+    # Retrying after a lost reply cannot turn an ambiguous send into no-submit proof.
+    with pytest.raises(RuntimeError, match="Staging launch is unconfirmed") as retry:
+        launch()
+    assert not isinstance(retry.value, PPStageLoadNotSubmitted)
+    assert parent._pp_staging_state == "running"
+    staging_tid = engine.graph_to_task[handle.graph_id]
+    assert engine.tasks[staging_tid].status == TaskStatus.RUNNING
+
+    # Peer cancellation still cannot release the staging slots.
     engine.cancel_pp_stage_load(9, pp_rank=1, reason="peer failed")
+    assert parent.status == TaskStatus.RUNNING
+    assert pin_releases == []
+    engine._mark_completed(staging_tid)
     assert parent.status == TaskStatus.FAILED
     assert parent.request_returned is True
     assert parent.graph is None
@@ -1243,8 +1308,8 @@ def test_lookup_kv_pp_l1_divergence_raises_fail_fast():
         conn.lookup_kv(token_ids, token_mask, rid="req-diverge")
 
 
-def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
-    """If L3 staging submit_batch raises, staging_task_id must be popped from engine.tasks."""
+def test_launch_pp_stage_load_l3_staging_keeps_abort_callback_until_drain():
+    """A staging resource owner is retained after an ambiguous submit."""
     from types import SimpleNamespace
     from flexkv.cache.cache_engine import TransferPlanHandle
     from flexkv.kvtask import KVTaskEngine, KVTask, TaskStatus, TaskType
@@ -1320,10 +1385,13 @@ def test_launch_pp_stage_load_l3_staging_submit_failure_cleans_tasks():
             mamba_slot_mapping=np.array([0], dtype=np.int64),
         )
 
-    # Only parent task (42) remains; the failed staging_task_id must NOT leak in engine.tasks
-    assert list(engine.tasks.keys()) == [42]
-    assert parent._pp_staging_state == "failed"
+    stage_tid, = (tid for tid in engine.tasks if tid != 42)
+    assert parent._pp_staging_state == "running"
     engine.cancel_pp_stage_load(42, pp_rank=1, reason="peer failed")
+    assert parent.status == TaskStatus.RUNNING
+    assert aborted == []
+    engine._fail_task(stage_tid)
+    assert stage_tid not in engine.tasks
     assert parent.status == TaskStatus.FAILED
     assert parent.graph is None
 

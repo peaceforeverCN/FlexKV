@@ -35,7 +35,7 @@ from flexkv.cache.cache_engine import (
     CPUONLY_CACHE_STRATEGY,
 )
 from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemote
-from flexkv.common.request import KVResponseStatus, KVResponse, StoreReservationError
+from flexkv.common.request import KVResponseStatus, KVResponse, PPStageLoadNotSubmitted, StoreReservationError
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.metrics.collector import get_global_collector
@@ -2421,7 +2421,10 @@ class KVTaskEngine(KVTaskManager):
             raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
         if parent.graph is None:
             if getattr(parent, "_pp_stage_aborted", False):
-                raise RuntimeError(f"Parent GET task {parent_task_id} aborted")
+                message = f"Parent GET task {parent_task_id} aborted"
+                if pp_rank not in getattr(parent, "_pp_stage_launched", ()):
+                    raise PPStageLoadNotSubmitted(parent_task_id, pp_rank, message)
+                raise RuntimeError(message)
             raise ValueError(f"Parent GET task {parent_task_id} has already drained")
         if layerwise_transfer:
             if not GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
@@ -2542,7 +2545,12 @@ class KVTaskEngine(KVTaskManager):
             remaining.discard(pp_rank)
             _maybe_finalize_parent()
             reason = getattr(parent, "_pp_stage_abort_reason", "cancelled")
-            raise RuntimeError(f"Parent GET task {parent_task_id} aborted: {reason}")
+            message = f"Parent GET task {parent_task_id} aborted: {reason}"
+            # An earlier ambiguous launch may have claimed this stage before
+            # raising; never turn a duplicate request into non-submission proof.
+            if pp_rank not in parent._pp_stage_launched:
+                raise PPStageLoadNotSubmitted(parent_task_id, pp_rank, message)
+            raise RuntimeError(message)
         if pp_rank in parent._pp_stage_launched:
             raise ValueError(f"pp_rank={pp_rank} already launched for task {parent_task_id}")
         parent._pp_stage_launched.add(pp_rank)
@@ -2625,21 +2633,17 @@ class KVTaskEngine(KVTaskManager):
                             exc_info=True,
                         )
                         parent._pp_staging_state = "failed"
-                        parent._pp_stage_aborted = True
-                        parent._pp_stage_failed = True
+                        parent._pp_stage_aborted = parent._pp_stage_failed = True
                         if not getattr(parent, "_pp_stage_abort_reason", None):
-                            parent._pp_stage_abort_reason = f"H2D submit failed: {exc}"
-                        for pending_child, pending_graph, pending_done in waiting:
+                            parent._pp_stage_abort_reason = f"H2D launch is unconfirmed: {exc}"
+                        # A submit exception neither retracts prior sends nor
+                        # proves the throwing handle did not accept the graph.
+                        # Keep the children RUNNING, with their graph mappings
+                        # and parent's pins, until real graph terminals arrive.
+                        for pending_child, _, _ in waiting:
                             if getattr(pending_child, "_pp_layerwise", False):
-                                # A failed submit ACK does not prove that DMA
-                                # was never issued. Keep the drain barrier.
                                 pending_child.cancel_requested = True
-                                pending_child.transfer_failed = True
-                                continue
-                            self.graph_to_task.pop(pending_graph.graph_id, None)
-                            pending_child.status = TaskStatus.FAILED
                             pending_child.transfer_failed = True
-                            pending_done()
                 _maybe_finalize_parent()
 
             staging_task = KVTask(
@@ -2666,22 +2670,13 @@ class KVTaskEngine(KVTaskManager):
                 for transfer_handle in self.transfer_handles:
                     transfer_handle.submit_batch([staging_graph])
             except Exception as exc:
-                if layerwise_transfer:
-                    staging_task.cancel_requested = True
-                    parent._pp_stage_aborted = parent._pp_stage_failed = True
-                    parent._pp_stage_abort_reason = f"Staging launch is unconfirmed: {exc}"
-                    remaining.discard(pp_rank)
-                    raise
-                self.graph_to_task.pop(staging_graph.graph_id, None)
-                self.tasks.pop(staging_task_id, None)
-                staging_task.status = TaskStatus.FAILED
+                # A worker may still be writing to the parent's CPU staging
+                # slots. Only the staging graph's real terminal may unpin them.
+                staging_task.cancel_requested = True
                 staging_task.transfer_failed = True
-                staging_task.request_returned = True
-                if not getattr(parent, "_pp_stage_abort_reason", None):
-                    parent._pp_stage_abort_reason = f"L3 staging submit failed: {exc}"
-                _on_staging_abort()
+                parent._pp_stage_aborted = parent._pp_stage_failed = True
+                parent._pp_stage_abort_reason = f"Staging launch is unconfirmed: {exc}"
                 remaining.discard(pp_rank)
-                _maybe_finalize_parent()
                 raise
 
         child_task_id = _next_pp_internal_task_id()
@@ -2749,17 +2744,14 @@ class KVTaskEngine(KVTaskManager):
                 for transfer_handle in self.transfer_handles:
                     transfer_handle.submit_batch([stage_graph])
             except Exception as exc:
+                # Do not retire the stage through _on_stage_abort: this send
+                # may have dispatched DMA despite throwing. The normal graph
+                # completion path still owns this child and the parent's pins.
                 if layerwise_transfer:
                     child_task.cancel_requested = True
-                    parent._pp_stage_aborted = parent._pp_stage_failed = True
-                    parent._pp_stage_abort_reason = f"Stage launch is unconfirmed: {exc}"
-                    raise
-                self.graph_to_task.pop(stage_graph.graph_id, None)
-                child_task.status = TaskStatus.FAILED
                 child_task.transfer_failed = True
-                if not getattr(parent, "_pp_stage_abort_reason", None):
-                    parent._pp_stage_abort_reason = f"pp_rank={pp_rank} H2D submit failed: {exc}"
-                _on_stage_abort()
+                parent._pp_stage_aborted = parent._pp_stage_failed = True
+                parent._pp_stage_abort_reason = f"pp_rank={pp_rank} H2D launch is unconfirmed: {exc}"
                 raise
         return child_task_id
 
