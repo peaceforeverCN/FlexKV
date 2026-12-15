@@ -85,6 +85,7 @@ class _Prefix:
     queued: int
     published: int = 0
     hasher: Hasher | None = None
+    prompt_missing: tuple[str, ...] = ()
     broken: bool = False
 
 
@@ -95,6 +96,8 @@ class _Capture:
     stop: int
     slot: int
     tokens: np.ndarray
+    has_state: bool
+    state_failed: bool = False
     fence: torch.cuda.Event | None = None
     valid: bool = False
     trial: bool = False
@@ -330,17 +333,18 @@ class DecodeL3Writer:
                     self._stats["breaker_trips"] += 1
                 self._recovery_at = time.monotonic() + self.settings.cooldown_s
 
-    def _reserve(self, count: int) -> int | None:
-        # Contiguous slots give each request a single FULL gather. This runs
-        # at a checkpoint only, over the fixed-size host arena.
-        run = 0
+    def _reserve(self, count: int) -> tuple[int, int] | None:
+        run = best = first = 0
         with self._slot_lock:
             for slot, busy in enumerate(self._slots):
                 run = 0 if busy else run + 1
-                if run == count:
-                    start = slot + 1 - count
-                    self._slots[start : slot + 1] = [True] * count
-                    return start
+                if run > best:
+                    best, first = run, slot + 1 - run
+                    if best == count:
+                        break
+            if best:
+                self._slots[first : first + best] = [True] * best
+                return first, best
         return None
 
     def _release(self, slot: int, count: int):
@@ -353,15 +357,14 @@ class DecodeL3Writer:
         # identity contract. A causal hash of token IDs alone is not enough.
         return not (
             getattr(req, "skip_radix_cache_insert", False)
-            or getattr(req, "multimodal_inputs", None) is not None
-            or getattr(req, "mm_features", None) is not None
-            or getattr(req, "input_embeds", None) is not None
-            or getattr(req, "positional_embed_overrides", None) is not None
-            or getattr(req, "beam_group", None) is not None
-            or getattr(req, "session", None) is not None
-            or getattr(req, "kv_rotation_base", None)
+            or getattr(req, "bypass_local_cache", False)
             or getattr(req, "is_retracted", False)
             or getattr(req, "retraction_count", 0)
+            or any(getattr(req, name, None) is not None for name in (
+                "multimodal_inputs", "mm_features", "lora_id", "input_embeds",
+                "positional_embed_overrides", "token_type_ids", "beam_group",
+                "session", "kv_rotation_base", "dllm_config", "discard_output_reason",
+            ))
         )
 
     def checkpoint(
@@ -385,7 +388,14 @@ class DecodeL3Writer:
             return self._checkpoint(req, end, state, page_indices, source_event, namespace)
 
     def _checkpoint(self, req, end, state, page_indices, source_event, namespace):
-        if self._closing or self._unsafe or self._remaining in (None, 0):
+        if self._closing or self._unsafe:
+            return None
+        if getattr(req, "_decode_l3_rejected_writer", None) is self._identity:
+            return None
+        if not self._compatible(req):
+            req._decode_l3_rejected_writer = self._identity
+            return None
+        if self._remaining in (None, 0):
             return None
         origin, output = req.origin_input_ids, req.output_ids
         prompt = len(origin)
@@ -404,15 +414,13 @@ class DecodeL3Writer:
             or end > available
             or state is None
             or page_indices is None
-            or not self._compatible(req)
         ):
             return None
         visible = getattr(req, "finished_len", None)
         if visible is not None and end > prompt + visible:
             return None
-        stop = end // self.page_size
-        count = stop - start
-        if count <= 0 or count > self._remaining or count > self.settings.host_slots:
+        wanted = end // self.page_size - start
+        if wanted <= 0:
             return None
         if type(state.mamba_slot) is not int or state.mamba_slot <= 0:
             return None
@@ -439,9 +447,16 @@ class DecodeL3Writer:
             return None
         if not self._can_capture():
             return None
-        slot = self._reserve(count)
-        if slot is None:
+        reservation = self._reserve(min(wanted, self._remaining))
+        if reservation is None:
+            self._count("backpressure_pages", wanted)
             return None
+        slot, count = reservation
+        stop = start + count
+        if count < wanted:
+            self._count("backpressure_pages", wanted - count)
+            end = stop * self.page_size
+            state = None
         try:
             lo = start * self.page_size
             tokens = np.asarray(
@@ -450,7 +465,7 @@ class DecodeL3Writer:
             )
             if tokens.size != count * self.page_size:
                 raise ValueError("Decode L3 token input no longer matches the checkpoint")
-            job = _Capture(prefix, start, stop, slot, tokens)
+            job = _Capture(prefix, start, stop, slot, tokens, has_state=state is not None)
             rows = page_indices(start, stop) if callable(page_indices) else page_indices[start:stop]
             if isinstance(rows, torch.Tensor):
                 if rows.device.type != "cpu" or rows.ndim != 1:
@@ -488,17 +503,18 @@ class DecodeL3Writer:
                 if source_event is not None:
                     stream.wait_event(source_event)
             self.bound.gather_full(rows, self._full[slot : slot + count], non_blocking=cuda)
-            self.bound.gather_state(
-                state.mamba_slot,
-                state.draft_ring_pages,
-                self._state[slot],
-                checkpoint_pages=stop,
-                non_blocking=cuda,
-            )
+            if state is not None:
+                self.bound.gather_state(
+                    state.mamba_slot,
+                    state.draft_ring_pages,
+                    self._state[slot],
+                    checkpoint_pages=stop,
+                    non_blocking=cuda,
+                )
             job.valid = True
             prefix.queued = stop
             self._count("captured_pages", count)
-            self._count("captured_bytes", count * self.full_size + self.state_size)
+            self._count("captured_bytes", count * self.full_size + (self.state_size if job.has_state else 0))
         except Exception:
             prefix.broken = True
             self._count("capture_failures")
@@ -598,7 +614,10 @@ class DecodeL3Writer:
                     with self._health_lock:
                         if trial is not None:
                             self._trial = False
-                            if trial.valid and not trial.prefix.broken and trial.prefix.published == trial.stop:
+                            if (
+                                trial.valid and not trial.state_failed and not trial.prefix.broken
+                                and trial.prefix.published == trial.stop
+                            ):
                                 self._recovery_at = 0.0
                                 self._failures = dict.fromkeys(self._failures, 0)
                             else:
@@ -636,13 +655,13 @@ class DecodeL3Writer:
         self._record_outcome(kind, failed="error" in statuses)
         return statuses
 
-    def _verify_prompt(self, prefix: _Prefix) -> bool:
-        # A owns this part of the chain on P. Decode never fills a hole in
-        # those pages and never assumes that P has already published them.
-        # Non-session origin_input_ids are fixed once admitted in SGLang.
+    def _seed_prompt(self, prefix: _Prefix) -> bool:
+        # P owns the prompt. A definite miss permits a suffix FULL write, but
+        # the joint STATE is not published until the missing prompt is visible.
         prefix.hasher = self.layout.new_hasher(prefix.namespace)
         deadline = time.monotonic() + self.settings.probe_timeout_s
         width = self.settings.batch_pages
+        missing = []
         for start in range(0, prefix.prompt_pages, width):
             stop = min(start + width, prefix.prompt_pages)
             tokens = np.asarray(prefix.prompt[start * self.page_size : stop * self.page_size], dtype=np.int64)
@@ -651,12 +670,26 @@ class DecodeL3Writer:
             hashes = gen_hashes(tokens, self.page_size, prefix.hasher)
             keys = [self.layout.objects_for_hash(int(h)).full.key for h in hashes]
             statuses = self._probe("prompt-probe", keys, deadline)
-            if statuses != ["hit"] * len(keys):
-                if "error" not in statuses:
-                    self._count("prompt_misses")
+            if "error" in statuses:
                 return False
+            missing.extend(key for key, status in zip(keys, statuses, strict=True) if status == "miss")
+        if missing:
+            self._count("prompt_misses")
+        prefix.prompt_missing = tuple(missing)
         prefix.published = prefix.prompt_pages
         return True
+
+    def _recheck_prompt(self, prefix: _Prefix) -> bool:
+        keys = prefix.prompt_missing
+        deadline = time.monotonic() + self.settings.probe_timeout_s
+        width = self.settings.batch_pages
+        missing = []
+        for start in range(0, len(keys), width):
+            batch = list(keys[start : start + width])
+            statuses = self._probe("prompt-probe", batch, deadline)
+            missing.extend(key for key, status in zip(batch, statuses, strict=True) if status != "hit")
+        prefix.prompt_missing = tuple(missing)
+        return not missing
 
     def _write_wave(self, objects: list[_Object]) -> set[str]:
         """Probe/deduplicate and write missing objects from independent chains."""
@@ -743,7 +776,7 @@ class DecodeL3Writer:
                 if prefix.broken or self._publication_blocked():
                     prefix.broken = True
                     continue
-                if prefix.hasher is None and not self._verify_prompt(prefix):
+                if prefix.hasher is None and not self._seed_prompt(prefix):
                     prefix.broken = True
                     continue
                 if prefix.published != job.start:
@@ -764,16 +797,17 @@ class DecodeL3Writer:
                     prefix = job.prefix
                     if obj.key not in ok:
                         prefix.broken = True
-                    elif prefix.published + 1 == job.stop:
-                        state = objects[-1].state
-                        tails.append((job, _Object(state.key, self._state[job.slot].data_ptr(), state.size, job, "state")))
-                    else:
-                        prefix.published += 1
+                        continue
+                    prefix.published += 1
+                    if prefix.published < job.stop:
                         remaining.append((job, objects))
-                ok = self._write_wave([obj for _, obj in tails])
-                for job, obj in tails:
-                    if obj.key in ok:
-                        job.prefix.published = job.stop
-                    else:
-                        job.prefix.broken = True
+                    elif job.has_state:
+                        if prefix.prompt_missing and not self._recheck_prompt(prefix):
+                            self._count("state_skipped_unverified")
+                            continue
+                        state = objects[-1].state
+                        tails.append(_Object(state.key, self._state[job.slot].data_ptr(), state.size, job, "state"))
+                ok = self._write_wave(tails)
+                for obj in tails:
+                    obj.capture.state_failed = obj.key not in ok
                 active = remaining

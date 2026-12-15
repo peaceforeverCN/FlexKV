@@ -305,9 +305,33 @@ def test_prompt_is_verified_and_never_backfilled(writer_factory, status):
     assert writer.close()
     if status == "hit":
         assert store.puts == [[k2], [layout.keys(seq, "state")[-1]]]
+    elif status == "miss":
+        assert store.probes == [[k0], [k1], [k2], [k1]]
+        assert store.puts == [[k2]]
+        assert writer.snapshot()["state_skipped_unverified"] == 1
     else:
         assert store.probes == [[k0], [k1]]
         assert store.puts == []
+
+
+def test_late_prompt_publication_enables_only_a_new_real_state(writer_factory):
+    writer, layout, store = writer_factory()
+    req = _req(prompt=(1, 2, 3, 4))
+    seq = req.origin_input_ids + req.output_ids[:8]
+    old, full1, full2 = layout.keys(seq, "full")
+    _, state1, state2 = layout.keys(seq, "state")
+    writer.begin_step()
+    _capture(writer, req, end=8)
+    writer.finish_step()
+    _wait_for(lambda: writer.snapshot()["slots_used"] == 0)
+    assert store.puts == [[full1]] and state1 not in store.data
+    store.data[old] = b"late P"
+    writer.begin_step()
+    _capture(writer, req, end=12, state=WriteCheckpoint(5, (6,)))
+    writer.finish_step()
+    assert writer.close()
+    assert store.puts == [[full1], [full2], [state2]]
+    assert store.data[state2] == b"\x05\x06" and state1 not in store.data
 
 
 @pytest.mark.parametrize("failed_pool", ["full", "state", "probe"])
@@ -330,8 +354,12 @@ def test_no_later_write_after_failed_dependency(writer_factory, failed_pool):
     _capture(writer, broken, end=12)
     writer.finish_step()
     assert writer.close()
-    assert full[0] in store.data and full[2] not in store.data
-    assert all(key not in store.data for key in state)
+    assert full[0] in store.data
+    assert state[0] not in store.data and state[1] not in store.data
+    if failed_pool == "state":
+        assert all(key in store.data for key in full) and state[2] in store.data
+    else:
+        assert all(key not in store.data for key in (full[1], full[2], state[2]))
     assert layout.keys(other.output_ids[:8], "state")[-1] in store.data
 
 
@@ -358,7 +386,37 @@ def test_budget_and_stalled_put_do_not_reuse_slots_or_restart_worker(writer_fact
     store.release_put.set()
     writer._thread.join(2)
     assert writer.close() is True
-    assert store.arena is None and len(store.puts) == 4
+    assert store.arena is None and len(store.puts) == 3
+
+
+def test_over_budget_progresses_without_inventing_state(writer_factory):
+    writer, layout, store = writer_factory(host_slots=1, pages_per_step=2)
+    req = _req()
+    keys = layout.keys(req.output_ids[:12], "full")
+    for i in range(3):
+        writer.begin_step()
+        _capture(writer, req, end=12, state=WriteCheckpoint(4, (5,)))
+        writer.finish_step()
+        _wait_for(lambda: writer.snapshot()["slots_used"] == 0)
+        assert writer.snapshot()["captured_pages"] == i + 1
+    assert writer.close()
+    state = layout.keys(req.output_ids[:12], "state")[-1]
+    assert store.puts == [[key] for key in (*keys, state)]
+    assert writer.snapshot()["backpressure_pages"] == 3
+    assert store.data[state] == b"\x04\x05"
+
+
+@pytest.mark.parametrize("field,value", [("lora_id", "adapter"), ("kv_rotation_base", 0)])
+def test_rejected_identity_stays_rejected_after_field_is_cleared(writer_factory, field, value):
+    writer, layout, store = writer_factory()
+    req = _req(**{field: value})
+    writer.begin_step()
+    _capture(writer, req)
+    delattr(req, field)
+    _capture(writer, req, end=8)
+    writer.finish_step()
+    assert writer.close()
+    assert layout.captures == store.puts == store.probes == []
 
 
 def _wait_for(predicate, timeout=1):
