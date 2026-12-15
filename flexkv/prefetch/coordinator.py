@@ -6,6 +6,7 @@ An admitted chunk retains credit through commit/discard, including out-of-order
 completion. Transport-accepted work is never cancelled or forgotten.
 """
 
+from bisect import bisect_left
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 import logging
@@ -72,6 +73,7 @@ class Session:
     query_latency_s: Optional[float] = None
     read_started_at: Optional[float] = None
     read_latency_s: Optional[float] = None
+    target_cap: Optional[int] = None
 
 
 class PrefetchCoordinator:
@@ -109,6 +111,8 @@ class PrefetchCoordinator:
         self.storage = RobustStorageBandwidthTracker()
         self.chunk_reads: Dict[int, ChunkRead] = {}
         self.stalled_chunks = 0
+        self.partial_fetch_sessions = 0
+        self.partial_fetch_saved_tokens = 0
         self._storage_metrics_key = None
         self._storage_metrics_snapshot = None
         self._next_id = 0
@@ -182,6 +186,49 @@ class PrefetchCoordinator:
         self._finalize(session)
         return self.snapshot(handle)
 
+    def cap_target(self, handle, end_token: int) -> Optional[int]:
+        """Bound future reads of one live lease without touching claimed pages.
+
+        Return the effective cap (not a reusable-hit receipt) or None if the
+        owner did not accept one. Duplicate and looser requests are idempotent.
+        """
+        if type(end_token) is not int or end_token < 0:
+            raise ValueError("prefetch cap must be a nonnegative integer token end")
+        session = self.sessions.get(handle)
+        if session is None or session.released or session.discard_result:
+            return None
+        if (
+            session.reason is not None
+            or session.target is None
+            or end_token >= session.target
+        ):
+            return session.target_cap
+        block = self.backend.block_size
+        floor = max(
+            session.cursor, session.start + max(block, session.options.min_load_tokens)
+        )
+        if session.options.swa_aware or session.options.mamba_aware:
+            context = session.context
+            with context.query_lock:
+                checkpoints = context.checkpoints
+                index = bisect_left(checkpoints, max(floor, end_token))
+                if index == len(checkpoints):
+                    return session.target_cap
+                cap = checkpoints[index]
+        else:
+            cap = max(end_token // block * block, (floor + block - 1) // block * block)
+        if cap >= session.target:
+            return session.target_cap
+        if session.target_cap is None:
+            self.partial_fetch_sessions += 1
+        self.partial_fetch_saved_tokens += session.target - cap
+        session.target = session.target_cap = cap
+        session.version += 1
+        # Do not seal or cancel here: accept only the future reserve boundary.
+        # Normal convergence waits for the metadata future, and in-flight or
+        # transport-unknown chunks keep ownership until real completion.
+        return cap
+
     def demand(self, handles):
         for handle in handles:
             if handle in self.expired:
@@ -207,6 +254,7 @@ class PrefetchCoordinator:
             self.storage.scheduler_visible_bw_bps, self.storage.native_bw_bps,
             self.storage.dev_s, self.storage.stall_ewma,
             self.storage.wasted_bytes, self.storage.completed_bytes,
+            self.partial_fetch_sessions, self.partial_fetch_saved_tokens,
         )
         if key != self._storage_metrics_key:
             metrics = self.storage.metrics(
@@ -217,6 +265,8 @@ class PrefetchCoordinator:
                 scheduler_visible_bw_bps=metrics.scheduler_visible_bw_bps,
                 wasted_fetch_ratio=metrics.wasted_fetch_ratio,
                 capacity_bytes=self.max_reserved_bytes,
+                partial_fetch_sessions=self.partial_fetch_sessions,
+                partial_fetch_saved_tokens=self.partial_fetch_saved_tokens,
             )
             self._storage_metrics_snapshot = _StorageMetricsSnapshot(values)
             self._storage_metrics_key = key
@@ -350,6 +400,15 @@ class PrefetchCoordinator:
                     bounds = self.backend.resolve(session.context)
                     if bounds is None or (bounds[0] == bounds[1] and not settled):
                         return False
+                if session.target_cap is not None:
+                    start, end = bounds
+                    # Preserve the planner's recheck of the live L2 prefix. A
+                    # new local hit can move the start beyond the cap, but must
+                    # not cause any extra read or a fabricated L3 result.
+                    end = max(start, min(end, session.target_cap))
+                    if end - start < session.options.min_load_tokens:
+                        end = start
+                    bounds = (start, end)
                 if (session.start, session.target) != bounds:
                     session.start, session.target = bounds
                     session.cursor = session.committed = session.start
@@ -382,7 +441,11 @@ class PrefetchCoordinator:
         return True
 
     def _extend_remote_target(self, session):
-        if session.target is None or session.reason is not None:
+        if (
+            session.target is None
+            or session.reason is not None
+            or session.target_cap is not None
+        ):
             return
         progress = getattr(self.backend, "remote_match_tokens", None)
         if progress is None:
@@ -654,6 +717,8 @@ class PrefetchCoordinator:
             read_complete=read_claimed and all(chunk.done for chunk in session.chunks.values()),
             storage_metrics=self._published_storage_metrics(),
             read_claimed=read_claimed,
+            applied_target_cap=(session.target_cap
+                                if not session.released and not session.discard_result else None),
         )
 
     def next_wakeup(self, poll_s):

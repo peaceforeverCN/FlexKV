@@ -344,6 +344,7 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         assert client.control("capabilities") == PrefetchCapabilities(
             partial_swa_checkpoints=True, admission_observation=True,
             storage_metrics_observation=True, partial_mamba_checkpoints=True,
+            recs_target_cap=True,
         )
         assert time.monotonic() - before < 2
         assert server._pending_waits and not legacy_responses
@@ -424,6 +425,34 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
             other.control("progress", handles=[h], include_storage_metrics=True)
         client.control("release", handle=h)
         client.control("release", handle=h)
+
+        # Exercise an actual cap over the production control client/socket, with
+        # explicit ownership ticks so the mock backend cannot race the proposal.
+        backend = engine._prefetch.backend
+        tick = engine._prefetch.tick
+
+        def hold_backend_reads():
+            backend.target = 20
+            backend.block_size = 4
+            engine._prefetch.tick = lambda: 0
+
+        engine._runtime.call(hold_backend_reads)
+        h = client.control("start", token_ids=np.arange(20), options=PrefetchOptions())
+        snapshots, metrics = client.control(
+            "progress", handles=[h], cap_targets=[(h, 11)], include_storage_metrics=True,
+        )
+        assert snapshots[h].applied_target_cap == snapshots[h].planned_end_token == 8
+        assert not snapshots[h].read_complete and snapshots[h].l3_loaded_spans == ()
+        assert metrics["partial_fetch_saved_tokens"] == 12
+        client.control("release", handle=h)
+        expired = client.control("progress", handles=[h], cap_targets=[(h, 0)])[h]
+        assert not expired.lease_valid and expired.applied_target_cap is None
+
+        def restore_backend():
+            backend.target = 0
+            engine._prefetch.tick = tick
+
+        engine._runtime.call(restore_backend)
         engine._runtime.call(lambda: setattr(engine._prefetch, "max_sessions", 1))
         admitted = client.control("start_report", token_ids=np.arange(32, dtype=np.int64))
         assert admitted.state == "admitted" and admitted.handle is not None

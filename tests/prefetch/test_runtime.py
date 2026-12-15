@@ -972,3 +972,143 @@ def test_progress_storage_report_crosses_manager_and_real_owner_thread(
     finally:
         engine._runtime.stop()
         engine._runtime = None
+
+
+@pytest.mark.parametrize("server_client", [False, True], ids=["inline", "serialized-control"])
+def test_optional_progress_cap_is_atomic_and_owner_applied(server_client, monkeypatch):
+    import pickle
+    from unittest.mock import Mock
+
+    pytest.importorskip("flexkv.c_ext")
+    from flexkv.kvmanager import KVManager
+    from flexkv.kvtask import KVTaskEngine
+    from flexkv.prefetch.coordinator import PrefetchCoordinator
+    from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions
+    from flexkv.server.request import ControlRequest
+    from flexkv.server.server import KVServer
+    from test_coordinator import Backend, finish
+
+    monkeypatch.setenv("FLEXKV_INLINE_RUNTIME_CALL", "1")
+    engine = KVTaskEngine.__new__(KVTaskEngine)
+    engine.transfer_handles = []
+    engine._update_tasks = lambda timeout: None
+    engine._reap_completed_tasks = lambda: None
+    engine._next_runtime_wakeup = lambda _: None
+    backend = Backend(target=32)
+    backend.block_size = 4
+    coordinator = engine._prefetch = PrefetchCoordinator(backend)
+    tick = coordinator.tick
+    monkeypatch.setattr(coordinator, "tick", lambda: 0)  # Advance I/O explicitly on the owner.
+    cap_threads = []
+    apply = coordinator.cap_target
+
+    def apply_on_owner(*args):
+        cap_threads.append(threading.get_ident())
+        return apply(*args)
+
+    monkeypatch.setattr(coordinator, "cap_target", apply_on_owner)
+    demands = Mock(wraps=coordinator.demand)
+    monkeypatch.setattr(coordinator, "demand", demands)
+    engine._runtime = TaskRuntime(engine)
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode, manager.dp_client_id = server_client, 7
+    manager.kv_task_engine = engine
+    endpoint = "ipc:///tmp/flexkv-control-" + "a" * 32
+    other_endpoint = "ipc:///tmp/flexkv-control-" + "b" * 32
+    options = PrefetchOptions(chunk_max_blocks=4)
+
+    if server_client:
+        server = KVServer.__new__(KVServer)
+        server.kv_task_engine = engine
+        server.client_manager = NS(client_dict={7: object(), 8: object()})
+        server._prefetch_clients, server._prefetch_endpoints = {}, {}
+        server._control_store_tasks = {}
+        replies = {(7, endpoint): Mock(), (7, other_endpoint): Mock(), (8, endpoint): Mock()}
+        server._control_replies = replies
+
+        def control(action, *, client_id=7, reply_port=endpoint, **payload):
+            # Round-trip only objects produced by this test; no external IPC.
+            request = pickle.loads(pickle.dumps(ControlRequest(client_id, reply_port, action, payload)))
+            server._handle_control(request)
+            response = pickle.loads(pickle.dumps(replies[client_id, reply_port].send_pyobj.call_args.args[0]))
+            future = Future()
+            if response.error:
+                future.set_exception(ValueError(response.error))
+            else:
+                future.set_result(response.result)
+            return future
+
+        manager.dp_client = NS(control_async=control)
+
+    def progress(*, handles, **kwargs):
+        return manager.prefetch_control_async("progress", handles=handles, **kwargs).result(timeout=2)
+
+    engine._runtime.start()
+    try:
+        owner = engine._runtime.call
+        assert PrefetchCapabilities().recs_target_cap is False
+        if server_client:
+            assert control("capabilities").result(timeout=2).recs_target_cap is True
+            handle = control("start", token_ids=list(range(32)), options=options).result(timeout=2)
+            foreign = control("start", client_id=8, token_ids=list(range(32)), options=options).result(timeout=2)
+            other = control("start", reply_port=other_endpoint, token_ids=list(range(32)), options=options).result(timeout=2)
+        else:
+            assert engine.prefetch_capabilities().recs_target_cap is True
+            handle = manager.prefetch_control_async(
+                "start", token_ids=list(range(32)), options=options,
+            ).result(timeout=2)
+        old = PrefetchHandle("old-epoch", handle.session_id)
+        legacy = progress(handles=[handle])[handle]
+        assert legacy.planned_end_token == 32 and legacy.applied_target_cap is None
+        demands.reset_mock()
+        for bad in (
+            None, {handle: 4}, [(handle,)], [(handle, True)], [(handle, -1)],
+            [(handle, 4), (handle, 8)], [(handle, 4), (old, 0)],
+            [(PrefetchHandle(handle.epoch, True), 4)],
+        ):
+            with pytest.raises(ValueError, match="prefetch cap"):
+                progress(handles=[handle], demand_handles=[handle], cap_targets=bad)
+        if server_client:
+            with pytest.raises(ValueError, match="require a progress batch"):
+                control("release", handle=handle, cap_targets=[(handle, 4)]).result(timeout=2)
+            with pytest.raises(ValueError, match="another client"):
+                progress(handles=[handle, foreign], demand_handles=[handle],
+                         cap_targets=[(handle, 4), (foreign, 4)])
+            with pytest.raises(ValueError, match="another control client"):
+                progress(handles=[handle, other], demand_handles=[handle],
+                         cap_targets=[(handle, 4), (other, 4)])
+        demands.assert_not_called()
+        assert not cap_threads
+        assert owner(coordinator.snapshot, handle).planned_end_token == 32
+
+        owner(tick)
+        covered = [handle, old]
+        caps = [(handle, 0), (old, 0)]
+        snapshots, metrics = progress(handles=covered, cap_targets=caps, include_storage_metrics=True)
+        snapshot = snapshots[handle]
+        assert snapshot.applied_target_cap == snapshot.planned_end_token == 4
+        assert snapshot.inflight_chunks == 1 and snapshot.inflight_bytes == 4
+        assert snapshot.lease_valid and not snapshot.terminal and not snapshot.read_complete
+        assert snapshot.l3_loaded_spans == () and snapshot.reusable_prefix_end_token == 0
+        stale = snapshots[old]
+        assert stale.terminal and not stale.lease_valid and stale.applied_target_cap is None
+        assert cap_threads == [engine._runtime.thread.ident]
+        assert metrics["partial_fetch_sessions"] >= 1
+        assert not backend.discards and not backend.releases
+        chunk = backend.sent[0]
+        owner(finish, coordinator, chunk)
+        assert progress(handles=[handle])[handle].read_complete
+        owner(tick)
+        drained = progress(handles=[handle])[handle]
+        assert drained.terminal and drained.reusable_prefix_end_token == 4
+        assert drained.l3_loaded_spans == ((0, 4),)
+        # A later cap for a sealed lease neither changes the effective target
+        # nor adds it to the metrics again. Its ack is historical while live.
+        late = progress(handles=[handle], cap_targets=[(handle, 0)])[handle]
+        assert late.version == drained.version and late.applied_target_cap == 4
+        manager.prefetch_control_async("release", handle=handle).result(timeout=2)
+        expired = progress(handles=[handle], cap_targets=[(handle, 0)])[handle]
+        assert not expired.lease_valid and expired.applied_target_cap is None
+    finally:
+        engine._runtime.stop()
+        engine._runtime = None

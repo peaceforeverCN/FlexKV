@@ -14,7 +14,7 @@ import torch
 from flexkv.common.request import KVResponseStatus
 from flexkv.integration.sglang.comm import FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
-from flexkv.prefetch.types import PrefetchOptions
+from flexkv.prefetch.types import PrefetchHandle, PrefetchOptions
 
 pytestmark = pytest.mark.unit
 
@@ -1611,3 +1611,135 @@ def test_storage_metrics_delta_reuses_state_and_does_not_lose_follower_values():
     assert follower.get_recs_metrics()["reserved_bytes"] == 0
     leader._last_synced_prefetch_storage_metrics = None
     assert leader._prefetch_storage_metrics_delta() == second
+
+
+@pytest.mark.parametrize("advertised", [None, False, 1, True])
+def test_prefetch_target_cap_negotiates_explicit_opt_in_on_existing_scatter(advertised):
+    mailbox = _Mailbox()
+    manager = _Manager(delay_progress=True)
+    leader = _connector(manager, scatter=mailbox.leader)
+    follower = _connector(_Manager(), leader=False, scatter=mailbox.follower)
+    caps = SimpleNamespace(protocol_version=1, stop_and_drain=True, partial_swa_checkpoints=True)
+    if advertised is not None:
+        caps.recs_target_cap = advertised
+    manager.prefetch_capabilities = Mock(return_value=caps)
+    handle = PrefetchHandle("epoch", 1)
+    leader._negotiate_prefetch_capabilities()
+    follower._negotiate_prefetch_capabilities()
+    assert mailbox.channels == [FlexKVScatterChannel.PREFETCH_START]
+    assert leader.supports_prefetch_target_cap is follower.supports_prefetch_target_cap is (advertised is True)
+    for connector in (leader, follower):
+        ticket = connector.prefetch_async("r", np.arange(16))
+        if connector is leader:
+            connector._prefetch_sessions["r"]["admission"] = _resolved(handle)
+        assert connector.propose_prefetch_target_cap("r", ticket, 6) is (advertised is True and connector is leader)
+    leader._poll_queued_prefetch()
+    action = manager.prefetch_control_async.call_args
+    assert action.args == ("progress",)
+    if advertised is True:
+        assert action.kwargs["cap_targets"] == ((handle, 6),)
+    else:
+        assert "cap_targets" not in action.kwargs
+
+
+def test_prefetch_cap_only_sends_for_current_admitted_ticket_and_never_implies_ready():
+    manager = _Manager(delay_admission=True, delay_progress=True)
+    connector = _connector(manager)
+    connector._recs_target_cap = True
+    old_ticket = connector.prefetch_async("r", np.arange(16))
+    other_ticket = connector.prefetch_async("other", np.arange(16))
+    old_handle, new_handle = [PrefetchHandle("epoch", i) for i in range(2)]
+    assert not connector.propose_prefetch_target_cap("r", old_ticket, 8)
+    connector._poll_queued_prefetch()
+    assert not manager.progress_batches
+
+    old_entry = connector._prefetch_sessions["r"]
+    old_entry["admission"].set_result(old_handle)
+    manager.leases.add(old_handle)
+    assert connector.propose_prefetch_target_cap("r", old_ticket, 8)
+    assert connector.propose_prefetch_target_cap("r", old_ticket, 4)
+    assert connector.propose_prefetch_target_cap("r", old_ticket, 10)
+    assert not connector.propose_prefetch_target_cap("other", other_ticket, 6)
+    assert connector.local_prefetch_snapshot("r")["applied_target_cap"] is None
+    connector._poll_queued_prefetch()
+    assert manager.prefetch_control_async.call_args.kwargs["cap_targets"] == ((old_handle, 4),)
+    assert manager.prefetch_control_async.call_args.kwargs["handles"] == [old_handle]
+
+    # A newer proposal waiting behind the current progress request must not
+    # cross a replacement, even when the retired request's reply arrives late.
+    assert connector.propose_prefetch_target_cap("r", old_ticket, 2)
+    connector.cancel_prefetch("r")
+    new_ticket = connector.prefetch_async("r", np.arange(16))
+    assert new_ticket != old_ticket
+    connector._prefetch_sessions["r"]["admission"].set_result(new_handle)
+    assert not connector.propose_prefetch_target_cap("r", old_ticket, 2)
+    old_snapshots, _ = manager.progress_batches[0]
+    old_snapshots[old_handle].applied_target_cap = 4
+    manager.complete_progress(terminal=False)
+    connector._poll_queued_prefetch()
+    action = manager.prefetch_control_async.call_args
+    assert action.kwargs["handles"] == [new_handle] and "cap_targets" not in action.kwargs
+    assert connector.local_prefetch_snapshot("r")["applied_target_cap"] is None
+    assert old_handle not in manager.leases
+
+    assert connector.propose_prefetch_target_cap("r", new_ticket, 6)
+    first_new, _ = manager.progress_batches[1]
+    first_new[new_handle] = SimpleNamespace(
+        terminal=False, lease_valid=True, planned_end_token=16,
+        reusable_prefix_end_token=0, l3_loaded_spans=(),
+    )
+    manager.complete_progress(1, terminal=False)
+    connector._poll_queued_prefetch()
+    assert manager.prefetch_control_async.call_args.kwargs["cap_targets"] == ((new_handle, 6),)
+    assert connector.local_prefetch_snapshot("r")["applied_target_cap"] is None
+    capped, future = manager.progress_batches[2]
+    capped[new_handle] = SimpleNamespace(
+        handle=new_handle, terminal=False, lease_valid=True, planned_end_token=6,
+        applied_target_cap=6, read_complete=False, reusable_prefix_end_token=0, l3_loaded_spans=(),
+    )
+    future.set_result(capped)
+    assert not connector.check_prefetch_progress("r")
+    snapshot = connector.local_prefetch_snapshot("r")
+    assert snapshot["applied_target_cap"] == 6 and snapshot["metadata_complete"]
+    assert not snapshot["read_complete"] and snapshot["reusable_end"] == 0
+    assert snapshot["spans"] == () and not manager.lookups
+    assert "cap_targets" not in manager.prefetch_control_async.call_args.kwargs
+
+
+@pytest.mark.parametrize("selected", ["another-handle", "expired", "unsolicited", "invalid-value"])
+def test_prefetch_cap_ignores_untrusted_acknowledgements(selected):
+    manager = _Manager(delay_progress=True)
+    connector = _connector(manager)
+    connector._recs_target_cap = True
+    ticket = connector.prefetch_async("r", np.arange(16))
+    handle = PrefetchHandle("epoch", 1)
+    connector._prefetch_sessions["r"]["admission"] = _resolved(handle)
+    if selected != "unsolicited":
+        assert connector.propose_prefetch_target_cap("r", ticket, 6)
+    connector._poll_queued_prefetch()
+    snapshots, future = manager.progress_batches[0]
+    snapshots[handle] = SimpleNamespace(
+        handle=PrefetchHandle("old-epoch", 1) if selected == "another-handle" else handle,
+        terminal=False, lease_valid=selected != "expired", planned_end_token=6,
+        applied_target_cap=True if selected == "invalid-value" else 6,
+        read_complete=False, reusable_prefix_end_token=0, l3_loaded_spans=(),
+    )
+    future.set_result(snapshots)
+    connector._poll_queued_prefetch()
+    assert connector.local_prefetch_snapshot("r")["applied_target_cap"] is None
+    assert not manager.lookups
+
+
+def test_prefetch_cap_transport_timeout_is_not_an_acknowledgement():
+    manager = _Manager(delay_progress=True)
+    connector = _connector(manager)
+    connector._recs_target_cap = True
+    ticket = connector.prefetch_async("r", np.arange(16))
+    connector._prefetch_sessions["r"]["admission"] = _resolved(PrefetchHandle("epoch", 1))
+    assert connector.propose_prefetch_target_cap("r", ticket, 6)
+    connector._poll_queued_prefetch()
+    manager.progress_batches[0][1].set_exception(TimeoutError("reply lost"))
+    connector._poll_queued_prefetch()
+    snapshot = connector.local_prefetch_snapshot("r")
+    assert snapshot["applied_target_cap"] is None and snapshot["error"] == "reply lost"
+    assert not snapshot["terminal"] and not snapshot["read_complete"]

@@ -23,6 +23,29 @@ class PrefetchAdmissionClosed(RuntimeError):
     """No session was created because the coordinator stopped accepting."""
 
 
+MAX_PREFETCH_CAP_TARGETS = 1024
+
+
+def validate_prefetch_cap_targets(cap_targets, handles):
+    """Validate the optional progress field before any session is changed."""
+    if not isinstance(cap_targets, (tuple, list)) or len(cap_targets) > MAX_PREFETCH_CAP_TARGETS:
+        raise ValueError("invalid prefetch cap batch")
+    allowed = frozenset(handles)
+    seen = set()
+    validated = []
+    for record in cap_targets:
+        if not isinstance(record, (tuple, list)) or len(record) != 2:
+            raise ValueError("invalid prefetch cap record")
+        handle, end = record
+        if (not isinstance(handle, PrefetchHandle) or type(handle.epoch) is not str
+                or type(handle.session_id) is not int or handle.session_id < 0
+                or type(end) is not int or end < 0 or handle not in allowed or handle in seen):
+            raise ValueError("invalid or out-of-batch prefetch cap target")
+        seen.add(handle)
+        validated.append((handle, end))
+    return tuple(validated)
+
+
 @dataclass(frozen=True)
 class PrefetchAdmissionResult:
     state: str
@@ -121,6 +144,17 @@ class PrefetchSnapshot:
     read_complete: bool = False
     storage_metrics: Optional[Dict[str, float]] = None
     read_claimed: Optional[bool] = None
+    applied_target_cap: Optional[int] = None
+
+    @classmethod
+    def expired(cls, handle: PrefetchHandle) -> "PrefetchSnapshot":
+        """Tombstone for an unknown lease; never acknowledges an applied cap."""
+        return cls(
+            handle=handle, version=0, state="expired", terminal=True,
+            outcome="expired", stop_reason=None, planned_end_token=None,
+            reusable_prefix_end_token=0, l3_loaded_spans=(), inflight_chunks=0,
+            inflight_bytes=0, submitted_chunks=0, sealed_submit_seq=None, lease_valid=False,
+        )
 
     @property
     def loaded_tokens(self) -> int:
@@ -137,3 +171,4 @@ class PrefetchCapabilities:
     admission_observation: bool = False
     storage_metrics_observation: bool = False
     partial_mamba_checkpoints: bool = False
+    recs_target_cap: bool = False

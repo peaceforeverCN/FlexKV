@@ -594,6 +594,8 @@ class KVServer:
                     raise ValueError("invalid control call")
                 if "query_context" in call[1]:
                     raise ValueError("query_context is internal")
+                if call[0] != "progress" and "cap_targets" in call[1]:
+                    raise ValueError("prefetch cap targets require a progress batch")
             runtime = getattr(self.kv_task_engine, "_runtime", None)
             for index, (action, payload) in enumerate(calls):
                 context = None
@@ -746,22 +748,7 @@ class KVServer:
         """
         from flexkv.prefetch.types import PrefetchSnapshot
 
-        return PrefetchSnapshot(
-            handle=handle,
-            version=0,
-            state="expired",
-            terminal=True,
-            outcome="expired",
-            stop_reason=None,
-            planned_end_token=None,
-            reusable_prefix_end_token=0,
-            l3_loaded_spans=(),
-            inflight_chunks=0,
-            inflight_bytes=0,
-            submitted_chunks=0,
-            sealed_submit_seq=None,
-            lease_valid=False,
-        )
+        return PrefetchSnapshot.expired(handle)
 
     def _log_stale_prefetch_handle(self, req, action, handles):
         """Record why a lease vanished. Diagnostics must never raise.
@@ -949,6 +936,11 @@ class KVServer:
         # stay idempotent. Only a handle owned by a *different* live client is
         # a real error.
         stale = set()
+        caps = ()
+        if action == "progress" and "cap_targets" in payload:
+            from flexkv.prefetch.types import validate_prefetch_cap_targets
+
+            caps = validate_prefetch_cap_targets(payload["cap_targets"], payload.get("handles", ()))
         for handle in (
             list(payload.get("handles", ()))
             + list(payload.get("demand_handles", ()))
@@ -959,6 +951,12 @@ class KVServer:
                 stale.add(handle)
             elif owner != req.dp_client_id:
                 raise ValueError("prefetch handle belongs to another client")
+        if caps:
+            for handle, _ in caps:
+                if handle not in stale and self._prefetch_endpoints.get(handle) != req.reply_port:
+                    raise ValueError("prefetch cap target belongs to another control client")
+            # Validate against the original batch, then drop caps for dead leases.
+            payload = dict(payload, cap_targets=tuple(cap for cap in caps if cap[0] not in stale))
         if stale:
             self._log_stale_prefetch_handle(req, action, stale)
         if action == "capabilities":

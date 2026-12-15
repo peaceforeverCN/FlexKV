@@ -1575,6 +1575,7 @@ class KVTaskEngine(KVTaskManager):
         return PrefetchCapabilities(
             partial_swa_checkpoints=True, admission_observation=True,
             storage_metrics_observation=True, partial_mamba_checkpoints=True,
+            recs_target_cap=True,
         )
 
     def _canonical_prepared_prefix(self, prefix, client_id):
@@ -1670,18 +1671,40 @@ class KVTaskEngine(KVTaskManager):
     @on_runtime
     def progress_prefetch(
         self, handles: Sequence[PrefetchHandle], demand_handles: Sequence[PrefetchHandle] = (),
-        include_storage_metrics: bool = False,
+        include_storage_metrics: bool = False, cap_targets=(),
     ):
         self.prefetch_capabilities()
+        cap_batch = type(cap_targets) is not tuple or bool(cap_targets)
+        if cap_batch:
+            from flexkv.prefetch.types import validate_prefetch_cap_targets
+
+            cap_targets = validate_prefetch_cap_targets(cap_targets, handles)
+            # As on the server, a vanished lease must not fail the live batch.
+            demand_handles = [h for h in demand_handles if h in self._prefetch.sessions]
         self._prefetch.demand(demand_handles)
         # Converge before snapshotting: a query that finished since the last
         # tick would otherwise report "planning" here, costing the caller
         # another round trip plus a tick to learn its real outcome. Runs on the
         # runtime thread like tick(), so this adds no concurrency.
         self._prefetch.converge()
+        expired = {}
+        if cap_batch:
+            # Lookup after convergence: the owner may have retired/evicted a
+            # lease since the server checked ownership or the caller queued it.
+            expired = {
+                h: PrefetchSnapshot.expired(h) for h in handles
+                if h not in self._prefetch.sessions and h not in self._prefetch.expired
+            }
+            handles = [h for h in handles if h not in expired]
+            for handle, end_token in cap_targets:
+                if handle in self._prefetch.sessions:
+                    self._prefetch.cap_target(handle, end_token)
         if include_storage_metrics:
-            return self._prefetch.progress_report(handles)
-        return {h: self._prefetch.snapshot(h) for h in handles}
+            snapshots, metrics = self._prefetch.progress_report(handles)
+        else:
+            snapshots = {h: self._prefetch.snapshot(h) for h in handles}
+        snapshots.update(expired)
+        return (snapshots, metrics) if include_storage_metrics else snapshots
 
     @on_runtime
     def stop_prefetch(self, handle: PrefetchHandle, reason: str = "request_abort") -> PrefetchSnapshot:

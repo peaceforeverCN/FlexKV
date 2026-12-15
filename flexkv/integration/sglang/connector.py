@@ -71,7 +71,12 @@ from flexkv.common.request import KVResponseStatus, PPStageLoadNotSubmitted
 from flexkv.common.type import PutTokenRange
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.integration.config import FlexKVConfig
-from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchTicketAdmission
+from flexkv.prefetch.types import (
+    MAX_PREFETCH_CAP_TARGETS,
+    PrefetchAdmissionResult,
+    PrefetchHandle,
+    PrefetchTicketAdmission,
+)
 from flexkv.kvmanager import KVManager
 from flexkv.server.client import KVTPClient
 from flexkv.transfer.layer_eventfd import build_layerwise_eventfd_socket_path
@@ -760,28 +765,7 @@ class FlexKVConnector:
                 configure_pause()
 
         if self._chunked_prefetch:
-            status = {"error": None, "admission_observation": False, "storage_metrics_observation": False}
-            if self._sync_ctx.is_sync_leader:
-                try:
-                    caps = self.kv_manager.prefetch_capabilities()
-                    status["admission_observation"] = getattr(caps, "admission_observation", False)
-                    status["storage_metrics_observation"] = getattr(caps, "storage_metrics_observation", False)
-                    if not caps.stop_and_drain or caps.protocol_version != 1:
-                        raise RuntimeError("server lacks chunked prefetch stop/drain support")
-                    if self._swa_kv_pool is not None and not caps.partial_swa_checkpoints:
-                        raise RuntimeError("server lacks SWA checkpoint prefetch support")
-                    if self.has_mamba and not getattr(caps, "partial_mamba_checkpoints", False):
-                        raise RuntimeError("server lacks Mamba checkpoint prefetch support")
-                except Exception as exc:
-                    status["error"] = str(exc)
-            if self._sync_ctx.needs_sync:
-                status = self._sync_ctx.scatter(
-                    status, channel=FlexKVScatterChannel.PREFETCH_START
-                )
-            self._admission_observation = status["admission_observation"]
-            self._storage_metrics_observation = status["storage_metrics_observation"]
-            if status["error"]:
-                raise RuntimeError(status["error"])
+            self._negotiate_prefetch_capabilities()
 
         # 10. Per-rank in-flight tracking.
         # Loads
@@ -3815,9 +3799,59 @@ class FlexKVConnector:
             )
         return done
 
+    def _negotiate_prefetch_capabilities(self):
+        status = {"error": None, "admission_observation": False, "storage_metrics_observation": False}
+        if self.is_prefetch_leader:
+            try:
+                caps = self.kv_manager.prefetch_capabilities()
+                status["admission_observation"] = getattr(caps, "admission_observation", False)
+                status["storage_metrics_observation"] = getattr(caps, "storage_metrics_observation", False)
+                if not caps.stop_and_drain or caps.protocol_version != 1:
+                    raise RuntimeError("server lacks chunked prefetch stop/drain support")
+                if self._swa_kv_pool is not None and not caps.partial_swa_checkpoints:
+                    raise RuntimeError("server lacks SWA checkpoint prefetch support")
+                if self.has_mamba and not getattr(caps, "partial_mamba_checkpoints", False):
+                    raise RuntimeError("server lacks Mamba checkpoint prefetch support")
+                if getattr(caps, "recs_target_cap", False) is True:
+                    status["recs_target_cap"] = True
+            except Exception as exc:
+                status["error"] = str(exc) or type(exc).__name__
+        if self._sync_ctx.needs_sync:
+            status = self._sync_ctx.scatter(status, channel=FlexKVScatterChannel.PREFETCH_START)
+        if status["error"]:
+            raise RuntimeError(status["error"])
+        self._admission_observation = status["admission_observation"]
+        self._storage_metrics_observation = status["storage_metrics_observation"]
+        self._recs_target_cap = status.get("recs_target_cap") is True
+
     @property
     def is_prefetch_leader(self):
         return bool(self._sync_ctx.is_sync_leader)
+
+    @property
+    def supports_prefetch_target_cap(self):
+        return bool(getattr(self, "_chunked_prefetch", False)
+                    and getattr(self, "_recs_target_cap", False) is True)
+
+    def propose_prefetch_target_cap(self, rid, ticket, end_token):
+        """Queue a leader-local proposal for a current ticket, not an acknowledgement."""
+        if not self.supports_prefetch_target_cap or not self.is_prefetch_leader:
+            return False
+        if type(ticket) is not int or type(end_token) is not int or end_token < 0:
+            raise ValueError("invalid prefetch target cap proposal")
+        entry = self._prefetch_sessions.get(rid)
+        if entry is None or entry["ticket"] != ticket:
+            return False
+        self._harvest_prefetch_admission(entry)
+        handle = entry["handle"]
+        if (entry.get("admission_state") != "admitted" or not isinstance(handle, PrefetchHandle)
+                or entry["error"] or self._queued_prefetch_terminal(entry["progress"])):
+            return False
+        previous = entry.get("cap_proposal")
+        if previous is not None and previous[:2] == (ticket, handle):
+            end_token = min(previous[2], end_token)
+        entry["cap_proposal"] = (ticket, handle, end_token)
+        return True
 
     @property
     def supports_queued_cpu_prefix_probe(self):
@@ -4010,6 +4044,13 @@ class FlexKVConnector:
         terminal = bool(snapshot is not None and snapshot.terminal)
         lease_valid = bool(snapshot is not None and snapshot.lease_valid)
         read_claimed = getattr(snapshot, "read_claimed", None)
+        applied_cap = getattr(snapshot, "applied_target_cap", None)
+        if (not self.supports_prefetch_target_cap or not self.is_prefetch_leader
+                or not lease_valid or entry.get("error")
+                or entry.get("cap_submitted") != (entry["ticket"], entry["handle"])
+                or getattr(snapshot, "handle", None) != entry["handle"]
+                or type(applied_cap) is not int or applied_cap < 0):
+            applied_cap = None
         return dict(
             ticket=entry["ticket"],
             admission_state=entry.get("admission_state", "pending"),
@@ -4029,6 +4070,7 @@ class FlexKVConnector:
             read_complete=bool(
                 read_claimed is not None and getattr(snapshot, "read_complete", False)
             ),
+            applied_target_cap=applied_cap,
             benefit_tokens=max(
                 0,
                 (getattr(snapshot, "planned_end_token", None) or 0)
@@ -4455,6 +4497,20 @@ class FlexKVConnector:
                     kwargs["include_storage_metrics"] = True
             else:
                 kwargs = dict(task_ids=handles)
+            proposals = []
+            if self.supports_prefetch_target_cap:
+                capped = set()
+                for entry in entries:
+                    proposal = entry.get("cap_proposal")
+                    handle = entry["handle"]
+                    if (proposal is not None and proposal[:2] == (entry["ticket"], handle)
+                            and entry.get("admission_state") == "admitted" and handle not in capped):
+                        proposals.append((entry, proposal))
+                        capped.add(handle)
+                        if len(proposals) == MAX_PREFETCH_CAP_TARGETS:
+                            break
+                if proposals:
+                    kwargs["cap_targets"] = tuple((proposal[1], proposal[2]) for _, proposal in proposals)
             lookups = []
             for entry in entries:
                 previous = entry["lookup"]
@@ -4477,6 +4533,12 @@ class FlexKVConnector:
                 for _, lookup in lookups:
                     lookup.future.set_exception(exc)
                 raise
+            # Consumed once submitted. Only a matching owner snapshot can
+            # acknowledge the effective cap; transport success is not enough.
+            for entry, proposal in proposals:
+                entry["cap_submitted"] = proposal[:2]
+                if entry.get("cap_proposal") is proposal:
+                    del entry["cap_proposal"]
             self._prefetch_progress_batch = (future, entries)
             future.add_done_callback(
                 lambda done: self._prepare_completed_prefetch_lookups(done, lookups)
