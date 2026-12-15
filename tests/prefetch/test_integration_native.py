@@ -518,6 +518,31 @@ def test_pp_wait_runtime_error_has_no_terminal_proof(engine):
     assert reply.status is None
 
 
+def test_pp_poll_reply_echoes_sequence_without_blocking_owner():
+    import zmq
+    from flexkv.common.request import KVResponseStatus
+    from flexkv.server.request import WaitPPStageLoadRequest
+
+    server = KVServer.__new__(KVServer)
+    socket = Mock()
+    server._get_pp_reply_zmq = Mock(return_value=socket)
+    server.kv_task_engine = NS(_wait_impl=Mock(return_value={}), shutdown=lambda: None)
+    server._pending_waits = []
+    request = WaitPPStageLoadRequest(7, [107], wait_timeout=0, reply_addr="ipc:///poll", request_id=4)
+    server._handle_wait_pp_stage_load_request(request)
+    server._drain_pending_waits()
+    reply = socket.send_pyobj.call_args.args[0]
+    assert reply.dp_client_id == 7 and reply.request_id == 4
+    assert reply.status[107].status == KVResponseStatus.TIMEOUT
+    assert socket.send_pyobj.call_args.kwargs == {"flags": zmq.NOBLOCK}
+    assert not server._pending_waits
+
+    socket.send_pyobj.side_effect = zmq.Again()
+    server._handle_wait_pp_stage_load_request(request)
+    server._drain_pending_waits()
+    assert not server._pending_waits
+
+
 def test_running_legacy_cancel_retains_callbacks_until_terminal(engine):
     from flexkv.kvtask import TaskStatus
     from flexkv.common.transfer import CompletedOp

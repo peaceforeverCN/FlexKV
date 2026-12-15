@@ -1,6 +1,6 @@
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
@@ -497,6 +497,79 @@ def test_pp_stage_restore_receipts_never_wait_on_held_parent(failure):
         connector.settle_pp_stage_restore_receipts(request_ids)
     connector._wait_pp_stage_load.assert_not_called()
     assert connector._pending_retrieves == [entry]
+
+
+def test_pp_stage_poll_preserves_receipts_until_explicit_retirement():
+    from dataclasses import replace
+    from flexkv.common.request import PPStageLoadNotSubmitted
+
+    connector = _pp_ring_restore_connector(tail=False)
+    connector.enable_layerwise = False
+    connector.defer_retrieve_wait = True
+    connector._pending_lookups = {"unknown": 7, "rejected": 8, "healthy": 9}
+    connector._launch_pp_stage_load = MagicMock(side_effect=[
+        TimeoutError("launch ACK lost"), PPStageLoadNotSubmitted(8, 0, "aborted"), 109,
+    ])
+    connector._poll_pp_stage_children = MagicMock(side_effect=[{}, {109: "success"}])
+    connector._wait_pp_stage_load = MagicMock()
+    for rid in connector._pending_lookups.copy():
+        assert connector.retrieve_kv_launch(rid, torch.arange(4), state_slot=1, stage_receipts=True)
+
+    rejected = connector_module.PPStageRestoreReceipt("rejected", 0, 8, None, "not_submitted")
+    healthy = connector_module.PPStageRestoreReceipt("healthy", 0, 9, 109, "success")
+    assert connector.poll_pp_stage_restore_receipts() == (rejected,)
+    assert connector.poll_pp_stage_restore_receipts() == (rejected, healthy)
+    assert connector.poll_pp_stage_restore_receipts() == (rejected, healthy)
+    with pytest.raises(RuntimeError, match="manifest"):
+        connector.flush_pending_retrieves()
+    with pytest.raises(RuntimeError, match="does not match"):
+        connector.retire_pp_stage_restore_receipt(replace(healthy, stage_task_id=107))
+    for receipt in (healthy, rejected):
+        with pytest.raises(RuntimeError, match="not been completely drained"):
+            connector._assert_retrieve_release_safe(receipt.rid)
+        connector.retire_pp_stage_restore_receipt(receipt)
+        connector._assert_retrieve_release_safe(receipt.rid)
+    assert connector.poll_pp_stage_restore_receipts() == ()
+    assert [entry.rid for entry in connector._pending_retrieves] == ["unknown"]
+    assert connector._pending_retrieves[0].mapping_source.numel() == 4
+    connector._wait_pp_stage_load.assert_not_called()
+    assert connector._poll_pp_stage_children.call_args_list == [call([109]), call([109])]
+    assert all(call_.kwargs["skip_pp"] for call_ in connector._sync_ctx.scatter.call_args_list)
+
+
+@pytest.mark.parametrize("mismatch", ["client", "sequence", "child", "status", "error", None])
+def test_pp_stage_rpc_poll_requires_current_child_terminal(mismatch, monkeypatch):
+    import zmq
+    from flexkv.server.request import Response
+
+    connector = _pp_ring_restore_connector(tail=False)
+    push, pull = MagicMock(), MagicMock()
+    connector._get_pp_stage_rpc_sockets = MagicMock(return_value=(push, pull, "ipc:///poll"))
+    clock = [1.0]
+    monkeypatch.setattr(connector_module.time, "monotonic", lambda: clock[0])
+    pull.recv_pyobj.side_effect = zmq.Again()
+    assert connector._poll_pp_stage_children([107, 108]) == {}
+    request = push.send_pyobj.call_args.args[0]
+    assert (request.request_id, request.wait_timeout, request.completely) == (1, 0, True)
+    assert request.wait_task_ids == [107, 108]
+    assert push.send_pyobj.call_args.kwargs == {"flags": zmq.NOBLOCK}
+    pull.poll.assert_not_called()
+
+    clock[0] = 3.0
+    assert connector._poll_pp_stage_children([107, 108]) == {}
+    assert push.send_pyobj.call_args.args[0].request_id == 2
+    late = Response(0, status={108: SimpleNamespace(task_id=108, status="success")}, request_id=1)
+    current = Response(
+        dp_client_id=int(mismatch == "client"),
+        status={107: SimpleNamespace(task_id=999 if mismatch == "child" else 107,
+                                     status="not_found" if mismatch == "status" else "failed")},
+        error_msg="owner stopped" if mismatch == "error" else None,
+        request_id=3 if mismatch == "sequence" else 2,
+    )
+    pull.recv_pyobj.side_effect = [late, current, zmq.Again()]
+    assert connector._poll_pp_stage_children([107, 108]) == ({} if mismatch else {107: "failed"})
+    assert connector._get_pp_stage_rpc_sockets.call_args.kwargs == {"poll": True}
+    assert all(c.kwargs == {"flags": zmq.NOBLOCK} for c in pull.recv_pyobj.call_args_list)
 
 
 @pytest.mark.parametrize("defer_wait", [False, True])

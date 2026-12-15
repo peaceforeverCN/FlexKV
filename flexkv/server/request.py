@@ -243,6 +243,7 @@ class WaitPPStageLoadRequest:
     wait_timeout: float = 30.0
     completely: bool = True
     reply_addr: str = ""
+    request_id: Optional[int] = None
 
 
 @dataclass
@@ -282,6 +283,7 @@ class Response:
     status: Optional[Dict[int, KVResponseStatus]] = None
     is_ready: bool = False
     error_msg: Optional[str] = None
+    request_id: Optional[int] = None
 
     @property
     def success(self) -> bool:

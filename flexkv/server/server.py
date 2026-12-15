@@ -1121,7 +1121,15 @@ class KVServer:
     def _send_wait_reply(self, req, resp: Response) -> None:
         reply_addr = getattr(req, "reply_addr", "")
         if reply_addr:
-            self._get_pp_reply_zmq(reply_addr).send_pyobj(resp)
+            request_id = getattr(req, "request_id", None)
+            if request_id is not None:
+                resp.request_id = request_id
+                try:
+                    self._get_pp_reply_zmq(reply_addr).send_pyobj(resp, flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    pass  # A poll response is replaceable; do not block the owner.
+            else:
+                self._get_pp_reply_zmq(reply_addr).send_pyobj(resp)
         elif req.dp_client_id in self.client_manager.client_dict:
             self.client_manager.get_zmq(req.dp_client_id).send_pyobj(resp)
 
