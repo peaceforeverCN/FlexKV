@@ -5975,7 +5975,8 @@ class FlexKVConnector:
         deadline = time.monotonic() + total_timeout
         pending = [int(t) for t in stage_task_ids]
         collected: dict = {}
-        terminal_statuses = {"success", "failed", "cancelled", "notfound"}
+        terminal_statuses = {"success", "failed", "cancelled"}
+        dp_client_id = int(getattr(self, "dp_client_id", 0) or 0)
         attempt = 0
 
         while pending:
@@ -5992,7 +5993,7 @@ class FlexKVConnector:
             rpc_timeout = min(remaining + 2.0, attempt_wait + 2.0)
             push, pull, reply_addr = self._get_pp_stage_rpc_sockets()
             push.send_pyobj(WaitPPStageLoadRequest(
-                dp_client_id=int(getattr(self, "dp_client_id", 0) or 0),
+                dp_client_id=dp_client_id,
                 wait_task_ids=list(pending),
                 wait_timeout=float(attempt_wait),
                 completely=True,
@@ -6010,13 +6011,23 @@ class FlexKVConnector:
                     )
                     continue
                 raise
-            if resp.error_msg:
+            if resp.dp_client_id != dp_client_id:
+                raise RuntimeError("PP stage load wait response client identity mismatch")
+            if resp.error_msg is not None:
                 raise RuntimeError(f"PP stage load wait failed: {resp.error_msg}")
-            statuses = resp.status or {}
+            statuses = resp.status
+            if not isinstance(statuses, dict) or any(
+                type(tid) is not int or tid not in pending
+                or type(getattr(st, "task_id", None)) is not int or st.task_id != tid
+                for tid, st in statuses.items()
+            ):
+                raise RuntimeError("PP stage load wait response child identity mismatch")
             next_pending = []
             for tid in pending:
                 st = statuses.get(tid)
                 st_val = _status_value(st)
+                if st_val in {"not_found", "notfound", "unready"}:
+                    raise RuntimeError(f"PP stage load terminal status unavailable for child {tid}")
                 if st_val in terminal_statuses:
                     collected[tid] = st
                 else:

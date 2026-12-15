@@ -25,7 +25,7 @@ from flexkv.prefetch.runtime import TaskRuntime
 from flexkv.prefetch.types import PrefetchOptions, PrefetchCapabilities
 from flexkv.server.client import KVDPClient
 from flexkv.server.server import KVServer
-from flexkv.server.request import ControlRequest, WaitRequest
+from flexkv.server.request import ControlRequest, WaitPPStageLoadRequest, WaitRequest
 from test_coordinator import Backend, Clock
 
 
@@ -495,6 +495,27 @@ def test_failed_runtime_cannot_starve_control_receiver(engine):
     server._drain_pending_waits()
     assert not server._pending_waits
     assert len(replies) == 1 and replies[0].error_msg == "unhealthy"
+
+
+def test_pp_wait_runtime_error_has_no_terminal_proof(engine):
+    server = KVServer.__new__(KVServer)
+    server.kv_task_engine = NS(
+        _runtime=NS(call=Mock(side_effect=RuntimeError())),
+        _wait_impl=Mock(),
+        shutdown=lambda: None,
+    )
+    tid = (1 << 29) + 99
+    request = WaitPPStageLoadRequest(0, [tid], reply_addr="ipc:///test")
+    server._pending_waits = [(request, time.monotonic() + 10, {})]
+    server._send_wait_reply = Mock()
+
+    server._drain_pending_waits()
+
+    assert not server._pending_waits
+    original, reply = server._send_wait_reply.call_args.args
+    assert original is request
+    assert reply.error_msg == "RuntimeError"
+    assert reply.status is None
 
 
 def test_running_legacy_cancel_retains_callbacks_until_terminal(engine):

@@ -1238,8 +1238,11 @@ class KVServer:
                 self._pending_waits.remove(entry)
                 self._send_wait_reply(req, Response(
                     dp_client_id=req.dp_client_id,
-                    error_msg=str(exc),
-                    status={tid: KVResponse(KVResponseStatus.FAILED, tid, None) for tid in pending}))
+                    error_msg=str(exc) or type(exc).__name__,
+                    status=None if isinstance(req, WaitPPStageLoadRequest) else {
+                        tid: KVResponse(KVResponseStatus.FAILED, tid, None) for tid in pending
+                    },
+                ))
                 continue
             results.update(current)
             pending = [tid for tid in pending if tid not in results]

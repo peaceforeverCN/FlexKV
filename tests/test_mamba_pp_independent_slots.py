@@ -1455,7 +1455,10 @@ def test_wait_pp_stage_load_requeries_on_timeout_and_recovers_success():
         attempts["n"] += 1
         if attempts["n"] == 1:
             raise TimeoutError("simulated lost reply")
-        return SimpleNamespace(error_msg=None, status={stage_tid: SimpleNamespace(status=KVResponseStatus.SUCCESS)})
+        return SimpleNamespace(
+            dp_client_id=0, error_msg=None,
+            status={stage_tid: SimpleNamespace(task_id=stage_tid, status=KVResponseStatus.SUCCESS)},
+        )
 
     conn._recv_pp_stage_reply = _fake_recv
 
@@ -1465,6 +1468,37 @@ def test_wait_pp_stage_load_requeries_on_timeout_and_recovers_success():
     assert sent[0].wait_task_ids == [stage_tid]
     assert sent[1].wait_task_ids == [stage_tid]
     assert res[stage_tid].status == KVResponseStatus.SUCCESS
+
+
+@pytest.mark.parametrize("fault", ["wrong_client", "wrong_child", "extra_child", "not_found"])
+def test_wait_pp_stage_load_rejects_unproven_rpc_status(fault):
+    from types import SimpleNamespace
+    from flexkv.common.request import KVResponse, KVResponseStatus
+    from flexkv.integration.sglang.connector import FlexKVConnector
+    from unittest.mock import MagicMock
+
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn.rank_info = SimpleNamespace(pp_rank=1)
+    conn.dp_client_id = 3
+    tid = (1 << 29) + 99
+    response = SimpleNamespace(
+        dp_client_id=4 if fault == "wrong_client" else 3,
+        error_msg=None,
+        status={tid: KVResponse(
+            KVResponseStatus.NOTFOUND if fault == "not_found" else KVResponseStatus.SUCCESS,
+            tid + 1 if fault == "wrong_child" else tid,
+            None,
+        )},
+    )
+    if fault == "extra_child":
+        response.status[tid + 1] = KVResponse(KVResponseStatus.SUCCESS, tid + 1, None)
+    push = MagicMock()
+    conn._get_pp_stage_rpc_sockets = lambda: (push, object(), "ipc:///fake")
+    conn._recv_pp_stage_reply = MagicMock(return_value=response)
+    with pytest.raises(RuntimeError, match="identity mismatch|terminal status unavailable"):
+        conn._wait_pp_stage_load([tid])
+    push.send_pyobj.assert_called_once()
+    assert push.send_pyobj.call_args.args[0].completely is True
 
 
 def test_configure_mamba_pool_allows_layerwise_mooncake_remote(monkeypatch):
