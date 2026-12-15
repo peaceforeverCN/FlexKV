@@ -221,7 +221,10 @@ class CacheEngineRadixShmem:
     @staticmethod
     def _hashes(sequence_meta: SequenceMeta, query_end: Optional[int]) -> np.ndarray:
         sequence_meta.gen_hashes()
-        hashes = sequence_meta.block_hashes.view(np.uint64)  # int64 -> uint64, same width
+        hashes = sequence_meta.block_hashes
+        if hashes.ndim != 1 or hashes.dtype not in (np.int64, np.uint64):
+            raise ValueError('radixshmem index uses the legacy 64-bit block hash ABI')
+        hashes = hashes.view(np.uint64)  # int64 -> uint64, same width
         return hashes if query_end is None else hashes[:query_end]
 
     def match(self,
@@ -298,8 +301,7 @@ class CacheEngineRadixShmem:
         """Attach transferred slots: `physical_block_ids[i]` is block
         `num_insert_blocks - len(physical_block_ids) + i`. Ownership passes to
         radixshmem (`auto_recycle=True`); do not recycle these slots again."""
-        sequence_meta.gen_hashes()
-        hashes = sequence_meta.block_hashes.view(np.uint64)
+        hashes = self._hashes(sequence_meta, None)
 
         slots = np.ascontiguousarray(physical_block_ids, dtype=np.int32)
         num_slots = len(slots)

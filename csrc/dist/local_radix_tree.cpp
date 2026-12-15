@@ -88,6 +88,7 @@ CRadixNode *LocalRadixTree::insert(torch::Tensor &physical_block_ids,
   torch::Tensor &block_hashes, int num_blocks, int num_insert_blocks,
   CRadixNode *last_node, int num_matched_blocks, int last_node_matched_length) {
   // Mirror CRadixTreeIndex::insert but attach LeaseMeta for every newly created node
+  const auto *block_hashes_ptr = checked_legacy_radix_hashes(block_hashes, num_blocks);
   if (num_insert_blocks == -1) {
     num_insert_blocks = num_blocks;
   }
@@ -146,7 +147,6 @@ CRadixNode *LocalRadixTree::insert(torch::Tensor &physical_block_ids,
 
   auto &new_block_hashes = new_node->get_block_hashes();
   auto &new_physical_blocks = new_node->get_physical_blocks();
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
   auto physical_block_ids_ptr = physical_block_ids.data_ptr<int64_t>();
   for (auto i = 0; i + num_matched_blocks < num_insert_blocks; i++) {
     new_block_hashes.insert(new_block_hashes.end(), block_hashes_ptr[i + num_matched_blocks]);
@@ -639,6 +639,7 @@ int LocalRadixTree::evict(torch::Tensor &evicted_blocks, int num_evicted) {
 }
 
 int LocalRadixTree::evict(torch::Tensor &evicted_blocks, torch::Tensor &evicted_block_hashes, int num_evicted) {
+  checked_legacy_radix_hashes(evicted_block_hashes, 0);
   // Call the primary evict (two-arg) which does the real work.
   // It pushes hashes into evicted_blocks_queue for async Redis cleanup.
   // Note: evicted_block_hashes is NOT populated here because extracting

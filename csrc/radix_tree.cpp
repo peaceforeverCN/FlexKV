@@ -12,12 +12,22 @@
 
 namespace flexkv {
 
+const int64_t *checked_legacy_radix_hashes(const torch::Tensor &hashes,
+                                         int num_blocks) {
+  TORCH_CHECK(num_blocks >= 0 && hashes.dim() == 1 &&
+                  hashes.device().is_cpu() && hashes.is_contiguous() &&
+                  hashes.scalar_type() == torch::kInt64 &&
+                  hashes.size(0) >= num_blocks,
+              "legacy 64-bit radix requires a contiguous CPU int64 vector");
+  return hashes.data_ptr<int64_t>();
+}
+
 // Helper function matching Python's get_hash with boundary check and
 // _has_hashes branch Returns std::nullopt if block_id is out of bounds (like
 // Python returning None) If has_hashes is true, reads from block_hashes_ptr;
 // otherwise computes from token_ids
 static std::optional<HashType>
-get_hash_safe(int64_t *block_hashes_ptr,
+get_hash_safe(const int64_t *block_hashes_ptr,
               int64_t *token_ids_ptr, // Can be nullptr if has_hashes is true
               int block_id, int num_blocks, bool has_hashes,
               int tokens_per_block) {
@@ -290,7 +300,7 @@ void CRadixTreeIndex::validate_insert_target(
   }
 
   const int node_size = last_node->size();
-  auto *block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  const auto *block_hashes_ptr = checked_legacy_radix_hashes(block_hashes, num_blocks);
   if (is_root(last_node)) {
     if (last_node_matched_length != 0 || num_matched_blocks != 0) {
       throw std::runtime_error(stale_match_error);
@@ -348,6 +358,7 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
                                     CRadixNode *last_node,
                                     int num_matched_blocks,
                                     int last_node_matched_length) {
+  const auto *block_hashes_ptr = checked_legacy_radix_hashes(block_hashes, num_blocks);
   if (num_insert_blocks == -1) {
     num_insert_blocks = num_blocks;
   }
@@ -378,7 +389,6 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
   auto &new_block_hashes = new_node->get_block_hashes();
   auto &new_physical_blocks = new_node->get_physical_blocks();
 
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
   auto physical_block_ids_ptr = physical_block_ids.data_ptr<int64_t>();
   for (auto i = 0; i + num_matched_blocks < num_insert_blocks; i++) {
     new_block_hashes.insert(new_block_hashes.end(),
@@ -472,6 +482,7 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
 int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
                            torch::Tensor &evicted_block_hashes,
                            int num_evicted) {
+  checked_legacy_radix_hashes(evicted_block_hashes, 0);
   // Accumulate ALL freed blocks/hashes in vectors (primary eviction + any I2
   // tombstone cascade that overflows num_evicted), then resize_ the output
   // tensors at the end — the cascade can free ancestors beyond num_evicted, so
@@ -703,6 +714,7 @@ void CRadixTreeIndex::dec_swa_lock_only(CRadixNode *swa_boundary) {
 std::shared_ptr<CMatchResult>
 CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
                               bool update_cache_info) {
+  const auto *block_hashes_ptr = checked_legacy_radix_hashes(block_hashes, num_blocks);
   auto current_node = root;
   auto prefix_blocks_num = 0;
   auto last_node_matched_length = 0;
@@ -715,7 +727,6 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
       torch::empty({num_blocks}, torch::dtype(torch::kInt64));
   auto *pb_out = physical_blocks_tensor.data_ptr<int64_t>();
   int64_t pb_write = 0;
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
   HashType child_hash;
 
   // In C++ version, block_hashes is always pre-computed (has_hashes = true)

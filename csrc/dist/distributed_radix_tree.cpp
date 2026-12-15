@@ -369,6 +369,7 @@ RefRadixTree* DistributedRadixTree::remote_tree_refresh() {
 
 std::shared_ptr<CMatchResult> DistributedRadixTree::match_prefix(
   torch::Tensor &block_hashes, int num_blocks, bool update_cache_info) {
+  checked_legacy_radix_hashes(block_hashes, num_blocks);
   // Use shared_lock to safely acquire index without race condition with refresh_worker
   // The shared_lock allows multiple readers but blocks when refresh_worker holds unique_lock
   RefRadixTree *idx = nullptr;
@@ -537,7 +538,8 @@ CRadixNode *RefRadixTree::insert(torch::Tensor &physical_block_ids,
   torch::Tensor &block_hashes, int num_blocks, int num_insert_blocks,
   CRadixNode *node, int num_matched_blocks,
   int last_node_matched_length) {
-  (void)physical_block_ids; (void)block_hashes; (void)num_blocks; (void)num_insert_blocks;
+  checked_legacy_radix_hashes(block_hashes, num_blocks);
+  (void)physical_block_ids; (void)num_insert_blocks;
   (void)node; (void)num_matched_blocks; (void)last_node_matched_length;
   // we do nothing here, since the RefRadixTree is only used for reference and rebuild from remote nodes
   return nullptr;
@@ -550,13 +552,15 @@ int RefRadixTree::evict(torch::Tensor &evicted_blocks, int num_evicted) {
 }
 
 int RefRadixTree::evict(torch::Tensor &evicted_blocks, torch::Tensor &evicted_block_hashes, int num_evicted) {
-  (void)evicted_blocks; (void)evicted_block_hashes; (void)num_evicted;
+  checked_legacy_radix_hashes(evicted_block_hashes, 0);
+  (void)evicted_blocks; (void)num_evicted;
   // we do nothing here, since the RefRadixTree is only used for reference and rebuild from remote nodes
   return 0;
 }
 
 std::shared_ptr<CMatchResult> RefRadixTree::match_prefix(
   torch::Tensor &block_hashes, int num_blocks, bool update_cache_info) {
+  const auto *block_hashes_ptr = checked_legacy_radix_hashes(block_hashes, num_blocks);
   // Increment ref count at entry and guarantee decrement on all exit paths
   RefCntGuard guard{this};
   
@@ -572,7 +576,6 @@ std::shared_ptr<CMatchResult> RefRadixTree::match_prefix(
   auto physical_blocks_tensor = torch::empty({num_blocks}, torch::dtype(torch::kInt64));
   auto *pb_out = physical_blocks_tensor.data_ptr<int64_t>();
   int64_t pb_write = 0;
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
   HashType child_hash;
   
   // node ids stored as int32 tensor (PyTorch lacks uint32 dtype)

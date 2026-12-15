@@ -3,13 +3,16 @@ from copy import copy
 from dataclasses import dataclass, field
 from threading import Lock
 from enum import Enum, auto
-from typing import List, NewType, Optional
+from typing import List, Optional
 import uuid
 
 import numpy as np
 import torch
 
-from flexkv.common.hash_utils import HashType, Hasher, gen_hashes, get_hash_size
+from flexkv.common.hash_utils import (
+    HASH_BITS_LEGACY, HASH_BITS_WIDE, XXH3_128_PROTOCOL, HashType, Hasher, digest_hash128,
+    gen_hashes, gen_hashes128, get_hash_size, hash128_row_to_int, require_hash128_native,
+)
 
 
 def as_immutable_int64_tokens(token_ids) -> np.ndarray:
@@ -42,6 +45,13 @@ def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarr
     namespace_bytes = namespace_key.encode('utf-8')
     namespace_array = np.frombuffer(namespace_bytes, dtype=np.uint8).astype(np.int64)
     return namespace_array
+
+
+def _get_namespace_hash128_seed(namespace: Optional[List[str]]) -> Optional[HashType]:
+    if any(not part or '\x00' in part for part in (namespace or ())):
+        raise ValueError('128-bit hash namespaces require non-empty, NUL-free components')
+    key = _get_namespace_hash_key(namespace)
+    return None if key is None else digest_hash128(key.astype('<i8', copy=False).tobytes())
 
 
 def hash_token(token_ids: np.ndarray, namespace: Optional[List[str]]) -> HashType:
@@ -78,12 +88,18 @@ class SequenceMeta:
 
     namespace_id: Optional[int] = None
 
-    def __init__(self, token_ids: np.ndarray, tokens_per_block: int, namespace: Optional[List[str]] = None):
+    hash_bits: int = HASH_BITS_LEGACY
+
+    def __init__(self, token_ids: np.ndarray, tokens_per_block: int,
+                 namespace: Optional[List[str]] = None, *, hash_bits: int = HASH_BITS_LEGACY):
         assert token_ids.ndim == 1
         assert tokens_per_block > 0
-        
+        if type(hash_bits) is not int or hash_bits not in (HASH_BITS_LEGACY, HASH_BITS_WIDE):
+            raise ValueError('expected a 64-bit or 128-bit block hash protocol')
+
         self.token_ids = token_ids
         self.tokens_per_block = tokens_per_block
+        self.hash_bits = hash_bits
         self.namespace_id = None
         self.block_hashes = np.array([], dtype=np.int64)
         self._has_hashes = False
@@ -117,6 +133,8 @@ class SequenceMeta:
         if block_id >= self.num_blocks:
             return None
         assert self._has_hashes, "Hashes should be generated during initialization"
+        if self.hash_bits == HASH_BITS_WIDE:
+            return hash128_row_to_int(self.block_hashes[block_id])
         return HashType(int(self.block_hashes[block_id].item()))
 
     def gen_hashes(self) -> None:
@@ -124,19 +142,33 @@ class SequenceMeta:
             return
         assert self.token_ids.ndim == 1
 
-        hasher = self._create_initialized_hasher()
-
-        self.block_hashes = gen_hashes(self.token_ids, self.tokens_per_block, hasher)
-
-        assert self.block_hashes.ndim == 1
-        assert self.block_hashes.size == self.num_blocks
-        assert self.block_hashes.itemsize == get_hash_size()
+        if self.hash_bits == HASH_BITS_WIDE:
+            self.namespace_id = _get_namespace_hash128_seed(self._namespace)
+            self.block_hashes = gen_hashes128(self.token_ids, self.tokens_per_block, self.namespace_id)
+        else:
+            if get_hash_size() != 8:
+                raise RuntimeError('legacy XXH64 requires the 8-byte FlexKV native ABI')
+            hasher = self._create_initialized_hasher()
+            self.block_hashes = gen_hashes(self.token_ids, self.tokens_per_block, hasher)
+        self.validate_hashes(self.hash_bits)
         self._has_hashes = True
+
+    def validate_hashes(self, hash_bits: int) -> None:
+        hashes = self.block_hashes
+        if self.hash_bits != hash_bits:
+            raise ValueError(f'block hash protocol mismatch: expected {hash_bits} bits, got {self.hash_bits}')
+        if hash_bits == HASH_BITS_WIDE:
+            valid = hashes.dtype == np.uint64 and hashes.shape == (self.num_blocks, 2)
+        else:
+            valid = hashes.dtype in (np.uint64, np.int64) and hashes.shape == (self.num_blocks,)
+        if not valid or not hashes.flags.c_contiguous or not hashes.flags.aligned:
+            raise ValueError(f'invalid array for {hash_bits}-bit block hash protocol')
 
     def block_hashes_i64(self):
         self.gen_hashes()
+        self.validate_hashes(self.hash_bits)
         tensor = getattr(self, "_block_hashes_i64", None)
-        if (tensor is None or tensor.numel() != self.block_hashes.size
+        if (tensor is None or tuple(tensor.shape) != self.block_hashes.shape
                 or tensor.data_ptr() != self.block_hashes.ctypes.data):
             tensor = torch.from_numpy(self.block_hashes.view(np.int64))
             self._block_hashes_i64 = tensor
@@ -164,9 +196,12 @@ def _same_token_prefix(stored, tokens, end):
 class PreparedPrefix:
     """Shared immutable IDs with one namespace-seeded lazy hash chain."""
 
-    def __init__(self, token_ids, tokens_per_block, namespace=None):
+    def __init__(self, token_ids, tokens_per_block, namespace=None, *, hash_bits=HASH_BITS_LEGACY):
         if isinstance(tokens_per_block, bool) or not isinstance(tokens_per_block, int) or tokens_per_block <= 0:
             raise ValueError("tokens_per_block must be a positive integer")
+        if type(hash_bits) is not int or hash_bits not in (HASH_BITS_LEGACY, HASH_BITS_WIDE):
+            raise ValueError("Invalid prepared prefix hash protocol")
+        self.hash_bits = hash_bits
         self.tokens = as_immutable_int64_tokens(token_ids)
         self.tokens_per_block = tokens_per_block
         self.namespace = tuple(namespace or ())
@@ -179,23 +214,33 @@ class PreparedPrefix:
 
     def __getstate__(self):
         sequence = self.sequence()
-        return self.tokens, self.tokens_per_block, self.namespace, sequence, self.transport_id
+        sequence.validate_hashes(self.hash_bits)
+        legacy = self.tokens, self.tokens_per_block, self.namespace, sequence, self.transport_id
+        # Keep the old five-field wire compatible, but make an old decoder
+        # reject the wide state before accepting an untagged digest.
+        return legacy if self.hash_bits == HASH_BITS_LEGACY else (*legacy, XXH3_128_PROTOCOL)
 
     def __setstate__(self, state):
-        tokens, page_size, namespace, sequence, transport_id = state
-        self.__init__(tokens, page_size, namespace)
+        if len(state) == 5:
+            hash_bits = HASH_BITS_LEGACY
+        elif len(state) == 6 and state[5] == XXH3_128_PROTOCOL:
+            require_hash128_native()
+            hash_bits = HASH_BITS_WIDE
+        else:
+            raise ValueError("Invalid prepared prefix transport protocol")
+        tokens, page_size, namespace, sequence, transport_id = state[:5]
+        self.__init__(tokens, page_size, namespace, hash_bits=hash_bits)
         if (not isinstance(transport_id, str) or len(transport_id) != 32
                 or any(c not in "0123456789abcdef" for c in transport_id)):
             raise ValueError("Invalid prepared prefix transport identity")
         self.transport_id = transport_id
         if (not isinstance(sequence, SequenceMeta)
                 or sequence.tokens_per_block != page_size
+                or sequence.hash_bits != hash_bits
                 or tuple(sequence._namespace or ()) != self.namespace
-                or not np.array_equal(sequence.token_ids, self.tokens)
-                or sequence.block_hashes.ndim != 1
-                or len(sequence.block_hashes) != len(self.tokens) // page_size
-                or sequence.block_hashes.dtype not in (np.dtype(np.uint64), np.dtype(np.int64))):
+                or not np.array_equal(sequence.token_ids, self.tokens)):
             raise ValueError("Invalid prepared prefix transport state")
+        sequence.validate_hashes(hash_bits)
         self._sequence = copy(sequence)
         self._sequence.token_ids = self.tokens
         self._sequence.block_hashes = sequence.block_hashes.copy()
@@ -216,11 +261,13 @@ class PreparedPrefix:
             if self._sequence is None:
                 self._sequence = SequenceMeta(
                     self.tokens, self.tokens_per_block,
-                    list(self.namespace) if self.namespace else None,
+                    list(self.namespace) if self.namespace else None, hash_bits=self.hash_bits,
                 )
             return self._sequence
 
-    def covers(self, token_ids, tokens_per_block, namespace):
+    def covers(self, token_ids, tokens_per_block, namespace, *, hash_bits=HASH_BITS_LEGACY):
+        if hash_bits != self.hash_bits:
+            raise ValueError("Prepared prefix hash protocol mismatch")
         if tokens_per_block != self.tokens_per_block or tuple(namespace or ()) != self.namespace:
             return False
         ids = np.asarray(token_ids)
@@ -229,8 +276,8 @@ class PreparedPrefix:
         end = len(ids) // self.tokens_per_block * self.tokens_per_block
         return end <= len(self.tokens) and _same_token_prefix(self.tokens, ids, end)
 
-    def match(self, token_ids, tokens_per_block, namespace):
-        if not self.covers(token_ids, tokens_per_block, namespace):
+    def match(self, token_ids, tokens_per_block, namespace, *, hash_bits=HASH_BITS_LEGACY):
+        if not self.covers(token_ids, tokens_per_block, namespace, hash_bits=hash_bits):
             return None
         end = len(token_ids) // self.tokens_per_block * self.tokens_per_block
         sequence = self.sequence()
@@ -275,4 +322,5 @@ class _PreparedPrefixProbe:
         return self.prefix.tokens_per_block
 
     def sequence(self):
-        return self.prefix.match(self.prefix.tokens[:self.length], self.tokens_per_block, self.prefix.namespace)
+        return self.prefix.match(self.prefix.tokens[:self.length], self.tokens_per_block,
+                                 self.prefix.namespace, hash_bits=self.prefix.hash_bits)
