@@ -393,6 +393,7 @@ class _MooncakePutSDK:
     def __init__(self):
         self.values = {}
         self.writes = []
+        self.reads = []
         self.exists_calls = []
         self.entered = threading.Event()
         self.allow_put = threading.Event()
@@ -416,6 +417,20 @@ class _MooncakePutSDK:
             self.values[key] = ctypes.string_at(pointer, size)
         self.writes.extend(keys)
         return [0] * len(keys)
+
+    def batch_get_into(self, keys, pointers, sizes):
+        import ctypes
+
+        self.reads.append(list(keys))
+        results = []
+        for key, pointer, size in zip(keys, pointers, sizes, strict=True):
+            payload = self.values.get(key)
+            if payload is not None and len(payload) == size:
+                ctypes.memmove(pointer, payload, size)
+                results.append(size)
+            else:
+                results.append(-1)
+        return results
 
 
 def _mooncake_swa_case(swa_enabled=True, num_blocks=3):
@@ -610,3 +625,223 @@ def test_mooncake_swa_only_writer_failure_reports_no_transferred_bytes():
     assert key not in sdk.values
     assert sdk.writes == []
     assert manager.cpu_cache_engine.swa_pool.num_used == 1
+
+
+@pytest.fixture
+def store_key_case(monkeypatch):
+    import torch
+
+    from flexkv.common.block import PreparedPrefix
+    from flexkv.external.mooncake_store_keys import PoolKind
+    from flexkv.external.mooncake_store_utils import (
+        MooncakeStoreCacheEngine, MooncakeStoreClient, MooncakeStoreConfig,
+    )
+    from flexkv.prefetch.planner import MooncakeChunkPlanner, PrefetchContext
+    from flexkv.transfer.backends import MooncakeStoreBackend
+
+    sdk = _MooncakePutSDK()
+    config = MooncakeStoreConfig(max_put_batch_bytes=4, max_get_batch_bytes=4)
+    client = MooncakeStoreClient(config, defer_setup=True)
+    client._is_setup, client._store = True, sdk
+    monkeypatch.setattr(MooncakeStoreConfig, "from_file", lambda *_, **__: config)
+    monkeypatch.setattr(
+        "flexkv.external.mooncake_store_utils.MooncakeStoreClient", Mock(return_value=client),
+    )
+    cache_config = SimpleNamespace(
+        tokens_per_block=1, mooncake_store_pp_rank=1, mooncake_store_pp_size=4,
+        mooncake_store_node_layer_start=3, mooncake_store_node_layer_end=6,
+        mooncake_store_total_layers=12, mooncake_store_layout_version="layout7",
+    )
+    remote = MooncakeStoreCacheEngine(cache_config)
+    backend = MooncakeStoreBackend(cache_config, PoolKind.KV)
+    backend.mooncake_client = client
+    backend._cpu_buffer = torch.tensor([11, 12, 21, 22, 0, 0, 0, 0], dtype=torch.uint8)
+    backend.block_size_bytes = 2
+    planner = MooncakeChunkPlanner.__new__(MooncakeChunkPlanner)
+    planner.block_size = 1
+    planner.cache = SimpleNamespace(remote_cache_engine=remote)
+    planner.engine = SimpleNamespace(cache_config=cache_config)
+    planner._bootstrap_query_client = client
+
+    def prepared(bits=64, count=2, pool=None):
+        tokens = np.arange(count, dtype=np.int64)
+        prefix = PreparedPrefix(tokens, 1, hash_bits=bits)
+        context = PrefetchContext(tokens, None, 0, bootstrap_query=True, prepared_prefix=prefix)
+        if pool is not None:
+            context.checkpoint_pool = pool
+        return context, prefix.sequence()
+
+    try:
+        yield sdk, remote, backend, planner, prepared
+    finally:
+        client.shutdown_get_workers()
+
+
+def _store_key_op(hashes, direction, pool):
+    return SimpleNamespace(
+        transfer_op_id=1, transfer_type=direction, valid_block_num=2,
+        pool_id=pool, mooncake_store_block_hashes=hashes, mooncake_store_swa_block_hashes=None,
+    )
+
+
+@pytest.mark.parametrize("wide", [False, True], ids=["legacy", "xxh3-128"])
+def test_mooncake_exists_get_put_share_object_keys(store_key_case, wide):
+    from flexkv.common.pool import PoolId
+    from flexkv.external.mooncake_store_keys import XXH3_128_STORE_PROTOCOL
+
+    sdk, remote, backend, planner, prepared = store_key_case
+    suffix = "_FlexKV_lv_layout7_pp_rank_1_of_4"
+    if wide:
+        remote.key_protocol = backend.key_protocol = XXH3_128_STORE_PROTOCOL
+        context, sequence = prepared(128)
+        sequence.block_hashes[:] = [[0xfedcba9876543210, 1], [0xfedcba9876543210, 2]]
+        keys = [
+            "xxh3-128-v1:0000000000000001fedcba9876543210" + suffix,
+            "xxh3-128-v1:0000000000000002fedcba9876543210" + suffix,
+        ]
+        with np.printoptions(formatter={"int": lambda _: "hidden"}):
+            assert str(sequence.block_hashes[0]) == str(sequence.block_hashes[1])
+    else:
+        context, sequence = prepared()
+        sequence.block_hashes = np.array([-7, (1 << 63) - 1], dtype=np.int64)
+        keys = ["-7" + suffix, "9223372036854775807" + suffix]
+
+    src, dst = np.array([0, 1]), np.array([2, 3])
+    put = _store_key_op(sequence.block_hashes, TransferType.H2REMOTE, PoolId.FULL_KV)
+    get = _store_key_op(sequence.block_hashes, TransferType.REMOTE2H, PoolId.FULL_KV)
+    with np.printoptions(formatter={"int": lambda _: "hidden"}):
+        assert backend.transfer_blocks(None, put, src, dst) == ((True, True), 4)
+    assert sdk.writes == keys and list(sdk.values.values()) == [bytes([11, 12]), bytes([21, 22])]
+    assert remote.match(sequence).kv_matched_blocks == 2
+    assert sdk.exists_calls[-1] == keys
+    with np.printoptions(threshold=1, edgeitems=0, formatter={"int": lambda _: "???"}):
+        assert planner._query_impl(context) == (sequence, 2)
+        assert sdk.exists_calls[-1] == keys
+        assert backend.transfer_blocks(None, get, src, dst[::-1]) == ((True, True), 4)
+    assert sdk.reads == [keys]
+    assert backend._cpu_buffer.tolist()[4:] == [21, 22, 11, 12]
+
+
+@pytest.mark.parametrize("bad", [
+    "legacy-rows", "legacy-tagged", "legacy-overflow", "legacy-overflow-text", "legacy-extra",
+    "wide-scalar", "wide-signed", "wide-extra", "wide-wrong-lanes", "wide-mamba", "wide-swa",
+    "wide-native-mismatch", "wrong-version",
+])
+def test_mooncake_rejects_bad_key_batches_before_io(store_key_case, monkeypatch, bad):
+    from flexkv.common.pool import PoolId
+    from flexkv.external.mooncake_store_keys import PoolKind, XXH3_128_STORE_PROTOCOL
+
+    sdk, remote, backend, planner, prepared = store_key_case
+    pool = {"wide-mamba": PoolId.MAMBA, "wide-swa": PoolId.SWA}.get(bad, PoolId.FULL_KV)
+    wide = bad.startswith("wide-")
+    context, sequence = prepared(128 if wide else 64, pool=pool)
+    if wide:
+        remote.key_protocol = backend.key_protocol = XXH3_128_STORE_PROTOCOL
+    if bad == "wrong-version":
+        remote.key_protocol = backend.key_protocol = "xxh3-128-v2"
+    if pool == PoolId.MAMBA:
+        remote._mamba_enabled = True
+        backend.pool_kind = PoolKind.MAMBA
+    if pool == PoolId.SWA:
+        remote._swa_enabled = True
+        backend.pool_kind = PoolKind.SWA
+    hashes = {
+        "legacy-rows": lambda: np.ones((2, 2), dtype=np.uint64),
+        "legacy-tagged": lambda: ["7", "xxh3-128-v2:" + "a" * 32],
+        "legacy-overflow": lambda: [7, 1 << 64],
+        "legacy-overflow-text": lambda: ["7", str(1 << 64)],
+        "legacy-extra": lambda: [7, 8, 9],
+        "wide-scalar": lambda: np.ones(2, dtype=np.uint64),
+        "wide-signed": lambda: sequence.block_hashes.view(np.int64),
+        "wide-extra": lambda: np.ones((3, 2), dtype=np.uint64),
+        "wide-wrong-lanes": lambda: np.ones((2, 3), dtype=np.uint64),
+    }.get(bad, lambda: sequence.block_hashes)()
+    sequence.block_hashes = hashes
+    rejection = ValueError
+    if bad == "wide-native-mismatch":
+        from flexkv import c_ext
+
+        monkeypatch.setattr(c_ext, "HASH128_ABI", 2)
+        rejection = RuntimeError
+    planner._bootstrap_query_client = None
+    factory = Mock(side_effect=AssertionError("must reject before creating the Store client"))
+    monkeypatch.setattr("flexkv.external.mooncake_store_utils.MooncakeStoreClient", factory)
+    with pytest.raises(rejection):
+        remote.match(sequence)
+    with pytest.raises(rejection):
+        planner._query_impl(context)
+    factory.assert_not_called()
+
+    slots = np.array([0, 1])
+    put = _store_key_op(hashes, TransferType.H2REMOTE, pool)
+    get = _store_key_op(hashes, TransferType.REMOTE2H, pool)
+    if pool == PoolId.SWA:
+        put.mooncake_store_swa_block_hashes = get.mooncake_store_swa_block_hashes = hashes
+    assert backend.transfer_blocks(None, put, slots, slots) == ((False, False), 0)
+    assert backend.transfer_blocks(None, get, slots, slots) == ((False, False), 0)
+    with pytest.raises(rejection):
+        backend.submit_read(get, slots, slots)
+    assert not (sdk.exists_calls or sdk.reads or sdk.writes)
+
+
+def test_mooncake_unnegotiated_query_rejects_wide_prefix_before_io(store_key_case):
+    sdk, remote, _, planner, prepared = store_key_case
+    context, sequence = prepared(128, count=0)
+    with pytest.raises(ValueError, match="protocol mismatch"):
+        remote.match(sequence)
+    with pytest.raises(ValueError, match="protocol mismatch"):
+        planner._query_impl(context)
+    assert not sdk.exists_calls
+
+
+def test_mooncake_planner_validates_later_batches_before_first_exists(store_key_case):
+    sdk, _, _, planner, prepared = store_key_case
+    context, sequence = prepared(count=257)
+    sequence.block_hashes = [7] * 256 + [np.array([7, 1], dtype=np.uint64)]
+    with pytest.raises(ValueError):
+        planner._query_impl(context)
+    assert not sdk.exists_calls and not context.query_published
+
+
+def test_mooncake_legacy_key_goldens():
+    from flexkv.external.mooncake_store_keys import PoolKind, build_key
+
+    assert build_key(np.uint64((1 << 64) - 1), PoolKind.KV) == "18446744073709551615_FlexKV"
+    assert build_key(np.int64(-(1 << 63)), PoolKind.KV) == "-9223372036854775808_FlexKV"
+    assert build_key("0007", PoolKind.SWA) == "0007_FlexKV_swa"
+    assert build_key(np.str_("0007"), PoolKind.KV) == "0007_FlexKV"
+    assert build_key("abc", PoolKind.SWA, pp_rank=2, pp_size=4) == "abc_FlexKV_swa_pp_rank_2_of_4"
+    assert build_key(7, PoolKind.MAMBA) == "7_FlexKV_mamba"
+    tags = dict(pp_rank=2, pp_size=4, node_layer_start=2, node_layer_end=6,
+                total_layers=12, layout_version="layout7", mamba_draft_tail_tag="abc")
+    assert build_key(7, PoolKind.MAMBA, **tags) == "7_FlexKV_mamba_draft_tail_v1_abc_lv_layout7_pp_rank_2_of_4"
+    assert build_key(7, PoolKind.MAMBA, **dict(tags, node_layer_start=0, node_layer_end=12)) == (
+        "7_FlexKV_mamba_draft_tail_v1_abc_lv_layout7"
+    )
+
+
+def test_mooncake_wide_key_requires_type_version_and_both_words():
+    from flexkv.external.mooncake_store_keys import (
+        PoolKind, StoreHash128, XXH3_128_STORE_PROTOCOL, build_key,
+    )
+
+    protocol = XXH3_128_STORE_PROTOCOL
+    for bad in (-1, 1 << 128, True, 2.0):
+        with pytest.raises(ValueError):
+            StoreHash128(bad)
+    digest = StoreHash128((1 << 128) - 1)
+    assert build_key(digest, PoolKind.KV, key_protocol=protocol) == (
+        "xxh3-128-v1:ffffffffffffffffffffffffffffffff_FlexKV"
+    )
+    with pytest.raises(ValueError):
+        build_key(digest, PoolKind.KV)
+    with pytest.raises(ValueError):
+        build_key(digest, PoolKind.KV, key_protocol="xxh3-128-v2")
+    with pytest.raises(ValueError):
+        build_key(7, PoolKind.KV, key_protocol=protocol)
+    for kind in (PoolKind.SWA, PoolKind.MAMBA):
+        with pytest.raises(ValueError):
+            build_key(digest, kind, key_protocol=protocol)
+    for raw in ("[7 0]", "xxh3-128-v1:" + "0" * 32, np.array([7, 0], dtype=np.uint64)):
+        with pytest.raises(ValueError):
+            build_key(raw, PoolKind.KV)

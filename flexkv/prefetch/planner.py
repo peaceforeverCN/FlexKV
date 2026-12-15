@@ -320,7 +320,9 @@ class MooncakeChunkPlanner:
         # Network queries occur without the radix lock. The query client belongs
         # exclusively to this executor, not foreground GET/PUT. Only the local
         # boundary match below takes the cache lock, for one radix walk.
-        from flexkv.external.mooncake_store_keys import PoolKind
+        from flexkv.external.mooncake_store_keys import (
+            PoolKind, XXH64_STORE_PROTOCOL, store_hash_bits, store_sequence_hashes,
+        )
         from flexkv.external.mooncake_store_utils import (
             MooncakeStoreClient,
             MooncakeStoreConfig,
@@ -330,28 +332,25 @@ class MooncakeChunkPlanner:
             return None, 0
         with context.query_lock:
             prefix = context.prepared_prefix
+        remote = self.cache.remote_cache_engine
+        key_protocol = getattr(remote, "key_protocol", XXH64_STORE_PROTOCOL)
+        checkpoint_kind = {
+            PoolId.SWA: PoolKind.SWA,
+            PoolId.MAMBA: PoolKind.MAMBA,
+        }.get(context.checkpoint_pool)
+        hash_bits = store_hash_bits(key_protocol, checkpoint_kind or PoolKind.KV)
         sequence = (
-            prefix.match(context.tokens, self.block_size, context.namespace)
+            prefix.match(context.tokens, self.block_size, context.namespace, hash_bits=hash_bits)
             if prefix is not None
             else None
         )
+        sequence_from_prefix = sequence is not None
         if sequence is None:
+            if key_protocol != XXH64_STORE_PROTOCOL:
+                raise ValueError("XXH3-128 Mooncake Store query requires a matching prepared prefix")
             sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
-        client = (
-            self._bootstrap_query_client
-            if context.bootstrap_query
-            else self._query_client
-        )
-        if client is None:
-            config = MooncakeStoreConfig.from_file(
-                self.engine.cache_config, override_global_segment_size=0
-            )
-            client = MooncakeStoreClient(config, query_only=True, background_query_setup=True)
-            if context.bootstrap_query:
-                self._bootstrap_query_client = client
-            else:
-                self._query_client = client
-        remote = self.cache.remote_cache_engine
+        # Validate all rows before creating a query client or querying a batch.
+        block_hashes = store_sequence_hashes(sequence, key_protocol, checkpoint_kind or PoolKind.KV)
         # Anchor the scan at the boundary a transfer could resume from, not at
         # token 0. Publication is contiguous by construction (_pin_prefix
         # asserts the published prefix is resident, and _commit_deferred_insert
@@ -375,7 +374,7 @@ class MooncakeChunkPlanner:
             if (
                 sequence.num_blocks <= covered
                 and start_block >= observed_start
-                and prefix.covers(context.tokens, self.block_size, context.namespace)
+                and sequence_from_prefix
             ):
                 context.checkpoints = tuple(
                     end for end in observed_checkpoints if end <= len(context.tokens)
@@ -394,21 +393,31 @@ class MooncakeChunkPlanner:
                     (sequence.num_blocks, start_block, matched, context.checkpoints),
                 )
                 return sequence, matched
+        client = (
+            self._bootstrap_query_client
+            if context.bootstrap_query
+            else self._query_client
+        )
+        if client is None and start_block < sequence.num_blocks:
+            config = MooncakeStoreConfig.from_file(
+                self.engine.cache_config, override_global_segment_size=0
+            )
+            client = MooncakeStoreClient(config, query_only=True, background_query_setup=True)
+            if context.bootstrap_query:
+                self._bootstrap_query_client = client
+            else:
+                self._query_client = client
         matched = start_block
         checkpoints = []
         metadata_fault = False
         bounded_query = getattr(client, "batch_exists_bounded", None)
-        checkpoint_kind = {
-            PoolId.SWA: PoolKind.SWA,
-            PoolId.MAMBA: PoolKind.MAMBA,
-        }.get(context.checkpoint_pool)
         for begin in range(start_block, sequence.num_blocks, 256):
             if context.cancel_query.is_set():
                 break
-            hashes = sequence.block_hashes[begin : begin + 256]
-            keys = [remote._build_pool_key(str(h), PoolKind.KV) for h in hashes]
+            hashes = block_hashes[begin : begin + 256]
+            keys = [remote._build_pool_key(h, PoolKind.KV) for h in hashes]
             checkpoint_keys = (
-                [remote._build_pool_key(str(h), checkpoint_kind) for h in hashes]
+                [remote._build_pool_key(h, checkpoint_kind) for h in hashes]
                 if checkpoint_kind is not None else []
             )
             if bounded_query is not None:

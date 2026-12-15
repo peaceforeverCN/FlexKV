@@ -39,7 +39,10 @@ from flexkv.common.debug import flexkv_logger
 from flexkv.common.type import MatchResultAccel
 
 # from flexkv.common.config import CacheConfig
-from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_mamba_draft_tail_tag
+from flexkv.external.mooncake_store_keys import (
+    PoolKind, StoreHash, StoreHashes, XXH64_STORE_PROTOCOL, build_key,
+    build_mamba_draft_tail_tag, store_sequence_hashes,
+)
 
 if TYPE_CHECKING:
     from flexkv.common.config import CacheConfig
@@ -1437,6 +1440,8 @@ class MooncakeStoreCacheEngine:
 
     # Special sentinel returned in matched_pos so the GET path can branch.
     MATCHED_POS = "global"
+    # Internal formatter contract; no production capability/config selects wide.
+    key_protocol = XXH64_STORE_PROTOCOL
 
     def __init__(
         self,
@@ -1489,7 +1494,7 @@ class MooncakeStoreCacheEngine:
     def mamba_enabled(self) -> bool:
         return getattr(self, "_mamba_enabled", False)
 
-    def _build_pool_key(self, block_hash: str, kind: PoolKind) -> str:
+    def _build_pool_key(self, block_hash: StoreHash, kind: PoolKind) -> str:
         return build_key(
             block_hash,
             kind,
@@ -1500,6 +1505,7 @@ class MooncakeStoreCacheEngine:
             total_layers=self.total_layers,
             layout_version=self.layout_version or None,
             mamba_draft_tail_tag=getattr(self, "mamba_draft_tail_tag", ""),
+            key_protocol=self.key_protocol,
         )
 
     def _query_statuses(self, keys):
@@ -1516,7 +1522,7 @@ class MooncakeStoreCacheEngine:
                 break
         return matched
 
-    def _joint_match_length(self, block_hashes: List[str]) -> Tuple[int, int, int]:
+    def _joint_match_length(self, block_hashes: StoreHashes) -> Tuple[int, int, int]:
         """Return (joint_matched, kv_matched, swa_hit_blocks).
 
         Semantics
@@ -1571,7 +1577,7 @@ class MooncakeStoreCacheEngine:
                 break
         return joint_matched, kv_matched, joint_matched
 
-    def _mamba_match_length(self, block_hashes: List[str]) -> Tuple[int, int]:
+    def _mamba_match_length(self, block_hashes: StoreHashes) -> Tuple[int, int]:
         """Return Full prefix length and its deepest complete checkpoint.
 
         A checkpoint is keyed by the same prefix hash as Full, in an independent
@@ -1597,13 +1603,13 @@ class MooncakeStoreCacheEngine:
     def mamba_tail_key_exists(self, tail_hash: str) -> bool:
         if not self.mamba_enabled:
             return False
-        key = self._build_pool_key(str(tail_hash), PoolKind.MAMBA)
+        key = self._build_pool_key(tail_hash, PoolKind.MAMBA)
         return self.mooncake_store_client.batch_exists([key]) > 0
 
     def swa_tail_key_exists(self, tail_hash: str) -> Optional[bool]:
         if not self._swa_enabled:
             return False
-        key = self._build_pool_key(str(tail_hash), PoolKind.SWA)
+        key = self._build_pool_key(tail_hash, PoolKind.SWA)
         result = self._query_statuses([key])
         return bool(result[0]) if result and result[0] in (0, 1) else None
 
@@ -1639,6 +1645,12 @@ class MooncakeStoreCacheEngine:
 
     def match(self, sequence_meta: SequenceMeta) -> MatchResultAccel:
         """KV longest prefix + optional SWA tail joint hit (single RPC)."""
+        kind = PoolKind.KV
+        if self.mamba_enabled:
+            kind = PoolKind.MAMBA
+        elif self._swa_enabled:
+            kind = PoolKind.SWA
+        block_hashes = store_sequence_hashes(sequence_meta, self.key_protocol, kind)
         n_blocks = sequence_meta.num_blocks
         if n_blocks == 0:
             return MatchResultAccel(
@@ -1651,7 +1663,6 @@ class MooncakeStoreCacheEngine:
                 matched_pos=self.MATCHED_POS,
             )
 
-        block_hashes = [str(sequence_meta.block_hashes[i]) for i in range(n_blocks)]
         if self.mamba_enabled:
             full_hit, state_hit = self._mamba_match_length(block_hashes)
             # Like the local radix engine, report Full coverage independently.

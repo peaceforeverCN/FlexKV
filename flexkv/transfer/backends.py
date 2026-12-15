@@ -66,6 +66,7 @@ from flexkv.external.mooncake_fault_inject import (
     inject_mooncake_fault,
     is_mooncake_fault_inject_enabled,
 )
+from flexkv.external.mooncake_store_keys import XXH64_STORE_PROTOCOL
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from flexkv.transfer.worker_op import WorkerTransferOp
@@ -907,6 +908,8 @@ class MooncakeStoreBackend(StorageBackend):
     # Keys and pointers are computed on the host and nothing here feeds CUDA,
     # so do not pay a pinned host allocation per op for the block ids.
     needs_pinned_block_ids = False
+    # The runtime has no wider protocol negotiation; do not infer from op shape.
+    key_protocol = XXH64_STORE_PROTOCOL
 
     def __init__(
         self,
@@ -1069,7 +1072,9 @@ class MooncakeStoreBackend(StorageBackend):
         src_block_ids: torch.Tensor,
         dst_block_ids: torch.Tensor,
     ) -> Tuple[List[int], List[int], List[str]]:
-        from flexkv.external.mooncake_store_keys import PoolKind, build_key
+        from flexkv.external.mooncake_store_keys import (
+            PoolKind, build_key, store_hashes_for_keys,
+        )
 
         cpu_block_ids = (
             dst_block_ids if op.transfer_type == TransferType.REMOTE2H
@@ -1079,45 +1084,31 @@ class MooncakeStoreBackend(StorageBackend):
             # Each request contributes one (CPU slot id, tail_hash) pair; after
             # batch merging both lists hold N entries in the same order.
             hashes = op.mooncake_store_swa_block_hashes
-            if hashes is None:
-                raise ValueError(
-                    "SWA mooncake transfer requires "
-                    "mooncake_store_swa_block_hashes")
-            if len(hashes) != len(cpu_block_ids):
-                raise ValueError(
-                    "SWA mooncake transfer requires len(swa_block_hashes) == "
-                    f"len(cpu_block_ids): got {len(hashes)} vs "
-                    f"{len(cpu_block_ids)}")
-            raw = [str(h) for h in hashes]
-        elif self.pool_kind == PoolKind.MAMBA:
-            hashes = op.mooncake_store_block_hashes
-            if (op.pool_id != PoolId.MAMBA
-                    or op.mooncake_store_swa_block_hashes is not None
-                    or hashes is None or len(hashes) != len(cpu_block_ids)):
-                raise ValueError("Mamba Mooncake transfer requires one checkpoint hash per Mamba slot")
-            if any(int(b) < 0 for b in cpu_block_ids):
-                raise ValueError("Mamba Mooncake transfer requires nonnegative CPU slots")
-            raw = [str(h) for h in hashes]
         else:
             hashes = op.mooncake_store_block_hashes
-            assert hashes is not None
-            raw = list(hashes)
-
-        base_ptr = self._cpu_buffer.data_ptr()
-        size = self.block_size_bytes
-        ptrs = [base_ptr + int(b) * size for b in cpu_block_ids]
+            if self.pool_kind == PoolKind.MAMBA:
+                if (op.pool_id != PoolId.MAMBA
+                        or op.mooncake_store_swa_block_hashes is not None):
+                    raise ValueError("Mamba Mooncake transfer requires checkpoint hashes")
+                if any(int(b) < 0 for b in cpu_block_ids):
+                    raise ValueError("Mamba Mooncake transfer requires nonnegative CPU slots")
+        digests = store_hashes_for_keys(hashes, self.key_protocol, len(cpu_block_ids), self.pool_kind)
         keys = [
             build_key(
-                h, self.pool_kind,
+                digest, self.pool_kind,
                 pp_rank=self.pp_rank, pp_size=self.pp_size,
                 node_layer_start=self.node_layer_start,
                 node_layer_end=self.node_layer_end,
                 total_layers=self.total_layers,
                 layout_version=self.layout_version or None,
                 mamba_draft_tail_tag=self.mamba_draft_tail_tag,
+                key_protocol=self.key_protocol,
             )
-            for h in raw[:len(ptrs)]
+            for digest in digests
         ]
+        base_ptr = self._cpu_buffer.data_ptr()
+        size = self.block_size_bytes
+        ptrs = [base_ptr + int(b) * size for b in cpu_block_ids]
         return ptrs, [size] * len(ptrs), keys
 
     def transfer(
