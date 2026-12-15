@@ -277,6 +277,7 @@ def _pp_ring_restore_connector(*, tail=True):
     connector.page_size = 2
     connector._mamba_draft_tail_pages = 2 if tail else 0
     connector._mamba_state_groups = [{"name": "state"}]
+    connector._mamba_num_gpu_slots = 16
     connector._pending_lookups.clear()
     connector._pending_lookup_contexts = {}
     del connector._pop_context  # Use the lookup context recorded by the real connector.
@@ -356,6 +357,148 @@ def test_pp_ring_sync_draft_only_restore_reports_terminal_result(tail, status):
             connector.retrieve_kv("r", slots, mamba_draft_gpu_blocks=pages)
 
 
+@pytest.mark.parametrize("status", ["success", "failed", "cancelled", "timeout", "notfound", "not_found", None])
+def test_pp_stage_restore_receipts_require_true_child_terminal(status):
+    connector = _pp_ring_restore_connector(tail=False)
+    connector.enable_layerwise = False
+    connector.defer_retrieve_wait = True
+    connector._pending_lookups = {"a": 7, "b": 8}
+    connector._launch_pp_stage_load = MagicMock(side_effect=[107, 108])
+    connector._wait_pp_stage_load = MagicMock(return_value={
+        107: SimpleNamespace(status=status), 108: SimpleNamespace(status="success"),
+    })
+    assert connector.retrieve_kv_launch("a", torch.arange(4), state_slot=1)
+    assert connector.retrieve_kv_launch("b", torch.arange(4, 8), state_slot=2)
+
+    if status in {"success", "failed", "cancelled"}:
+        assert connector.settle_pp_stage_restore_receipts(["b", "a"]) == (
+            connector_module.PPStageRestoreReceipt("b", 0, 8, 108, "success"),
+            connector_module.PPStageRestoreReceipt("a", 0, 7, 107, status),
+        )
+        assert connector._pending_retrieves == []
+    else:
+        with pytest.raises(RuntimeError, match="not completely drained"):
+            connector.settle_pp_stage_restore_receipts(["b", "a"])
+        assert [entry.rid for entry in connector._pending_retrieves] == ["a", "b"]
+    connector._wait_pp_stage_load.assert_called_once_with([108, 107], timeout=30.0)
+    assert all(call.kwargs["skip_pp"] for call in connector._sync_ctx.scatter.call_args_list)
+
+
+def test_pp_stage_restore_receipt_drains_only_the_selected_rid():
+    connector = _pp_ring_restore_connector(tail=False)
+    connector.enable_layerwise = False
+    connector.defer_retrieve_wait = True
+    connector._pending_lookups = {"a": 7, "b": 8}
+    connector._launch_pp_stage_load = MagicMock(side_effect=[107, 108])
+    connector._wait_pp_stage_load = MagicMock(return_value={108: SimpleNamespace(status="failed")})
+    assert connector.retrieve_kv_launch("a", torch.arange(4), state_slot=1)
+    assert connector.retrieve_kv_launch("b", torch.arange(4, 8), state_slot=2)
+
+    assert connector.settle_pp_stage_restore_receipts(["b"]) == (
+        connector_module.PPStageRestoreReceipt("b", 0, 8, 108, "failed"),
+    )
+    assert [entry.rid for entry in connector._pending_retrieves] == ["a"]
+    connector._wait_pp_stage_load.assert_called_once_with([108], timeout=30.0)
+
+
+@pytest.mark.parametrize("status, failed", [("success", 0), ("failed", 1)])
+def test_pp_stage_strict_seal_consumes_child_receipts(status, failed):
+    connector = _pp_ring_restore_connector()
+    connector.enable_layerwise = False
+    connector.defer_retrieve_wait = True
+    connector._pending_lookups["r"] = 7
+    context = connector._new_op_context("lookup", "r", task_id=7)
+    context.mamba_draft_only = True
+    connector._pending_lookup_contexts["r"] = context
+    connector._launch_pp_stage_load = MagicMock(return_value=107)
+    connector._wait_pp_stage_load = MagicMock(return_value={107: SimpleNamespace(status=status)})
+    assert connector.retrieve_kv_launch(
+        "r", torch.empty(0, dtype=torch.int64),
+        mamba_draft_gpu_blocks=np.array([39, 32], dtype=np.int64),
+    )
+    assert connector.flush_pending_retrieves() == failed
+    assert connector._pending_retrieves == []
+    connector._wait_pp_stage_load.assert_called_once_with([107], timeout=30.0)
+
+
+def test_pp_launch_without_rid_preserves_legacy_response():
+    from flexkv.server.request import (
+        LaunchPPStageLoadRequest, Response, launch_pp_stage_load_reply,
+    )
+
+    engine = SimpleNamespace(launch_pp_stage_load=MagicMock(return_value=107))
+    request = LaunchPPStageLoadRequest(1, 7, 0, np.arange(4))
+    assert launch_pp_stage_load_reply(engine, request) == Response(dp_client_id=1, task_id=107)
+
+
+@pytest.mark.parametrize("case", ["rejected", "wrong_rid", "wrong_parent", "wrong_rank", "generic", "mixed_ack"])
+def test_pp_launch_non_submission_requires_matching_proof_and_keeps_strict(case):
+    from dataclasses import replace
+    from flexkv.common.request import PPStageLoadNotSubmitted
+    from flexkv.server.request import launch_pp_stage_load_reply
+
+    connector = _pp_ring_restore_connector(tail=False)
+    connector.enable_layerwise = False
+    connector.defer_retrieve_wait = True
+    connector._pending_lookups = {"r": 7}
+    push = MagicMock()
+    connector._get_pp_stage_rpc_sockets = lambda: (push, MagicMock(), "ipc:///reply")
+    engine_error = (RuntimeError("parent aborted") if case == "generic"
+                    else PPStageLoadNotSubmitted(7, 0, "parent aborted"))
+    engine = SimpleNamespace(launch_pp_stage_load=MagicMock(side_effect=engine_error))
+
+    def rpc_reply(*_):
+        request = push.send_pyobj.call_args.args[0]
+        assert request.rid == "r"
+        reply = launch_pp_stage_load_reply(engine, request)
+        mismatch = {"wrong_rid": {"rid": "stale"}, "wrong_parent": {"parent_task_id": 6},
+                    "wrong_rank": {"pp_rank": 3}}.get(case, {})
+        return replace(reply, **mismatch)
+
+    connector._recv_pp_stage_reply = rpc_reply
+    if case == "mixed_ack":
+        connector._sync_ctx.all_reduce_min.side_effect = [1, 0, 0]
+    with pytest.raises(RuntimeError) as exc:
+        connector.retrieve_kv_launch("r", torch.arange(4), state_slot=1)
+    assert isinstance(exc.value, PPStageLoadNotSubmitted) == (case == "rejected")
+    entry, = connector._pending_retrieves
+    assert entry.stage_not_submitted == (case == "rejected")
+    assert not entry.launch_confirmed and entry.stage_task_id is None
+    blocked = "was not submitted" if case == "rejected" else "unknown launch status"
+    with pytest.raises(RuntimeError, match=blocked):
+        connector.flush_pending_retrieves()
+    assert connector._pending_retrieves == [entry]
+
+
+@pytest.mark.parametrize("failure", ["no_child_ack", "lost_child_ack", "duplicate", "unknown_rid", "peer_manifest"])
+def test_pp_stage_restore_receipts_never_wait_on_held_parent(failure):
+    connector = _pp_ring_restore_connector(tail=False)
+    connector.enable_layerwise = False
+    connector.defer_retrieve_wait = True
+    connector._pending_lookups = {"a": 7}
+    connector._launch_pp_stage_load = MagicMock(return_value=107)
+    connector._wait_pp_stage_load = MagicMock()
+    if failure == "lost_child_ack":
+        connector._launch_pp_stage_load.side_effect = TimeoutError("launch reply lost")
+        with pytest.raises(RuntimeError, match="launch reply lost"):
+            connector.retrieve_kv_launch("a", torch.arange(4), state_slot=1)
+    else:
+        assert connector.retrieve_kv_launch("a", torch.arange(4), state_slot=1)
+    entry, = connector._pending_retrieves
+    if failure == "no_child_ack":
+        entry.stage_task_id = None
+    if failure == "peer_manifest":
+        connector._sync_ctx.is_pp_stage_leader = False
+        connector._sync_ctx.scatter.side_effect = lambda value, **_: dict(
+            value, members=[("a", 7, 999)], statuses=["success"],
+        )
+    request_ids = {"duplicate": ["a", "a"], "unknown_rid": ["b"]}.get(failure, ["a"])
+    with pytest.raises(RuntimeError, match="manifest|unknown launch status|not completely drained"):
+        connector.settle_pp_stage_restore_receipts(request_ids)
+    connector._wait_pp_stage_load.assert_not_called()
+    assert connector._pending_retrieves == [entry]
+
+
 @pytest.mark.parametrize("defer_wait", [False, True])
 def test_synchronous_retrieve_does_not_leave_deferred_entries(defer_wait):
     connector = _retrieve_connector(defer_wait)
@@ -383,6 +526,31 @@ def test_retrieve_launch_waits_once_at_the_selected_handoff(defer_wait):
     assert connector._pending_retrieves == []
     assert connector.flush_pending_retrieves() == 0
     connector.kv_manager.wait.assert_called_once_with([7], timeout=30.0, completely=True)
+
+
+@pytest.mark.parametrize("outcome", ["drained", "unknown", "strict"])
+def test_non_layerwise_admission_receipt_identifies_only_drained_failures(outcome, monkeypatch):
+    connector = _retrieve_connector(True)
+    connector._pending_lookups["healthy"] = 8
+    connector.kv_manager.wait.return_value = {
+        8: SimpleNamespace(status="success"),
+        **({7: SimpleNamespace(status="failed")} if outcome != "unknown" else {}),
+    }
+    assert connector.retrieve_kv_launch("r", torch.arange(4))
+    assert connector.retrieve_kv_launch("healthy", torch.arange(4, 8))
+    if outcome == "unknown":
+        with pytest.raises(RuntimeError, match="not completely drained"):
+            connector.flush_pending_retrieves_for_admission(["r", "healthy"])
+        assert len(connector._pending_retrieves) == 2
+    elif outcome == "strict":
+        monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "0")
+        with pytest.raises(RuntimeError, match="strict mode"):
+            connector.flush_pending_retrieves_for_admission(["r", "healthy"])
+        assert not connector._pending_retrieves
+    else:
+        assert connector.flush_pending_retrieves_for_admission(["r", "healthy"]) == ("r",)
+        assert not connector._pending_retrieves
+    connector.kv_manager.wait.assert_called_once_with([7, 8], timeout=30.0, completely=True)
 
 
 def test_retrieve_launch_without_a_lookup_does_not_add_a_deferred_entry():
@@ -592,6 +760,45 @@ def test_remote_preflight_failure_rolls_back_new_slot_not_active_consumer():
     assert connector.layer_done_counter._open_producer == -1
     assert connector.layer_done_counter.events[1]._finished
     assert connector.kv_manager.launch.call_count == 1
+
+
+@pytest.mark.parametrize("failure", ["preflight", "counter_cleanup", "cancel_timeout", "dispatch", "strict"])
+def test_layerwise_admission_returns_only_proven_rollback(failure, monkeypatch):
+    from concurrent.futures import Future
+
+    connector = _batched_restore_connector(synchronized=True)
+    connector.supports_bounded_layerwise_rollback = True
+    connector.kv_manager.kv_task_engine = SimpleNamespace(_runtime=object())
+    request_ids = ["a", "b"]
+    connector.start_load_kv_layerwise("a", torch.arange(4, 8), defer_launch=True)
+    connector.start_load_kv_layerwise("b", torch.arange(8, 12), defer_launch=True)
+    cancel = Future()
+    if failure != "cancel_timeout":
+        cancel.set_result(None)
+    connector.kv_manager.cancel_async.return_value = cancel
+    if failure == "dispatch":
+        connector.kv_manager.launch.side_effect = RuntimeError("missing launch ACK")
+    else:
+        connector._sync_ctx.all_reduce_min.side_effect = [0, 0 if failure == "counter_cleanup" else 1, 1, 0 if failure == "cancel_timeout" else 1]
+    if failure == "strict":
+        monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "0")
+    if failure == "preflight":
+        assert connector.flush_layerwise_loads_for_admission(request_ids) == ("a", "b")
+        assert connector._prepared_layerwise_loads == {}
+        assert connector._layerwise_batch_launch_error is None
+        assert connector.seal_layerwise_batch() == -1
+    else:
+        with pytest.raises(RuntimeError):
+            connector.flush_layerwise_loads_for_admission(request_ids)
+        assert set(connector._prepared_layerwise_loads) == {"a", "b"}
+        if failure != "strict":
+            assert connector._layerwise_batch_launch_error
+    if failure != "dispatch":
+        connector.kv_manager.launch.assert_not_called()
+    if failure in {"preflight", "cancel_timeout"}:
+        connector.kv_manager.cancel_async.assert_called_once_with([7, 8])
+    else:
+        connector.kv_manager.cancel_async.assert_not_called()
 
 
 @pytest.mark.parametrize("admitted", [["a", "a"], [], ["b"]])

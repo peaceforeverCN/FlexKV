@@ -37,6 +37,7 @@ from flexkv.server.request import (
     LaunchTaskRequest,
     ReportPPStageMappingRequest,
     LaunchPPStageLoadRequest,
+    launch_pp_stage_load_reply,
     WaitPPStageLoadRequest,
     CancelPPStageLoadRequest,
     CancelTaskRequest,
@@ -1127,27 +1128,8 @@ class KVServer:
     def _handle_launch_pp_stage_load_request(
         self, req: LaunchPPStageLoadRequest
     ) -> None:
-        error = None
-        stage_task_id = -1
-        try:
-            stage_task_id = self.kv_task_engine.launch_pp_stage_load(
-                parent_task_id=req.task_id,
-                pp_rank=req.pp_rank,
-                slot_mapping=req.slot_mapping,
-                mamba_slot_mapping=req.mamba_slot_mapping,
-                layerwise_transfer=req.layerwise_transfer,
-                counter_id=req.counter_id,
-                **({"mamba_draft_gpu_blocks": req.mamba_draft_gpu_blocks}
-                   if getattr(req, "mamba_draft_gpu_blocks", None) is not None else {}),
-            )
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
         self._get_pp_reply_zmq(req.reply_addr).send_pyobj(
-            Response(
-                dp_client_id=req.dp_client_id,
-                task_id=stage_task_id,
-                error_msg=error,
-            )
+            launch_pp_stage_load_reply(self.kv_task_engine, req)
         )
 
     def _handle_wait_pp_stage_load_request(

@@ -21,16 +21,24 @@ def _unpaced_store_polls(monkeypatch):
     monkeypatch.setattr(connector_module, "_STORE_POLL_MAX_INTERVAL_S", 0.0)
 
 
-def _follower_connector(payload):
+def _pp1_connector():
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
+    connector.model_config = SimpleNamespace(pp_size=1, nnodes=1)
+    return connector
+
+
+def _follower_connector(payload):
+    connector = _pp1_connector()
     connector.kv_manager = None
     connector._sync_ctx = SimpleNamespace(
+        pp_size=1,
+        is_pp_active=False,
         is_sync_leader=False,
         needs_sync=True,
         should_send_slot_mapping_to_remote=False,
         scatter=MagicMock(return_value=payload),
-        all_reduce_min=lambda value: value,
+        all_reduce_min=lambda value, *, skip_pp: value,
     )
     connector._inflight_stores = {}
     connector._inflight_store_contexts = {}
@@ -84,8 +92,7 @@ def test_store_start_tracks_task_on_nonleader_rank():
 
 
 def test_store_leader_accepts_pinned_sideband_cpu_mapping():
-    connector = FlexKVConnector.__new__(FlexKVConnector)
-    connector.page_size = 1
+    connector = _pp1_connector()
     connector._swa_kv_pool = None
     connector._profile_store_stages = False
     connector.kv_manager = MagicMock()
@@ -206,8 +213,7 @@ def test_prefetch_completion_reports_partial_remote_prefix():
 
 def test_duplicate_lookup_cancels_replaced_held_task():
     """A repeated SGLang match for one rid must not orphan the first lock."""
-    connector = FlexKVConnector.__new__(FlexKVConnector)
-    connector.page_size = 1
+    connector = _pp1_connector()
     connector._swa_kv_pool = None
     connector.kv_manager = MagicMock()
     connector.kv_manager.get_match.side_effect = [
@@ -433,6 +439,7 @@ def test_store_reset_waits_for_leader_drain_on_follower():
     assert connector._sync_ctx.scatter.call_args_list[1].kwargs == {
         "channel": FlexKVScatterChannel.STORE_RESET,
         "blocking": True,
+        "skip_pp": True,
     }
     assert connector._inflight_stores == {}
 
@@ -586,7 +593,7 @@ def test_common_ready_prefix_requires_each_rank_and_identical_order():
     assert connector.sync_ready_store_rids(
         ["a", "other"], require_all_ranks=True,
     ) == ["a"]
-    connector._sync_ctx.all_reduce_min.assert_called_once_with(1)
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(1, skip_pp=True)
 
 
 def test_all_rank_validation_failure_precedes_metadata_allocation():
@@ -719,8 +726,8 @@ def test_async_store_leader_failure_is_reported_on_follower_and_cannot_relaunch(
     follower = _follower_connector(None)
     follower._sync_ctx.scatter = lambda payload, **kwargs: payloads.pop(0)
     ready = []
-    leader._sync_ctx.all_reduce_min = lambda value: ready.append(value) or value
-    follower._sync_ctx.all_reduce_min = lambda value: ready.pop(0)
+    leader._sync_ctx.all_reduce_min = lambda value, *, skip_pp: ready.append(value) or value
+    follower._sync_ctx.all_reduce_min = lambda value, *, skip_pp: ready.pop(0)
     future = Future()
     leader.kv_manager.put_match_batch_async.return_value = future
     stores = [dict(rid="a", token_ids=range(4), kv_indices=torch.arange(4))]

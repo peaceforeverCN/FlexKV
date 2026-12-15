@@ -1710,7 +1710,10 @@ class MambaLayerwiseConnectorTests(unittest.TestCase):
             "FlexKVLayerLoadingEvent", "FlexKVLayerDoneCounter", "FlexKVScatterChannel"})
         load("flexkv/integration/sglang/connector.py", self.env, {
             "FlexKVConnector", "_PendingLayerwiseLaunch", "_CacheOpContext"})
-        load("flexkv/server/request.py", self.env, {"LaunchPPStageLoadRequest", "Response"})
+        load("flexkv/server/request.py", self.env, {
+            "LaunchPPStageLoadRequest", "LaunchPPStageLoadResponse", "Response",
+            "launch_pp_stage_load_reply",
+        })
         load("flexkv/server/server.py", self.env, {"KVServer"})
 
     def make_connector(self, *, pp=True, leader=True):

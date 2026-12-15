@@ -67,7 +67,7 @@ from flexkv.common.config import (
     recompute_cache_block_counts,
     configure_mamba_pool,
 )
-from flexkv.common.request import KVResponseStatus
+from flexkv.common.request import KVResponseStatus, PPStageLoadNotSubmitted
 from flexkv.common.type import PutTokenRange
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.integration.config import FlexKVConfig
@@ -126,6 +126,11 @@ _PREFETCH_DRIVE_MIN_INTERVAL_S = max(
 _ARRIVAL_LOOKUP_TTL_S = float(os.getenv("FLEXKV_ARRIVAL_LOOKUP_TTL_S", "120"))
 _ARRIVAL_LOOKUP_MAX = int(os.getenv("FLEXKV_ARRIVAL_LOOKUP_MAX", "64"))
 _ARRIVAL_LOOKUP_WAIT_S = 30.0
+_RESTORE_CANCEL_WAIT_S = 0.05
+
+
+def _fail_open_on_cache_error() -> bool:
+    return os.getenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1") == "1"
 
 
 def _arrival_lookup_opt_in(prefetch_enabled: bool) -> bool:
@@ -179,6 +184,23 @@ class _PendingRetrieve:
     mamba_draft_gpu_blocks: Optional[np.ndarray] = None
     launch_confirmed: bool = False
     drain_status: Optional[str] = None
+    stage_task_id: Optional[int] = None
+    stage_not_submitted: bool = False
+
+
+@dataclass(frozen=True)
+class PPStageRestoreReceipt:
+    """Stage-local proof for a completely drained non-layerwise restore.
+
+    This is not permission to forward or roll back on any PP rank. In
+    particular, a missing receipt is not a failed or unsubmitted transfer.
+    """
+
+    rid: str
+    pp_rank: int
+    parent_task_id: int
+    stage_task_id: int
+    status: str
 
 
 @dataclass
@@ -788,6 +810,21 @@ class FlexKVConnector:
             self._batch_mapping_snapshots = bool(
                 self._sync_ctx.all_reduce_min(int(self._batch_mapping_snapshots))
             )
+        # Every PP1 rank must choose the same rollback branch.
+        self._restore_fail_open = _fail_open_on_cache_error()
+        self.supports_bounded_layerwise_rollback = (
+            self._batch_mapping_snapshots
+            and self._chunked_prefetch
+            and self.model_config.dp_size == 1
+            and self.model_config.instance_num == 1
+            and not GLOBAL_CONFIG_FROM_ENV.server_client_mode
+        )
+        if self._sync_ctx.pp_size == 1 and self._sync_ctx.needs_sync_without_pp:
+            mask, _ = self._sync_ctx.all_reduce_minmax_values(
+                [int(self._restore_fail_open), int(self.supports_bounded_layerwise_rollback)],
+                skip_pp=True,
+            )
+            self._restore_fail_open, self.supports_bounded_layerwise_rollback = map(bool, mask)
         # Every rank retains restore destinations until launch and full drain
         # are confirmed, including the synchronous non-layerwise handoff.
         self._pending_retrieves: List[_PendingRetrieve] = []
@@ -1543,6 +1580,8 @@ class FlexKVConnector:
 
     def _assert_retrieve_release_safe(self, rid: Optional[str] = None) -> None:
         if getattr(self, "_retrieve_launch_error", None):
+            if any(entry.stage_not_submitted for entry in getattr(self, "_pending_retrieves", ())):
+                raise RuntimeError("Non-layerwise PP stage restore was not submitted; strict admission stopped")
             raise RuntimeError("Non-layerwise restore has unknown launch status")
         if rid is not None and any(
             entry.rid == rid for entry in getattr(self, "_pending_retrieves", ())
@@ -1617,13 +1656,14 @@ class FlexKVConnector:
             minimum, maximum = sync.all_reduce_minmax_values(values, skip_pp=True)
             if minimum != maximum:
                 raise RuntimeError("Mamba restore state_slot, Full pages or draft pages differ across stage ranks")
+        pp_stage = self._uses_pp_stage_mapping()
         result = {"rid": rid, "task_id": fkv_task_id, "slots": entry.slots,
                   "swa_slots": entry.swa_slots, "task_ids": [], "error": None}
         try:
-            if self._uses_pp_stage_mapping():
+            if pp_stage:
                 if sync.is_pp_stage_leader:
                     stage_tid = self._launch_pp_stage_load(
-                        fkv_task_id, entry.slot_mapping, entry.mamba_slot_mapping,
+                        fkv_task_id, entry.slot_mapping, entry.mamba_slot_mapping, rid=rid,
                         **({"mamba_draft_gpu_blocks": entry.mamba_draft_gpu_blocks}
                            if entry.mamba_draft_gpu_blocks is not None else {}),
                     )
@@ -1644,15 +1684,21 @@ class FlexKVConnector:
                     )
         except Exception as exc:  # noqa: BLE001
             error = result["error"] = str(exc)
-        if self._uses_pp_stage_mapping():
+            if isinstance(exc, PPStageLoadNotSubmitted):
+                result["not_submitted"] = True
+        not_submitted = False
+        if pp_stage:
             if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
                 result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=False, skip_pp=True)
             ack = result.get("task_ids")
-            valid = (error is None and not result.get("error")
-                     and result.get("rid") == rid and result.get("task_id") == fkv_task_id
-                     and result.get("slots") == entry.slots
+            same_entry = (result.get("rid") == rid and result.get("task_id") == fkv_task_id
+                          and result.get("slots") == entry.slots)
+            valid = (same_entry and error is None and not result.get("error")
+                     and result.get("not_submitted") is not True
                      and isinstance(ack, list) and len(ack) == 1
                      and type(ack[0]) is int and ack[0] >= 0)
+            not_submitted = (same_entry and result.get("not_submitted") is True
+                             and bool(result.get("error")) and ack == [])
             if valid:
                 entry.stage_task_id = ack[0]
         else:
@@ -1665,10 +1711,22 @@ class FlexKVConnector:
                      and result.get("swa_slots") == entry.swa_slots
                      and isinstance(ack, list) and len(ack) == 1
                      and type(ack[0]) is int and ack[0] == fkv_task_id)
-        acknowledged = int(valid)
-        if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
-            acknowledged = sync.all_reduce_min(acknowledged, skip_pp=True)
-        if not acknowledged:
+        stage_sync = getattr(sync, "needs_sync_without_pp", sync.needs_sync)
+        if pp_stage:
+            # UNKNOWN (-1) dominates. On rejection, explicitly rule out mixed
+            # ACKs; the ordinary successful ACK has no extra collective.
+            verdict = 1 if valid else (0 if not_submitted else -1)
+            agreed = sync.all_reduce_min(verdict, skip_pp=True) if stage_sync else verdict
+            if agreed == 0:
+                rejected = (sync.all_reduce_min(int(not_submitted), skip_pp=True)
+                            if stage_sync else not_submitted)
+                if rejected:
+                    entry.stage_not_submitted = True
+                    self._retrieve_launch_error = result["error"]
+                    raise PPStageLoadNotSubmitted(fkv_task_id, self.rank_info.pp_rank, result["error"])
+        else:
+            agreed = sync.all_reduce_min(int(valid), skip_pp=True) if stage_sync else int(valid)
+        if agreed != 1 or not valid:
             self._retrieve_launch_error = error or result.get("error") or "Invalid non-layerwise launch ACK"
             raise RuntimeError(self._retrieve_launch_error)
         entry.launch_confirmed = True
@@ -1696,12 +1754,67 @@ class FlexKVConnector:
         if not self._pending_retrieves:
             return 0
         entries = list(self._pending_retrieves)
+        if self._uses_pp_stage_mapping():
+            receipts = self.settle_pp_stage_restore_receipts([entry.rid for entry in entries])
+            return sum(receipt.status != "success" for receipt in receipts)
         results = self._settle_retrieves(entries)
         return sum(1 for loaded, entry in zip(results, entries)
                    if loaded < entry.slots or (getattr(entry.context, "mamba_draft_only", False) is True
                                                and entry.drain_status != "success"))
 
-    def _settle_retrieves(self, entries: List[_PendingRetrieve]) -> List[int]:
+    def flush_pending_retrieves_for_admission(self, request_ids: List[str]) -> Tuple[str, ...]:
+        """Return failure identities only after confirmed completion on every rank."""
+        entries = list(self._pending_retrieves)
+        if not entries:
+            return ()
+        if self._uses_pp_stage_mapping():
+            raise RuntimeError("PP stage restore can only settle through the stage seal")
+        admitted = set(request_ids)
+        if not self.sync_load_ready(
+            len(admitted) == len(request_ids) and all(entry.rid in admitted for entry in entries)
+        ):
+            raise RuntimeError("FlexKV deferred retrieves do not match the admission batch")
+        loaded = self._settle_retrieves(entries)
+        failed = tuple(
+            entry.rid for entry, count in zip(entries, loaded, strict=True)
+            if count != entry.slots or entry.drain_status != "success"
+        )
+        if failed and not getattr(self, "_restore_fail_open", _fail_open_on_cache_error()):
+            raise RuntimeError("FlexKV deferred retrieve failed in strict mode")
+        return failed
+
+    def settle_pp_stage_restore_receipts(
+        self, request_ids: Sequence[str],
+    ) -> Tuple[PPStageRestoreReceipt, ...]:
+        """Collect only ACKed PP child graph terminals for the requested RIDs.
+
+        All TP/CP ranks in this stage must supply the same ordered RIDs. No PP
+        collectives, launch retry, source cancellation, or GPU lease release
+        are performed here. A malformed manifest, missing child ACK, or
+        unknown drain status fails closed without emitting a receipt.
+        """
+        if not self._uses_pp_stage_mapping() or self.enable_layerwise:
+            raise RuntimeError("PP stage receipts require non-layerwise PP stage mapping")
+        self._assert_retrieve_release_safe()
+        pending = {entry.rid: entry for entry in self._pending_retrieves}
+        rids = tuple(request_ids)
+        valid = (len(pending) == len(self._pending_retrieves)
+                 and len(set(rids)) == len(rids)
+                 and all(rid in pending for rid in rids))
+        entries = [pending[rid] for rid in rids] if valid else []
+        self._settle_retrieves(entries, valid_manifest=valid)
+        return tuple(
+            PPStageRestoreReceipt(
+                rid=entry.rid, pp_rank=self.rank_info.pp_rank,
+                parent_task_id=entry.task_id, stage_task_id=entry.stage_task_id,
+                status=entry.drain_status,
+            )
+            for entry in entries
+        )
+
+    def _settle_retrieves(
+        self, entries: List[_PendingRetrieve], *, valid_manifest: bool = True,
+    ) -> List[int]:
         """Wait on a group of non-layerwise restores and report each result.
 
         Only the leader talks to FlexKV; followers mirror the leader's verdict
@@ -1710,22 +1823,26 @@ class FlexKVConnector:
         """
         self._assert_retrieve_release_safe()
         sync = self._sync_ctx
-        members = [(entry.rid, entry.task_id) for entry in entries]
+        pp_stage = self._uses_pp_stage_mapping()
+        if pp_stage:
+            members = [(entry.rid, entry.task_id, entry.stage_task_id) for entry in entries]
+        else:
+            members = [(entry.rid, entry.task_id) for entry in entries]
         result = {"members": members, "statuses": [], "error": None}
-        if self._uses_pp_stage_mapping():
+        if pp_stage:
+            children = [entry.stage_task_id for entry in entries]
+            valid_manifest = (valid_manifest and all(entry.launch_confirmed for entry in entries)
+                              and all(type(tid) is int and tid >= 0 for tid in children)
+                              and len(set(children)) == len(children))
             if sync.is_pp_stage_leader:
                 try:
-                    pending = [
-                        getattr(entry, "stage_task_id", entry.task_id)
-                        for entry in entries if entry.drain_status is None
-                    ]
-                    responses = (
-                        self._wait_pp_stage_load(pending, timeout=30.0) if pending else {}
-                    )
+                    if not valid_manifest:
+                        raise RuntimeError("Invalid PP stage restore receipt manifest or missing child ACK")
+                    pending = [entry.stage_task_id for entry in entries if entry.drain_status is None]
+                    responses = self._wait_pp_stage_load(pending, timeout=30.0) if pending else {}
                     for entry in entries:
                         if entry.drain_status is None:
-                            stid = getattr(entry, "stage_task_id", entry.task_id)
-                            status = _status_value(responses.get(stid))
+                            status = _status_value(responses.get(entry.stage_task_id))
                             if status in {"success", "failed", "cancelled"}:
                                 entry.drain_status = status
                         result["statuses"].append(entry.drain_status)
@@ -1752,7 +1869,7 @@ class FlexKVConnector:
             if sync.needs_sync:
                 result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=False)
         statuses = result.get("statuses")
-        drained = (not result.get("error") and result.get("members") == members
+        drained = (valid_manifest and not result.get("error") and result.get("members") == members
                    and isinstance(statuses, list) and len(statuses) == len(entries)
                    and all(status in {"success", "failed", "cancelled"} for status in statuses)
                    and all(entry.launch_confirmed for entry in entries))
@@ -2261,8 +2378,23 @@ class FlexKVConnector:
 
     def flush_layerwise_loads(self, request_ids: List[str]) -> None:
         """Validate and ACK a PP1 restore batch without sealing C's producer slot."""
+        self._flush_batched_layerwise_loads(request_ids, allow_rollback=False)
+
+    def flush_layerwise_loads_for_admission(self, request_ids: List[str]) -> Tuple[str, ...]:
+        """Return only rank-agreed, cancelled destinations that never reached launch."""
+        return self._flush_batched_layerwise_loads(
+            request_ids,
+            allow_rollback=(
+                getattr(self, "supports_bounded_layerwise_rollback", False)
+                and getattr(self, "_restore_fail_open", _fail_open_on_cache_error())
+            ),
+        )
+
+    def _flush_batched_layerwise_loads(
+        self, request_ids: List[str], *, allow_rollback: bool,
+    ) -> Tuple[str, ...]:
         if not getattr(self, "_batch_mapping_snapshots", False):
-            return
+            return ()
         if getattr(self, "_layerwise_batch_launch_error", None):
             raise RuntimeError("Previous layerwise batch has unknown launch status")
         prepared = self._prepared_layerwise_loads
@@ -2288,7 +2420,7 @@ class FlexKVConnector:
             if any(entry[2] <= 0 for entry in entries):
                 raise RuntimeError("Layerwise restore destinations must be nonempty")
         except Exception as exc:
-            local_error = str(exc)
+            local_error = str(exc) or type(exc).__name__
         producer_id, selected = -1, False
         if sync.is_sync_leader and members and local_error is None:
             try:
@@ -2298,9 +2430,11 @@ class FlexKVConnector:
                     selected = False
                     raise RuntimeError("Cannot mix registered and deferred mappings")
             except Exception as exc:
-                local_error = str(exc)
+                local_error = str(exc) or type(exc).__name__
         manifest = dict(entries=entries, destinations=destinations, generation=generation,
                         producer_id=producer_id, error=local_error)
+        if allow_rollback:
+            manifest["members"] = [(member.rid, member.task_id) for member in members]
         if sync.needs_sync:
             try:
                 manifest = sync.scatter(manifest, channel=FlexKVScatterChannel.LAYERWISE_BATCH)
@@ -2361,9 +2495,30 @@ class FlexKVConnector:
                     raise
             if not clean:
                 self._layerwise_batch_launch_error = "Layerwise counter rollback failed"
+            if allow_rollback and clean:
+                # The path from preflight to here cannot call launch. Still
+                # require identical admitted identities on all ranks: do not
+                # try to repair a mismatched request set or mixed counter mode.
+                can_rollback = (
+                    bool(members)
+                    and len(set(request_ids)) == len(request_ids)
+                    and set(prepared) <= set(request_ids)
+                    and not self._pending_layerwise_launch
+                    and manifest["members"] == [(m.rid, m.task_id) for m in members]
+                    and manifest["generation"] == generation
+                    and not sync.should_send_slot_mapping_to_remote
+                    and all(type(m.task_id) is int and m.task_id >= 0 for m in members)
+                    and len({m.task_id for m in members}) == len(members)
+                )
+                if self.sync_load_ready(can_rollback):
+                    rolled_back = self._cancel_unsubmitted_layerwise_batch(members)
+                    # A failed snapshot may have left entries empty on only
+                    # one rank. Advance by the agreed membership instead.
+                    self._layerwise_generation = generation + len(rolled_back)
+                    return rolled_back
             raise RuntimeError(local_error or cleanup_error or "Another rank rejected the layerwise batch")
         if not members:
-            return
+            return ()
         for member in members:
             member.producer_id = producer_id
         # One merged operation emits one signal per layer, independently of
@@ -2420,6 +2575,35 @@ class FlexKVConnector:
                                flexkv_batch_task_ids=result["task_ids"], transfer_mode="layerwise",
                                slots=int(member.slot_mapping.numel()), producer_id=producer_id,
                                merged_requests=len(members), expected_signal_count=1)
+        return ()
+
+    def _cancel_unsubmitted_layerwise_batch(self, members) -> Tuple[str, ...]:
+        # No launch command was sent, but a held GET still owns source pages.
+        # Recover only after its cancellation returns and all ranks agree.
+        self._layerwise_batch_launch_error = "Layerwise batch cancellation is unresolved"
+        error = None
+        try:
+            if self._sync_ctx.is_sync_leader:
+                if self.kv_manager is None:
+                    raise RuntimeError("Missing held GET owner")
+                engine = getattr(self.kv_manager, "kv_task_engine", None)
+                if self.kv_manager.server_client_mode or getattr(engine, "_runtime", None) is None:
+                    raise RuntimeError("Bounded cancellation requires an embedded task runtime")
+                self.kv_manager.cancel_async([member.task_id for member in members]).result(
+                    timeout=_RESTORE_CANCEL_WAIT_S
+                )
+            for member in members:
+                self._release_prefetch_result(member.rid)
+        except Exception as exc:
+            error = exc
+        if not self.sync_load_ready(error is None):
+            raise RuntimeError("Could not cancel unsubmitted layerwise restores") from error
+        rolled_back = tuple(member.rid for member in members)
+        for rid in rolled_back:
+            del self._prepared_layerwise_loads[rid]
+        self._layerwise_batch_launch_error = None
+        logger.warning("FlexKV rolled back %d unsubmitted layerwise restore(s)", len(rolled_back))
+        return rolled_back
 
     def _flush_layerwise_launch_batch(self, source: str = "seal") -> None:
         """Launch the open slot; PP Mamba keeps each stage's GET independent."""
@@ -5533,6 +5717,7 @@ class FlexKVConnector:
             ReportPPStageMappingRequest,
             Response,
             WaitPPStageLoadRequest,
+            launch_pp_stage_load_reply,
         )
 
         endpoint = self._pp_stage_relay_endpoint()
@@ -5611,21 +5796,7 @@ class FlexKVConnector:
                     except Exception as exc:
                         logger.error("[FlexKV-PP-Relay] report error: %s", exc)
                 elif isinstance(req, LaunchPPStageLoadRequest):
-                    err = None
-                    stid = -1
-                    try:
-                        stid = engine.launch_pp_stage_load(
-                            parent_task_id=req.task_id,
-                            pp_rank=req.pp_rank,
-                            slot_mapping=req.slot_mapping,
-                            mamba_slot_mapping=req.mamba_slot_mapping,
-                            layerwise_transfer=req.layerwise_transfer,
-                            counter_id=req.counter_id,
-                            mamba_draft_gpu_blocks=req.mamba_draft_gpu_blocks,
-                        )
-                    except Exception as exc:
-                        err = f"{type(exc).__name__}: {exc}"
-                    _reply(req.reply_addr, Response(dp_client_id=req.dp_client_id, task_id=stid, error_msg=err))
+                    _reply(req.reply_addr, launch_pp_stage_load_reply(engine, req))
                 elif isinstance(req, CancelPPStageLoadRequest):
                     try:
                         engine.cancel_pp_stage_load(
@@ -5757,8 +5928,9 @@ class FlexKVConnector:
         layerwise_transfer: bool = False,
         counter_id: int = 0,
         mamba_draft_gpu_blocks: Optional[np.ndarray] = None,
+        rid: Optional[str] = None,
     ) -> int:
-        from flexkv.server.request import LaunchPPStageLoadRequest
+        from flexkv.server.request import LaunchPPStageLoadRequest, LaunchPPStageLoadResponse
 
         push, pull, reply_addr = self._get_pp_stage_rpc_sockets()
         sm_np = slot_mapping.numpy() if isinstance(slot_mapping, torch.Tensor) else np.asarray(slot_mapping)
@@ -5766,21 +5938,35 @@ class FlexKVConnector:
             mamba_slot_mapping.numpy() if isinstance(mamba_slot_mapping, torch.Tensor)
             else (None if mamba_slot_mapping is None else np.asarray(mamba_slot_mapping))
         )
+        dp_client_id = int(getattr(self, "dp_client_id", 0) or 0)
+        pp_rank = int(self.rank_info.pp_rank)
         push.send_pyobj(LaunchPPStageLoadRequest(
-            dp_client_id=int(getattr(self, "dp_client_id", 0) or 0),
+            dp_client_id=dp_client_id,
             task_id=int(task_id),
-            pp_rank=int(self.rank_info.pp_rank),
+            pp_rank=pp_rank,
             slot_mapping=sm_np,
             mamba_slot_mapping=msm_np,
             reply_addr=reply_addr,
             layerwise_transfer=layerwise_transfer,
             counter_id=counter_id,
             mamba_draft_gpu_blocks=mamba_draft_gpu_blocks,
+            rid=rid,
         ))
         resp = self._recv_pp_stage_reply(pull, timeout, "launch_pp_stage_load")
+        if isinstance(resp, LaunchPPStageLoadResponse):
+            if (resp.dp_client_id, resp.parent_task_id, resp.pp_rank, resp.rid) != (
+                dp_client_id, task_id, pp_rank, rid,
+            ):
+                raise RuntimeError("PP stage load launch response identity mismatch")
+            if resp.not_submitted:
+                if resp.task_id != -1 or not resp.error_msg or rid is None:
+                    raise RuntimeError("Invalid PP stage non-submission response")
+                raise PPStageLoadNotSubmitted(task_id, pp_rank, resp.error_msg)
         if resp.error_msg:
             raise RuntimeError(f"PP stage load launch failed: {resp.error_msg}")
-        return int(resp.task_id)
+        if type(resp.task_id) is not int or resp.task_id < 0:
+            raise RuntimeError("Invalid PP stage load launch ACK")
+        return resp.task_id
 
     def _wait_pp_stage_load(self, stage_task_ids: List[int], timeout: float = 30.0) -> dict:
         from flexkv.server.request import WaitPPStageLoadRequest
