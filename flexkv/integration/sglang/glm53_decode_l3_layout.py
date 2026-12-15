@@ -561,10 +561,14 @@ class _BoundLayout:
         """Prove page addressability across every bound FULL and Index-K row."""
         return self._pages(page_ids, min(len(rows) for _, rows in self._full))
 
-    def _copy_full(self, page_ids, host, gather, non_blocking):
+    def _copy_full(self, page_ids, host, gather, non_blocking, *, use_2d=True):
         pages = self.validate_full_pages(page_ids)
         self._host(host, (len(pages), self.layout.full_size))
-        copy_2d = (_cuda_copy_2d() if pages and self.device.type == "cuda" and non_blocking else None)
+        copy_2d = (
+            _cuda_copy_2d()
+            if use_2d and pages and self.device.type == "cuda" and non_blocking
+            else None
+        )
         if copy_2d is not None:
             self._copy_full_2d(pages, host, gather, copy_2d)
             return
@@ -602,8 +606,10 @@ class _BoundLayout:
     def gather_full(self, page_ids, host, *, non_blocking=False):
         self._copy_full(page_ids, host, True, non_blocking)
 
-    def scatter_full(self, page_ids, host, *, non_blocking=False):
-        self._copy_full(page_ids, host, False, non_blocking)
+    def scatter_full(self, page_ids, host, *, non_blocking=False, backend="cuda_2d"):
+        if backend not in ("cuda_2d", "torch"):
+            raise ValueError("scatter backend must be 'cuda_2d' or 'torch'")
+        self._copy_full(page_ids, host, False, non_blocking, use_2d=backend == "cuda_2d")
 
     def _copy_state(self, state_slot, draft_pages, host, checkpoint_pages, gather, non_blocking):
         if not self._state or not self._draft:

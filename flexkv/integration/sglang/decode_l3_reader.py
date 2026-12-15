@@ -57,8 +57,11 @@ class PullSettings:
     max_decode_load: float = 0.90
     max_wedged_slots: int = 2  # Full-size backups; recovery reserves at most one small wave separately.
     max_wedged_workers: int | None = None  # Defaults to max_wedged_slots.
+    scatter_backend: str = "cuda_2d"
 
     def __post_init__(self):
+        if self.scatter_backend not in ("cuda_2d", "torch"):
+            raise ValueError("scatter_backend must be 'cuda_2d' or 'torch'")
         if type(self.max_wedged_slots) is not int or self.max_wedged_slots < 0:
             raise ValueError("max_wedged_slots must be a nonnegative integer")
         workers = self.max_wedged_workers
@@ -862,11 +865,13 @@ class DecodeL3Reader:
             # A caller may avoid synchronizing CUDA indices on the scheduling
             # thread. This readback runs on the copy stream after its wait_event.
             targets = self._validate_targets(targets.tolist())
+        backend = self.settings.scatter_backend
+        options = {} if backend == "cuda_2d" else {"backend": backend}
         for offset in range(0, len(targets), self.copy_wave_pages):
             stop = min(offset + self.copy_wave_pages, len(targets))
             if not self._pace(job, (stop - offset) * self.page_bytes, store=False):
                 return False
-            self.layout.scatter(pages[offset:stop], targets[offset:stop], stream=stream)
+            self.layout.scatter(pages[offset:stop], targets[offset:stop], stream=stream, **options)
         return True
 
     def _copy(self, job, offset, targets, fence, *, stream):

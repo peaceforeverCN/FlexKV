@@ -105,6 +105,30 @@ def submit(reader, start=0, end=8, req=None):
     return eventually(lambda: reader.submit(req or request(), start, end))
 
 
+@pytest.mark.parametrize("backend", [None, "torch"])
+def test_scatter_backend_configuration_reaches_copy_lane(make_reader, backend):
+    assert PullSettings().scatter_backend == "cuda_2d"
+    assert PullSettings().wait_budget_s == 0
+    with pytest.raises(ValueError, match="scatter_backend"):
+        PullSettings(scatter_backend="invalid")
+
+    class TorchLayout(Layout):
+        def scatter(self, pages, targets, *, stream, backend):
+            assert backend == "torch"
+            super().scatter(pages, targets, stream=stream)
+
+    build, _ = make_reader
+    reader = build(layout=TorchLayout(), scatter_backend=backend) if backend else build()
+    job = submit(reader, 1, 4)
+    eventually(lambda: job.get_done)
+    assert reader.commit(job, 1, [7, 3, 5], None) == 3
+    eventually(lambda: reader.poll(job) is ReaderStatus.READY)
+    assert reader.drained(job)
+    assert reader.layout.waves == [(7, 3), (5,)]
+    assert reader.layout.values == {7: bytes([2] * 16), 3: bytes([4] * 16), 5: bytes([6] * 16)}
+    reader.release(job)
+
+
 @pytest.mark.parametrize("hole", ["miss", "short", "error"])
 def test_only_exact_contiguous_bytes_are_committable(make_reader, hole):
     build, _ = make_reader

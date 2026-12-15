@@ -1,7 +1,9 @@
 """CPU byte-level contracts for A PP4/CP2 → Decode PP1/CP1 Mooncake reuse."""
 
 import copy
+import ctypes
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -232,6 +234,53 @@ def test_bound_pd_registrations_and_physical_page_coverage(monkeypatch):
     for pages in ([0], [1, 1], [4], [True]):
         with pytest.raises(ValueError):
             bound.validate_full_pages(pages)
+
+
+def test_scatter_backends_copy_the_same_bytes_on_a_stubbed_cuda_stream(monkeypatch):
+    from flexkv.integration.sglang import glm53_decode_l3_layout as layout_module
+
+    layout = GLM53DecodeL3Layout.from_description(
+        p_fixture(monkeypatch)[3](), identity=ID
+    )
+    pages = (2, 3, 1)  # A contiguous run followed by a backwards jump.
+    data = torch.randint(
+        0,
+        256,
+        (len(pages), layout.full_size),
+        dtype=torch.uint8,
+        generator=torch.Generator().manual_seed(19),
+    )
+    calls = []
+
+    def pitched_copy(dst, dst_pitch, src, src_pitch, width, count, kind, stream):
+        assert (kind, stream) == (1, 17)
+        calls.append(count)
+        for i in range(count):
+            ctypes.memmove(dst + i * dst_pitch, src + i * src_pitch, width)
+        return 0
+
+    monkeypatch.setattr(layout_module, "_cuda_copy_2d", lambda: pitched_copy)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: NS(cuda_stream=17))
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    snapshots = []
+    for backend in (None, "torch"):
+        pool, *_ = d_fixture()
+        bound = layout.bind_sglang(pool, full_only=True)
+        bound.device = torch.device("cuda:0")  # Real CPU storage below the shim.
+        for _, rows in bound._full:
+            rows.zero_()
+        kwargs = {} if backend is None else {"backend": backend}
+        bound.scatter_full(pages, data, non_blocking=True, **kwargs)
+        with pytest.raises(ValueError, match="scatter backend"):
+            bound.scatter_full(pages, data, backend="invalid")
+        snapshots.append([rows.clone() for _, rows in bound._full])
+        readback = torch.empty_like(data)
+        bound.gather_full(pages, readback)
+        assert torch.equal(readback, data)
+        assert all(not torch.count_nonzero(rows[0]) for _, rows in bound._full)
+    assert calls == [2, 1] * len(snapshots[0])
+    assert all(torch.equal(a, b) for a, b in zip(*snapshots, strict=True))
 
 
 def test_gather_matches_independent_p_order_and_scatter(monkeypatch):
