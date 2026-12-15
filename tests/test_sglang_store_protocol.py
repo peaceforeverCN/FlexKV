@@ -99,6 +99,7 @@ def test_store_leader_accepts_pinned_sideband_cpu_mapping():
     connector.kv_manager.put_match_batch.return_value = [(
         17, np.asarray([True, False, True, False], dtype=np.bool_), True,
     )]
+    connector.kv_manager.launch.return_value = [17]
     connector._sync_ctx = SimpleNamespace(
         is_sync_leader=True,
         needs_sync=False,
@@ -496,7 +497,8 @@ def _batch_connector(matches):
     )
     connector.kv_manager = MagicMock()
     connector.kv_manager.put_match_batch.return_value = matches
-    connector.kv_manager.launch_async.return_value = _completed([])
+    connector.kv_manager.launch.side_effect = lambda **kwargs: kwargs["task_ids"]
+    connector.kv_manager.launch_async.side_effect = lambda **kwargs: _completed(kwargs["task_ids"])
     connector.kv_manager.cancel_async.return_value = _completed()
     return connector
 
@@ -538,6 +540,81 @@ def test_batch_store_filters_full_and_swa_then_retains_each_owner_until_drain():
     assert connector._inflight_stores == {"b": 18}
     assert connector.check_completed_stores() == ["b"]
     assert connector._inflight_stores == {}
+
+
+@pytest.mark.parametrize("ack", [None, [], [18], [True], TimeoutError()])
+def test_store_unknown_launch_produces_no_accepted_checkpoint(ack):
+    connector = _batch_connector([])
+    connector.kv_manager.put_match_batch_async.return_value = _completed([
+        (17, np.ones(4, dtype=bool), True),
+    ])
+    launch = Future()
+    connector.kv_manager.launch_async.side_effect = None
+    connector.kv_manager.launch_async.return_value = launch
+    admission = connector.submit_store_kv_batch([
+        dict(rid="a", token_ids=range(4), kv_indices=torch.arange(4)),
+    ])
+    assert connector.poll_store_kv_batch(admission) is None
+    if isinstance(ack, Exception):
+        launch.set_exception(ack)
+    else:
+        launch.set_result(ack)
+    with pytest.raises(RuntimeError):
+        connector.poll_store_kv_batch(admission)
+    assert admission.result is None and not admission.starts[0]["active"]
+    assert connector._pending_store_batch is admission and admission.retain_slots
+
+
+def test_pp_stage_vote_rejects_one_state_row_and_reports_remaining_in_order():
+    from flexkv.server.request import ReportPPStageMappingRequest
+
+    frame = {"error": "", "stores": [
+        dict(rid=rid, active=True, task_id=tid, slot_count=4,
+             unmatched_count=4, unmatched_mask=[True] * 4)
+        for rid, tid in (("a", 17), ("b", 18))
+    ]}
+    connector = _follower_connector(frame)
+    connector.model_config = SimpleNamespace(pp_size=2, nnodes=1, cp_size=1)
+    connector.flexkv_config = SimpleNamespace(server_recv_port="ipc:///test-vote")
+    connector.rank_info = SimpleNamespace(pp_rank=1)
+    connector._mamba_state_groups = (object(),)
+    connector._mamba_num_gpu_slots = 32
+    connector._pp_stage_report_zmq = MagicMock()
+    connector._sync_ctx.pp_size = 2
+    connector._sync_ctx.is_pp_active = True
+    connector._sync_ctx.is_pp_stage_leader = True
+
+    def gather(vote):
+        error, rows = vote
+        assert not error and len(rows) == 2
+        assert all(not duplicate for _, _, _, duplicate in rows)
+        rid, length, (_, full, draft), repeat = rows[0]
+        return [vote, ("", [(rid, length, (5, full, draft), repeat), rows[1]])]
+
+    connector._sync_ctx.all_gather_store_votes = gather
+    stores = [dict(rid=rid, token_ids=range(4), kv_indices=torch.arange(4),
+                   state_slot=state, duplicate_checkpoint=True)
+              for rid, state in (("a", 3), ("b", 4))]
+    assert connector.store_kv_batch(stores) == [17, 18]
+    frames = [call.args[0] for call in connector._pp_stage_report_zmq.send_pyobj.call_args_list]
+    assert all(isinstance(reply, ReportPPStageMappingRequest) for reply in frames)
+    assert [(reply.task_id, reply.failed) for reply in frames] == [(17, True), (18, False)]
+    # The globally allocated row stays owned while the asynchronous PP abort drains.
+    assert connector._inflight_stores == {"a": 17, "b": 18}
+
+    # This stage leader has no rows, but its stage peers do. It must
+    # consume STORE_START and abort all allocated IDs before publishing ACKs.
+    connector._inflight_stores.clear()
+    connector._pp_stage_report_zmq.reset_mock()
+    connector._sync_ctx.all_gather_store_votes = lambda vote: [
+        vote, ("", [("a", 4, (3, None, None), False)]),
+    ]
+    with pytest.raises(RuntimeError, match="store vote order disagrees"):
+        connector.store_kv_batch([])
+    frames = [call.args[0] for call in connector._pp_stage_report_zmq.send_pyobj.call_args_list]
+    assert [(reply.task_id, reply.failed) for reply in frames] == [(17, True), (18, True)]
+    assert not connector._inflight_stores
+    assert connector._pending_store_batch.retain_slots
 
 
 def test_zero_full_mask_does_not_discard_l2_to_l3_or_swa_graph():
@@ -629,6 +706,7 @@ def test_async_store_pending_then_ordered_tasks_preserves_live_zero_mask_graph()
     connector.kv_manager.put_match_batch_async.return_value = future
     cancellation, launch_ack = Future(), Future()
     connector.kv_manager.cancel_async.return_value = cancellation
+    connector.kv_manager.launch_async.side_effect = None
     connector.kv_manager.launch_async.return_value = launch_ack
     tokens = array("q", [1, 2, 3, 4])
     stores = [
@@ -784,6 +862,7 @@ def test_reset_retains_store_sources_until_pending_launch_acknowledges():
         (17, np.ones(4, dtype=bool), True),
     ])
     launch_ack = Future()
+    connector.kv_manager.launch_async.side_effect = None
     connector.kv_manager.launch_async.return_value = launch_ack
     connector.kv_manager.wait.return_value = {
         17: KVResponse(KVResponseStatus.CANCELLED, 17, None),

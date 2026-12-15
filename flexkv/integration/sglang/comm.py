@@ -570,6 +570,21 @@ class FlexKVComm:
             )
         return gathered
 
+    def all_gather_store_votes(self, votes: tuple) -> list:
+        """Gather variable-length store metadata within this PP stage only."""
+        if ((self.attn_tp_size > 1 and self.attn_tp_cpu_group is None)
+                or (self.attn_cp_size > 1 and self.attn_cp_cpu_group is None)):
+            raise RuntimeError("Store votes require stage-local TP and CP CPU groups")
+        stage = [votes]
+        if self.attn_tp_size > 1:
+            stage = [None] * self.attn_tp_size
+            dist.all_gather_object(stage, votes, group=self.attn_tp_cpu_group)
+        if self.attn_cp_size > 1:
+            columns = [None] * self.attn_cp_size
+            dist.all_gather_object(columns, stage, group=self.attn_cp_cpu_group)
+            stage = [row for column in columns for row in column]
+        return stage
+
     def all_reduce_min(self, value: int, *, skip_pp: bool = False) -> int:
         """Hierarchical all_reduce(MIN) across TP, CP, PP.
 

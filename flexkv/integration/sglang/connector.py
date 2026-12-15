@@ -99,6 +99,7 @@ logger = logging.getLogger(__name__)
 _SGLANG_REQ_ID_UNSET = object()
 _INFO_STATUSES = {"hit", "miss", "skipped", "success"}
 _WARNING_STATUSES = {"cancelled", "failed", "missing", "not_found", "timeout"}
+_STORE_VOTE_ORDER_ERROR = "store vote order disagrees across cache ranks"
 # Minimum gap between idle engine nudges in non-chunked mode (seconds).
 _IDLE_DRIVE_INTERVAL_S = 0.1
 # Leader-side pacing of non-blocking store-completion polls (one RPC each).
@@ -270,6 +271,7 @@ class _StoreAdmission:
     local_error: str = ""
     retain_slots: bool = False
     reset: bool = False
+    rejected_rows: Optional[Dict[int, str]] = None
 
 
 
@@ -3015,9 +3017,11 @@ class FlexKVConnector:
         owner = self.forward_pause_owner
         if owner is not None:
             owner.resume()
-        if not stores:
+        if not stores and self._store_vote_gather() is None:
             return []
         batch = self._prepare_store_batch(stores)
+        if not stores and not self._uses_pp_stage_mapping():
+            return []
         self._pending_store_batch = batch
         self._match_store_batch(batch, asynchronous=False)
         try:
@@ -3108,28 +3112,33 @@ class FlexKVConnector:
                     "store", rid, store.get("sglang_req_id", _SGLANG_REQ_ID_UNSET),
                 ))
         except Exception as exc:
-            local_error = str(exc)
-        if getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
-            valid = self._sync_ctx.all_reduce_min(int(not local_error), skip_pp=True)
-        else:
-            valid = int(not local_error)
-        stage_error = ""
-        if not valid:
-            stage_error = local_error or "another rank rejected the store batch"
-        elif self.has_mamba and getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
-            local_slots = [int(s["mamba_slot_mapping"][0]) if s["mamba_slot_mapping"] is not None else -1
-                           for s in snapshots]
-            if getattr(getattr(self, "model_config", None), "cp_size", 1) > 1:
-                for s in snapshots:
-                    digest = self._full_page_digest(s["kv_indices"])
-                    local_slots.extend(np.frombuffer(digest, dtype="<u4").tolist())
-            for s in snapshots:
-                pages = s["mamba_draft_gpu_blocks"]
-                if pages is not None:
-                    local_slots.extend(np.frombuffer(self._draft_page_digest(pages), dtype="<u4").tolist())
-            minimum, maximum = self._sync_ctx.all_reduce_minmax_values(local_slots, skip_pp=True)
-            if minimum != maximum:
-                stage_error = "Mamba store state_slot differs or Full pages differ across stage ranks"
+            local_error = str(exc) or type(exc).__name__
+        sync = self._sync_ctx
+        stage_error = local_error
+        rejected_rows = {}
+        if not sync.needs_sync and self._can_deduplicate_store():
+            rejected_rows = {
+                i: "accepted_checkpoint" for i, snapshot in enumerate(snapshots)
+                if snapshot.get("duplicate_checkpoint") is True
+            }
+        if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+            gather = self._store_vote_gather()
+            if gather is not None:
+                stage_error, rejected_rows = self._agree_store_batch_votes(
+                    gather, stores, snapshots, local_error
+                )
+            elif not sync.all_reduce_min(int(not local_error), skip_pp=True):
+                stage_error = local_error or "another rank rejected the store batch"
+            elif self.has_mamba:
+                local_slots = []
+                for slot, full, draft in self._store_state_votes(snapshots):
+                    local_slots.append(slot)
+                    for digest in (full, draft):
+                        local_slots.append(int(digest is not None))
+                        local_slots.extend(np.frombuffer(digest or bytes(32), dtype="<u4").tolist())
+                minimum, maximum = sync.all_reduce_minmax_values(local_slots, skip_pp=True)
+                if minimum != maximum:
+                    stage_error = "Mamba store state_slot differs or Full pages differ across stage ranks"
         if stage_error:
             if not self._uses_pp_stage_mapping():
                 raise ValueError(stage_error)
@@ -3155,17 +3164,83 @@ class FlexKVConnector:
                 stub_snapshots, stub_prepared, stub_contexts, [], [],
                 local_error=stage_error,
             )
-        if getattr(self, "_arrival_lookup_enabled", False) and self._sync_ctx.is_sync_leader:
-            self._guard_arrival_lookups(snapshots, prepared)
+        positions = [i for i, p in enumerate(prepared) if p[2] and i not in rejected_rows]
+        if getattr(self, "_arrival_lookup_enabled", False) and sync.is_sync_leader:
+            self._guard_arrival_lookups(
+                [snapshots[i] for i in positions], [prepared[i] for i in positions],
+            )
         return _StoreAdmission(
-            snapshots, prepared, contexts,
-            [i for i, p in enumerate(prepared) if p[2]], [],
+            snapshots, prepared, contexts, positions, [], rejected_rows=rejected_rows,
         )
+
+    def _can_deduplicate_store(self):
+        sync = self._sync_ctx
+        return (not self.has_mamba and not self.has_mamba_draft_tail
+                and not getattr(self, "_draft_kv_pools", ())
+                and getattr(sync, "pp_size", 1) == 1 and not getattr(sync, "is_pp_active", False))
+
+    def _validate_store_launch_ack(self, acknowledged, task_ids):
+        if self._can_deduplicate_store() and (
+            not isinstance(acknowledged, (list, tuple))
+            or any(type(tid) is not int for tid in acknowledged)
+            or list(acknowledged) != task_ids
+        ):
+            raise RuntimeError("store launch acknowledgement does not match issued task IDs")
+
+    def _store_vote_gather(self):
+        sync = self._sync_ctx
+        if not getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+            return None
+        if (getattr(sync, "pp_size", 1) > 1 or getattr(sync, "is_pp_active", False)) and not self._uses_pp_stage_mapping():
+            return None
+        return getattr(sync, "all_gather_store_votes", None)
+
+    def _store_state_votes(self, snapshots):
+        compare_full = getattr(getattr(self, "model_config", None), "cp_size", 1) > 1
+        for snapshot in snapshots:
+            state = snapshot["mamba_slot_mapping"]
+            draft = snapshot["mamba_draft_gpu_blocks"]
+            yield (
+                int(state[0]) if state is not None else -1,
+                self._full_page_digest(snapshot["kv_indices"]) if compare_full else None,
+                self._draft_page_digest(draft) if draft is not None else None,
+            )
+
+    def _agree_store_batch_votes(self, gather, stores, snapshots, local_error):
+        votes = []
+        can_deduplicate = self._can_deduplicate_store()
+        if not local_error:
+            try:
+                state_votes = self._store_state_votes(snapshots) if self.has_mamba else [None] * len(snapshots)
+                votes = [
+                    (snapshot["rid"], len(store["token_ids"]), state,
+                     can_deduplicate and snapshot.get("duplicate_checkpoint") is True)
+                    for store, snapshot, state in zip(stores, snapshots, state_votes)
+                ]
+            except Exception as exc:
+                local_error = str(exc) or type(exc).__name__
+        gathered = gather((local_error, votes))
+        for error, _ in gathered:
+            if error:
+                return error, {}
+        expected = [rid for rid, *_ in votes]
+        if any([rid for rid, *_ in rank_votes] != expected for _, rank_votes in gathered):
+            return _STORE_VOTE_ORDER_ERROR, {}
+        rejected = {}
+        for idx, rank_votes in enumerate(zip(*(rows for _, rows in gathered), strict=True)):
+            if len({length for _, length, _, _ in rank_votes}) != 1:
+                rejected[idx] = "store prefix length differs across stage ranks"
+            elif len({state for _, _, state, _ in rank_votes}) != 1:
+                rejected[idx] = "Mamba store state_slot differs or Full pages differ across stage ranks"
+            elif all(duplicate for _, _, _, duplicate in rank_votes):
+                rejected[idx] = "accepted_checkpoint"
+        return "", rejected
 
     def _validate_store_snapshots(self, batch):
         page = self.page_size
         offsets = np.arange(page, dtype=np.int64)
-        for slots, swa, n in batch.prepared:
+        for i in batch.positions:
+            slots, swa, _ = batch.prepared[i]
             for mapping in (slots, None if swa is None else self._trim_swa_slot_mapping(swa.numpy())):
                 if mapping is None:
                     continue
@@ -3273,7 +3348,8 @@ class FlexKVConnector:
 
             def launched(done):
                 try:
-                    done.result()
+                    acknowledged = done.result()
+                    self._validate_store_launch_ack(acknowledged, task_ids)
                     for i in active_positions:
                         batch.starts[i]["active"] = True
                     batch.future.set_result(batch.matches)
@@ -3357,23 +3433,24 @@ class FlexKVConnector:
                                 self._report_pp_store_mapping(tid, sm, batch.stores[i])
                         else:
                             batch.launch_started = True
-                            self.kv_manager.launch(
+                            acknowledged = self.kv_manager.launch(
                                 task_ids=task_ids, slot_mappings=mappings,
                                 swa_slot_mappings=swa_mappings, as_batch=False,
                                 layerwise_transfer=False, confirm_launch=True,
                                 **({"mamba_slot_mappings": [batch.stores[i]["mamba_slot_mapping"] for i in active_positions]}
                                    if self.has_mamba else {}),
                             )
+                            self._validate_store_launch_ack(acknowledged, task_ids)
                         for i in active_positions:
                             starts[i]["active"] = True
             except Exception as exc:
-                payload["error"] = str(exc)
+                payload["error"] = str(exc) or type(exc).__name__
                 allocated = [int(match[0]) for match in batch.matches or ()]
                 recovery_task_ids = getattr(exc, "task_ids", None)
                 if recovery_task_ids:
                     allocated = list(recovery_task_ids)
                     batch.matches = [(tid, None, None) for tid in allocated]
-                if getattr(exc, "retain_slots", False):
+                if getattr(exc, "retain_slots", False) or (batch.launch_started and not allocated):
                     payload["retain_slots"] = True
                 if allocated:
                     try:
@@ -3406,8 +3483,6 @@ class FlexKVConnector:
                         self._inflight_store_contexts[start["rid"]] = context
             raise RuntimeError(f"[FlexKV] store batch failed: {payload['error']}")
         starts = payload["stores"]
-        if len(starts) != len(stores):
-            raise RuntimeError("[FlexKV] store-start batch length mismatch")
         result = []
 
         def _abort_remaining_pp_tasks(from_idx: int, reason: str) -> None:
@@ -3424,18 +3499,29 @@ class FlexKVConnector:
                         rem_tid, None, None, failed=True, error=reason
                     )
 
+        if batch.local_error == _STORE_VOTE_ORDER_ERROR and not self._sync_ctx.is_sync_leader:
+            # All peers in this stage saw the same vote failure, even if a
+            # subset locally matches the leader's list. Abort before any ACK.
+            _abort_remaining_pp_tasks(0, batch.local_error)
+            raise RuntimeError(f"[FlexKV] {batch.local_error}")
+        if [s["rid"] for s in starts] != [s["rid"] for s in stores]:
+            # Validate before the first report. A stage with a different list
+            # must never publish even a matching prefix of the leader's batch.
+            _abort_remaining_pp_tasks(0, batch.local_error or "store-start RID order disagrees")
+            if len(starts) != len(stores):
+                raise RuntimeError("[FlexKV] store-start batch length mismatch")
+            raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
+
         for idx, (store, prepared_store, context, start) in enumerate(
             zip(stores, prepared, contexts, starts)
         ):
             rid = store["rid"]
             slots, swa, n = prepared_store
-            if start["rid"] != rid:
-                _abort_remaining_pp_tasks(idx, f"store-start rid mismatch: leader={start['rid']!r} local={rid!r}")
-                raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
+            rejection = batch.local_error or (batch.rejected_rows or {}).get(idx)
             if not start["active"]:
                 self._log_cache_op(
                     context, "complete", "skipped", direction="D2H",
-                    reason="pp_stage_rejected" if batch.local_error else ("already_cached" if n else "partial_block"),
+                    reason=rejection or ("already_cached" if n else "partial_block"),
                     tokens=0,
                 )
                 result.append(-1)
@@ -3443,16 +3529,17 @@ class FlexKVConnector:
             task_id = int(start["task_id"])
             if task_id < 0:
                 raise RuntimeError("[FlexKV] invalid store task id")
-            if not batch.local_error and start["slot_count"] != n:
+            pp_mapping = self._uses_pp_stage_mapping()
+            if not rejection and start["slot_count"] != n:
                 _abort_remaining_pp_tasks(
                     idx,
                     f"store-start slot_count mismatch: leader={start['slot_count']} local={n}",
                 )
                 raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
-            if batch.local_error and self._uses_pp_stage_mapping():
+            if rejection and pp_mapping:
                 if self._sync_ctx.is_pp_stage_leader and not self._sync_ctx.is_sync_leader:
                     self._report_pp_stage_mapping(
-                        task_id, None, None, failed=True, error=batch.local_error
+                        task_id, None, None, failed=True, error=rejection
                     )
                 if rid in self._inflight_stores:
                     result.append(-1)
