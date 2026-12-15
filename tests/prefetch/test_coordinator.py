@@ -950,6 +950,26 @@ def test_progress_report_has_fresh_global_metrics_without_live_handles():
     assert metrics["reserved_bytes"] == 0
 
 
+def test_owner_sample_is_new_even_for_identical_idle_metrics_and_rotates_generation(monkeypatch):
+    owner_ns = iter((10, 11, 12, 13))
+    monkeypatch.setattr("flexkv.prefetch.coordinator.time.monotonic_ns", lambda: next(owner_ns))
+    c, _, _, h = setup()
+    snapshots, legacy = c.progress_report([h])
+    assert snapshots[h].storage_metrics is legacy
+    _, first, first_stamp = c.progress_report([], include_recs_owner_sample=True)
+    snapshots, second, second_stamp = c.progress_report([h], include_recs_owner_sample=True)
+    assert first is second is legacy is snapshots[h].storage_metrics
+    assert first_stamp == (h.epoch, 10, 1, 11)
+    assert second_stamp == (h.epoch, 10, 2, 12)
+    c.stop_all("reset")
+    assert c.progress_report([], include_recs_owner_sample=True) == ({}, legacy, None)
+    c.epoch = "after-reset"
+    c.accepting = True
+    snapshots, third, third_stamp = c.progress_report([], include_recs_owner_sample=True)
+    assert snapshots == {} and third is first
+    assert third_stamp == ("after-reset", 13, 1, 13) and c.epoch != h.epoch
+
+
 def test_shared_storage_metrics_reject_mutation_and_pickle_as_legacy_dict():
     import pickle
 

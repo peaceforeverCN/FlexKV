@@ -344,7 +344,7 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
         assert client.control("capabilities") == PrefetchCapabilities(
             partial_swa_checkpoints=True, admission_observation=True,
             storage_metrics_observation=True, partial_mamba_checkpoints=True,
-            recs_target_cap=True,
+            recs_target_cap=True, recs_owner_samples=True,
         )
         assert time.monotonic() - before < 2
         assert server._pending_waits and not legacy_responses
@@ -438,9 +438,20 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
 
         engine._runtime.call(hold_backend_reads)
         h = client.control("start", token_ids=np.arange(20), options=PrefetchOptions())
-        snapshots, metrics = client.control(
+        snapshots, metrics, stamp = client.control(
             "progress", handles=[h], cap_targets=[(h, 11)], include_storage_metrics=True,
+            include_recs_owner_sample=True,
         )
+        epoch, started, sequence, sampled = stamp
+        assert epoch == h.epoch and 0 < started <= sampled <= time.monotonic_ns() and sequence == 1
+        assert snapshots[h].storage_metrics is metrics
+        _, idle_metrics, idle_stamp = client.control(
+            "progress", handles=[], include_storage_metrics=True, include_recs_owner_sample=True,
+        )
+        assert idle_metrics == metrics and idle_stamp[:3] == (epoch, started, sequence + 1)
+        assert idle_stamp[3] >= sampled
+        with pytest.raises(RuntimeError, match="owner samples require a storage metrics report"):
+            client.control("progress", handles=[], include_recs_owner_sample=True)
         assert snapshots[h].applied_target_cap == snapshots[h].planned_end_token == 8
         assert not snapshots[h].read_complete and snapshots[h].l3_loaded_spans == ()
         assert metrics["partial_fetch_saved_tokens"] == 12

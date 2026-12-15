@@ -124,6 +124,11 @@ _STORE_POLL_MAX_INTERVAL_S = max(
 _PREFETCH_DRIVE_MIN_INTERVAL_S = max(
     0.0, float(os.getenv("FLEXKV_PREFETCH_DRIVE_MIN_INTERVAL_MS", "2")) / 1000.0
 )
+_RECS_OWNER_SAMPLE_MAX_AGE_NS = 250_000_000
+_RECS_OWNER_IDLE_POLL_NS = 100_000_000
+_RECS_OWNER_REQUIRED_METRICS = frozenset({
+    "bw_eff_bps", "reserved_bytes", "capacity_bytes", "tail_excess_s", "stalled_chunks",
+})
 # Arrival lookups (L2-only): the leader issues the admission GET when the
 # request is queued, so admission does not pay one synchronous get_match RPC
 # per request on the serial scheduler path. Unconsumed positive GETs pin CPU
@@ -3814,6 +3819,9 @@ class FlexKVConnector:
                     raise RuntimeError("server lacks Mamba checkpoint prefetch support")
                 if getattr(caps, "recs_target_cap", False) is True:
                     status["recs_target_cap"] = True
+                if (status["storage_metrics_observation"] is True
+                        and getattr(caps, "recs_owner_samples", False) is True):
+                    status["recs_owner_samples"] = True
             except Exception as exc:
                 status["error"] = str(exc) or type(exc).__name__
         if self._sync_ctx.needs_sync:
@@ -3823,6 +3831,16 @@ class FlexKVConnector:
         self._admission_observation = status["admission_observation"]
         self._storage_metrics_observation = status["storage_metrics_observation"]
         self._recs_target_cap = status.get("recs_target_cap") is True
+        self._recs_owner_samples = status.get("recs_owner_samples") is True
+
+    def _wants_recs_owner_samples(self):
+        if (getattr(self, "_recs_owner_samples", False) is not True
+                or not self._chunked_prefetch or not self.is_prefetch_leader
+                or getattr(self, "_shutdown_done", False) or self.kv_manager is None):
+            return False
+        # Owner monotonic time is comparable only in-process or over local IPC.
+        return (not getattr(self.kv_manager, "server_client_mode", False)
+                or str(self.kv_manager.dp_client.server_recv_port).startswith("ipc://"))
 
     @property
     def is_prefetch_leader(self):
@@ -4020,8 +4038,78 @@ class FlexKVConnector:
             self._prefetch_storage_metrics = values
 
     def get_recs_metrics(self):
-        """Return the last owner observation; never issue a control request."""
+        """Return last-known counters for display, including legacy or stale data."""
         return dict(getattr(self, "_prefetch_storage_metrics", {}))
+
+    def _recs_owner_source(self):
+        manager = self.kv_manager
+        if getattr(manager, "server_client_mode", False):
+            client = manager.dp_client
+            return manager, client, getattr(client, "_control_owner", None), client.server_recv_port
+        engine = getattr(manager, "kv_task_engine", None)
+        return manager, engine, getattr(engine, "_runtime", None), None
+
+    def _matches_recs_owner_source(self, source):
+        current = self._recs_owner_source()
+        _, _, transport, endpoint = source
+        return (all(source[i] is current[i] for i in range(3)) and endpoint == current[3]
+                and getattr(transport, "server_port", endpoint) == endpoint
+                and not getattr(transport, "closed", False)
+                and not getattr(transport, "stopping", False)
+                and getattr(transport, "error", None) is None)
+
+    def _accept_recs_owner_sample(self, request, entries, snapshots, metrics, stamp):
+        if request is None or not self._wants_recs_owner_samples():
+            return
+        source, sent_ns = request
+        if not self._matches_recs_owner_source(source):
+            return
+        if not isinstance(stamp, tuple) or len(stamp) != 4 or not isinstance(metrics, dict):
+            return
+        epoch, started_ns, seq, sampled_ns = stamp
+        if (type(epoch) is not str or not epoch or type(started_ns) is not int
+                or type(seq) is not int or type(sampled_ns) is not int or seq <= 0):
+            return
+        now_ns = time.monotonic_ns()
+        if (not 0 < started_ns <= sampled_ns or not sent_ns <= sampled_ns <= now_ns
+                or sent_ns <= getattr(self, "_recs_owner_reset_at_ns", 0)):
+            return
+        if not isinstance(snapshots, dict) or snapshots.keys() != {e["handle"] for e in entries}:
+            return
+        if any(not isinstance(h, PrefetchHandle) or getattr(s, "handle", None) != h
+               or type(getattr(s, "lease_valid", None)) is not bool
+               or (s.lease_valid and h.epoch != epoch) for h, s in snapshots.items()):
+            return
+        prior = getattr(self, "_recs_owner_sample_stamp", None)
+        if prior is not None:
+            old_epoch, old_started_ns, old_seq, old_sampled_ns = prior
+            if (sampled_ns < old_sampled_ns
+                    or (epoch == old_epoch and (started_ns != old_started_ns or seq <= old_seq))
+                    or (epoch != old_epoch and started_ns <= old_started_ns)):
+                return
+        values = {key: metrics.get(key) for key in _RECS_OWNER_REQUIRED_METRICS}
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+               for value in values.values()):
+            return
+        if not values["capacity_bytes"] or not values["bw_eff_bps"]:
+            return
+        self._recs_owner_sample_stamp = stamp
+        self._recs_owner_sample = (
+            (source, sampled_ns, values)
+            if now_ns - sampled_ns < _RECS_OWNER_SAMPLE_MAX_AGE_NS else None
+        )
+
+    def get_recs_owner_sample(self):
+        """Return fresh, same-owner scheduling counters or None. No I/O or scatter."""
+        state = getattr(self, "_recs_owner_sample", None)
+        if state is None:
+            return None
+        source, sampled_ns, values = state
+        if (not self._wants_recs_owner_samples() or not self._matches_recs_owner_source(source)
+                or not 0 <= time.monotonic_ns() - sampled_ns < _RECS_OWNER_SAMPLE_MAX_AGE_NS):
+            self._recs_owner_sample = None  # Do not revive it after an endpoint change.
+            return None
+        return dict(values)
 
     def _prefetch_storage_metrics_delta(self):
         metrics = getattr(self, "_prefetch_storage_metrics", {})
@@ -4404,7 +4492,7 @@ class FlexKVConnector:
         """
         if not self._uses_queued_prefetch() or not self._sync_ctx.is_sync_leader:
             return
-        if not self._prefetch_sessions:
+        if not self._prefetch_sessions and not self._wants_recs_owner_samples():
             return
         now = time.monotonic()
         if now - getattr(self, "_prefetch_drive_at", 0.0) < _PREFETCH_DRIVE_MIN_INTERVAL_S:
@@ -4464,12 +4552,19 @@ class FlexKVConnector:
             future, entries = pending
             if not future.done():
                 return
+            request = self.__dict__.pop("_recs_owner_sample_request", None)
             try:
                 snapshots = future.result()
                 report = isinstance(snapshots, tuple)
                 if report:
-                    snapshots, metrics = snapshots
+                    snapshots, metrics, *stamp = snapshots
                     self._cache_prefetch_storage_metrics(metrics)
+                    if len(stamp) == 1 and stamp[0] is not None:
+                        self._accept_recs_owner_sample(request, entries, snapshots, metrics, stamp[0])
+                    elif request is not None:
+                        self._recs_owner_sample = None
+                elif request is not None:
+                    self._recs_owner_sample = None
                 for entry in entries:
                     entry["progress"] = snapshots.get(entry["handle"])
                     self._record_prefetch_latencies(entry)
@@ -4478,6 +4573,8 @@ class FlexKVConnector:
                             getattr(entry["progress"], "storage_metrics", None)
                         )
             except Exception as exc:
+                if request is not None:
+                    self._recs_owner_sample = None
                 for entry in entries:
                     entry["error"] = str(exc)
             self._prefetch_progress_batch = None
@@ -4486,7 +4583,10 @@ class FlexKVConnector:
             if entry["handle"] is not None and not entry["error"]
             and not self._queued_prefetch_terminal(entry["progress"])
         ]
-        if entries:
+        sample_owner = self._wants_recs_owner_samples()
+        now_ns = time.monotonic_ns() if sample_owner else 0
+        if entries or (sample_owner and now_ns - getattr(self, "_recs_owner_idle_poll_at_ns", 0)
+                       >= _RECS_OWNER_IDLE_POLL_NS):
             handles = [entry["handle"] for entry in entries]
             if self._chunked_prefetch:
                 kwargs = dict(
@@ -4495,6 +4595,8 @@ class FlexKVConnector:
                 )
                 if getattr(self, "_storage_metrics_observation", False):
                     kwargs["include_storage_metrics"] = True
+                if sample_owner:
+                    kwargs["include_recs_owner_sample"] = True
             else:
                 kwargs = dict(task_ids=handles)
             proposals = []
@@ -4525,14 +4627,22 @@ class FlexKVConnector:
                 )
                 entry["lookup"] = lookup
                 lookups.append((entry["handle"], lookup))
+            if sample_owner:
+                self._recs_owner_idle_poll_at_ns = now_ns
+                sent_ns = time.monotonic_ns()
             try:
                 future = self.kv_manager.prefetch_control_async(
                     "progress" if self._chunked_prefetch else "legacy_progress", **kwargs,
                 )
             except Exception as exc:
+                if sample_owner:
+                    self._recs_owner_sample = None
                 for _, lookup in lookups:
                     lookup.future.set_exception(exc)
                 raise
+            if sample_owner:
+                # The first control submission may lazily create the endpoint.
+                self._recs_owner_sample_request = self._recs_owner_source(), sent_ns
             # Consumed once submitted. Only a matching owner snapshot can
             # acknowledge the effective cap; transport success is not enough.
             for entry, proposal in proposals:
@@ -5011,6 +5121,9 @@ class FlexKVConnector:
         self.__dict__.setdefault("_queued_prefetch_l3_targets", {}).clear()
         self._prefetch_storage_metrics = {}
         self._last_synced_prefetch_storage_metrics = None
+        self._recs_owner_sample = None
+        self._recs_owner_reset_at_ns = time.monotonic_ns()
+        self.__dict__.pop("_recs_owner_sample_request", None)
         self._drain_pending_store_batch()
         # A deferred batch holds registered transfers that the counter is
         # already waiting for. Launch it before the drain below, or the wait

@@ -1613,6 +1613,142 @@ def test_storage_metrics_delta_reuses_state_and_does_not_lose_follower_values():
     assert leader._prefetch_storage_metrics_delta() == second
 
 
+def test_recs_owner_samples_keep_last_known_metrics_but_expire_on_silence(monkeypatch):
+    from flexkv.integration.sglang import connector as mod
+
+    now = [1_000_000_000]
+    monkeypatch.setattr(mod.time, "monotonic_ns", lambda: now[0])
+    monkeypatch.setattr(mod.time, "monotonic", lambda: now[0] / 1e9)
+    manager = _Manager(delay_progress=True)
+    connector = _connector(manager)
+    connector._storage_metrics_observation = connector._recs_owner_samples = True
+    metrics = dict(bw_eff_bps=1e9, reserved_bytes=0, capacity_bytes=100, tail_excess_s=0, stalled_chunks=0)
+
+    connector.poll_prefetch_progress()
+    assert manager.prefetch_control_async.call_args.kwargs == dict(
+        handles=[], demand_handles=[], include_storage_metrics=True, include_recs_owner_sample=True,
+    )
+    first = ("epoch", 1, 1, now[0])
+    manager.progress_batches[0][1].set_result(({}, metrics, first))
+    now[0] += 10_000_000
+    connector.poll_prefetch_progress()
+    assert connector.get_recs_owner_sample() == metrics
+    assert len(manager.progress_batches) == 1  # Do not spam an idle owner.
+
+    now[0] += 100_000_000
+    connector.poll_prefetch_progress()
+    manager.progress_batches[1][1].set_result(({}, metrics, first))  # replay on new RPC
+    now[0] += 10_000_000
+    connector.poll_prefetch_progress()
+    assert connector._recs_owner_sample_stamp == first
+    now[0] = first[-1] + mod._RECS_OWNER_SAMPLE_MAX_AGE_NS
+    assert connector.get_recs_owner_sample() is None
+    assert connector.get_recs_metrics() == metrics
+
+    connector.poll_prefetch_progress()
+    second = ("epoch", 1, 2, now[0])
+    manager.progress_batches[2][1].set_result(({}, metrics, second))
+    now[0] += 10_000_000
+    connector.poll_prefetch_progress()
+    assert connector.get_recs_owner_sample() == metrics  # unchanged but freshly sampled
+    now[0] += 100_000_000
+    connector.poll_prefetch_progress()
+    manager.progress_batches[3][1].set_result(({}, metrics, None))  # Owner is draining.
+    now[0] += 10_000_000
+    connector.poll_prefetch_progress()
+    assert connector.get_recs_owner_sample() is None
+    now[0] += 100_000_000
+    connector.poll_prefetch_progress()
+    manager.progress_batches[4][1].set_result(({}, metrics, ("epoch", 1, 3, now[0])))
+    now[0] += 10_000_000
+    connector.poll_prefetch_progress()
+    assert connector.get_recs_owner_sample() == metrics
+    now[0] += 100_000_000
+    connector.poll_prefetch_progress()
+    manager.progress_batches[5][1].set_exception(TimeoutError("owner disconnected"))
+    now[0] += 10_000_000
+    connector.poll_prefetch_progress()
+    assert connector.get_recs_owner_sample() is None
+    assert connector.get_recs_metrics() == metrics
+
+
+def test_recs_owner_sample_rejects_old_generation_wrong_endpoint_and_delayed_replies(monkeypatch):
+    from flexkv.integration.sglang import connector as mod
+
+    now = [1_000_000_000]
+    monkeypatch.setattr(mod.time, "monotonic_ns", lambda: now[0])
+    manager = _Manager()
+    manager.server_client_mode = True
+    client = manager.dp_client = SimpleNamespace(server_recv_port="ipc:///test", _control_owner=object())
+    connector = _connector(manager)
+    connector._recs_owner_samples = True
+    metrics = dict(bw_eff_bps=1e9, reserved_bytes=1, capacity_bytes=100, tail_excess_s=0, stalled_chunks=0)
+
+    def receive(epoch, started, seq, *, request=None, sampled=None, snapshots=None, handles=(), **updates):
+        connector._accept_recs_owner_sample(
+            request or (connector._recs_owner_source(), now[0]),
+            [{"handle": handle} for handle in handles], snapshots or {}, dict(metrics, **updates),
+            (epoch, started, seq, now[0] if sampled is None else sampled),
+        )
+
+    receive("old", 10, 3)
+    assert connector.get_recs_owner_sample()["reserved_bytes"] == 1
+    receive("old", 10, 2, reserved_bytes=2)
+    assert connector.get_recs_owner_sample()["reserved_bytes"] == 1
+    receive("new", 20, 1, reserved_bytes=3)
+    assert connector.get_recs_owner_sample()["reserved_bytes"] == 3
+    receive("old", 10, 999, reserved_bytes=4)
+    foreign = PrefetchHandle("foreign", 1)
+    receive("new", 20, 2, handles=[foreign],
+            snapshots={foreign: SimpleNamespace(handle=foreign, lease_valid=True)}, reserved_bytes=5)
+    local = PrefetchHandle("new", 1)
+    receive("new", 20, 2, handles=[local], reserved_bytes=5)  # Missing expected row.
+    assert connector.get_recs_owner_sample()["reserved_bytes"] == 3
+    request = connector._recs_owner_source(), now[0]
+    now[0] += mod._RECS_OWNER_SAMPLE_MAX_AGE_NS
+    receive("new", 20, 2, request=request, sampled=request[1], reserved_bytes=6)
+    assert connector.get_recs_owner_sample() is None and connector._recs_owner_sample_stamp[2] == 2
+    # A long queue wait followed by sampling live state is different from a
+    # sample that has itself spent too long waiting to be delivered.
+    receive("new", 20, 3, request=request, reserved_bytes=7)
+    assert connector.get_recs_owner_sample()["reserved_bytes"] == 7
+    request = connector._recs_owner_source(), now[0]
+    client._control_owner = object()
+    receive("new", 20, 4, request=request, reserved_bytes=8)
+    assert connector.get_recs_owner_sample() is None and connector._recs_owner_sample_stamp[2] == 3
+    receive("new", 20, 4, reserved_bytes=9)
+    assert connector.get_recs_owner_sample()["reserved_bytes"] == 9
+    client.server_recv_port = "ipc:///different-endpoint"
+    assert connector.get_recs_owner_sample() is None
+    client.server_recv_port = "tcp://other-host:1234"
+    assert connector.get_recs_owner_sample() is None
+
+
+@pytest.mark.parametrize("advertised", [None, False, 1, True])
+def test_recs_owner_samples_are_negotiated_only_with_explicit_boolean(advertised):
+    manager = _Manager(delay_progress=True)
+    connector = _connector(manager)
+    caps = SimpleNamespace(protocol_version=1, stop_and_drain=True,
+                           storage_metrics_observation=True, partial_swa_checkpoints=True)
+    if advertised is not None:
+        caps.recs_owner_samples = advertised
+    manager.prefetch_capabilities = Mock(return_value=caps)
+    connector._negotiate_prefetch_capabilities()
+    connector.poll_prefetch_progress()
+    assert bool(manager.progress_batches) is (advertised is True)
+    ticket = connector.prefetch_async("r", np.arange(16))
+    if advertised is True:
+        manager.progress_batches[0][1].set_result(({}, {}))
+    connector._poll_queued_prefetch()
+    assert ("include_recs_owner_sample" in manager.prefetch_control_async.call_args.kwargs) is (advertised is True)
+    assert connector.local_prefetch_snapshot("r")["ticket"] == ticket
+    legacy = dict(bw_eff_bps=1e9, reserved_bytes=0, capacity_bytes=100, tail_excess_s=0, stalled_chunks=0)
+    manager.progress_batches[-1][1].set_result(({}, legacy))
+    connector._poll_queued_prefetch()
+    assert connector.get_recs_metrics() == legacy
+    assert connector.get_recs_owner_sample() is None
+
+
 @pytest.mark.parametrize("advertised", [None, False, 1, True])
 def test_prefetch_target_cap_negotiates_explicit_opt_in_on_existing_scatter(advertised):
     mailbox = _Mailbox()

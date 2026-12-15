@@ -1575,7 +1575,7 @@ class KVTaskEngine(KVTaskManager):
         return PrefetchCapabilities(
             partial_swa_checkpoints=True, admission_observation=True,
             storage_metrics_observation=True, partial_mamba_checkpoints=True,
-            recs_target_cap=True,
+            recs_target_cap=True, recs_owner_samples=True,
         )
 
     def _canonical_prepared_prefix(self, prefix, client_id):
@@ -1672,8 +1672,11 @@ class KVTaskEngine(KVTaskManager):
     def progress_prefetch(
         self, handles: Sequence[PrefetchHandle], demand_handles: Sequence[PrefetchHandle] = (),
         include_storage_metrics: bool = False, cap_targets=(),
+        include_recs_owner_sample: bool = False,
     ):
         self.prefetch_capabilities()
+        if type(include_recs_owner_sample) is not bool or (include_recs_owner_sample and not include_storage_metrics):
+            raise ValueError("owner samples require a storage metrics report")
         cap_batch = type(cap_targets) is not tuple or bool(cap_targets)
         if cap_batch:
             from flexkv.prefetch.types import validate_prefetch_cap_targets
@@ -1700,11 +1703,14 @@ class KVTaskEngine(KVTaskManager):
                 if handle in self._prefetch.sessions:
                     self._prefetch.cap_target(handle, end_token)
         if include_storage_metrics:
-            snapshots, metrics = self._prefetch.progress_report(handles)
-        else:
-            snapshots = {h: self._prefetch.snapshot(h) for h in handles}
+            report = self._prefetch.progress_report(
+                handles, include_recs_owner_sample=include_recs_owner_sample,
+            )
+            report[0].update(expired)
+            return report
+        snapshots = {h: self._prefetch.snapshot(h) for h in handles}
         snapshots.update(expired)
-        return (snapshots, metrics) if include_storage_metrics else snapshots
+        return snapshots
 
     @on_runtime
     def stop_prefetch(self, handle: PrefetchHandle, reason: str = "request_abort") -> PrefetchSnapshot:

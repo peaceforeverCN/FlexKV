@@ -596,6 +596,8 @@ class KVServer:
                     raise ValueError("query_context is internal")
                 if call[0] != "progress" and "cap_targets" in call[1]:
                     raise ValueError("prefetch cap targets require a progress batch")
+                if call[0] != "progress" and "include_recs_owner_sample" in call[1]:
+                    raise ValueError("owner samples require a progress report")
             runtime = getattr(self.kv_task_engine, "_runtime", None)
             for index, (action, payload) in enumerate(calls):
                 context = None

@@ -172,3 +172,4 @@ class PrefetchCapabilities:
     storage_metrics_observation: bool = False
     partial_mamba_checkpoints: bool = False
     recs_target_cap: bool = False
+    recs_owner_samples: bool = False

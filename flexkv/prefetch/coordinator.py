@@ -102,6 +102,9 @@ class PrefetchCoordinator:
         self.result_ttl_s = result_ttl_s
         self.max_batch_graphs = max_batch_graphs
         self.epoch = epoch or uuid.uuid4().hex
+        self._sample_epoch = self.epoch
+        self._sample_epoch_started_ns = time.monotonic_ns()
+        self._sample_seq = 0
         self.sessions: Dict[PrefetchHandle, Session] = OrderedDict()
         # Released/expired terminal snapshots only: never retain a context or
         # charge an admission slot after the caller has relinquished its lease.
@@ -275,9 +278,23 @@ class PrefetchCoordinator:
     def storage_metrics(self):
         return dict(self._published_storage_metrics())
 
-    def progress_report(self, handles):
+    def progress_report(self, handles, *, include_recs_owner_sample=False):
         snapshots = {handle: self.snapshot(handle) for handle in handles}
-        return snapshots, self._published_storage_metrics()
+        metrics = self._published_storage_metrics()
+        if not include_recs_owner_sample:
+            return snapshots, metrics
+        if not self.accepting:  # Reset/drain is not evidence of admission capacity.
+            return snapshots, metrics, None
+        # Sample even when the counters did not change or no request is active.
+        # A local monotonic timestamp also fences stale queued/transported frames.
+        now_ns = time.monotonic_ns()
+        if self._sample_epoch != self.epoch:  # The owner has completed a reset.
+            self._sample_epoch = self.epoch
+            self._sample_epoch_started_ns = now_ns
+            self._sample_seq = 0
+        self._sample_seq += 1
+        stamp = (self.epoch, self._sample_epoch_started_ns, self._sample_seq, now_ns)
+        return snapshots, metrics, stamp
 
     def tick(self):
         self._observe_stalls()
