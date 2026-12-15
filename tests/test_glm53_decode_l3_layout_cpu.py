@@ -367,8 +367,24 @@ def test_unverified_geometry_and_partial_slots_fail_before_copy(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-def test_cuda_pinned_roundtrip_with_mixed_physical_runs(monkeypatch):
+@pytest.mark.parametrize("backing", ["torch-pinned", "external-mmap", "hugetlb"])
+def test_cuda_pinned_roundtrip_with_mixed_physical_runs(monkeypatch, backing):
+    import mmap
+    from pathlib import Path
+
     from flexkv.integration.sglang.glm53_decode_l3_layout import _cuda_copy_2d
+    from flexkv.transfer import host_buffer
+
+    if backing == "hugetlb":
+        pool = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages")
+        if not pool.exists() or int(pool.read_text()) < 2:
+            pytest.skip("requires two available Linux 2 MiB HugePages")
+    if backing == "external-mmap":
+        def allocate_external(n, dtype, **kwargs):
+            return torch.frombuffer(mmap.mmap(-1, n), dtype=dtype)
+
+        monkeypatch.setattr(host_buffer, "alloc_hugepage_tensor", allocate_external)
+        monkeypatch.setattr(host_buffer, "free_hugepage_tensor", lambda tensor: None)
 
     if _cuda_copy_2d() is None:
         pytest.skip("optional CUDA pitched-copy symbol unavailable")
@@ -379,22 +395,40 @@ def test_cuda_pinned_roundtrip_with_mixed_physical_runs(monkeypatch):
     dest_target, dest_draft, *_ = d_fixture("cuda:0")
     source = layout.bind_sglang(target, draft)
     dest = layout.bind_sglang(dest_target, dest_draft)
-    full = torch.empty((3, layout.full_size), dtype=torch.uint8, pin_memory=True)
-    full_back = torch.empty_like(full, pin_memory=True)
-    state = torch.empty(layout.state_size, dtype=torch.uint8, pin_memory=True)
-    state_back = torch.empty_like(state, pin_memory=True)
+    full_bytes = 3 * layout.full_size
+    policy = (host_buffer.DecodeL3HostPolicy() if backing == "torch-pinned"
+              else host_buffer.DecodeL3HostPolicy(2 << 20, True))
+    # Exercise real CUDA copies with a no-op Store; hardware RDMA is separate.
+    store = NS(register_buffer=lambda *args, **kwargs: None, unregister_buffer=lambda tensor: None)
+    arenas = []
+
+    def allocate():
+        arena = host_buffer.DecodeL3HostBuffer.open(
+            (full_bytes + layout.state_size,), store=store,
+            device=torch.device("cuda:0"), policy=policy, label="roundtrip",
+        )
+        arenas.append(arena)
+        return arena.tensor[:full_bytes].view(3, layout.full_size), arena.tensor[full_bytes:]
+
     stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        source.gather_full((2, 3, 1), full, non_blocking=True)
-        source.gather_state(2, (6, 2), state, checkpoint_pages=5, non_blocking=True)
-        dest.scatter_full((1, 2, 3), full, non_blocking=True)
-        dest.scatter_state(3, (2, 7), state, checkpoint_pages=5, non_blocking=True)
-        dest.gather_full((1, 2, 3), full_back, non_blocking=True)
-        dest.gather_state(3, (2, 7), state_back, checkpoint_pages=5, non_blocking=True)
-    stream.synchronize()
-    assert torch.equal(full, full_back) and torch.equal(state, state_back)
-    cpu, cpu_draft, *_ = d_fixture()
-    expected = torch.empty((3, layout.full_size), dtype=torch.uint8)
-    layout.bind_sglang(cpu, cpu_draft).gather_full((2, 3, 1), expected)
-    assert torch.equal(full, expected)
+    try:
+        full, state = allocate()
+        full_back, state_back = allocate()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            source.gather_full((2, 3, 1), full, non_blocking=True)
+            source.gather_state(2, (6, 2), state, checkpoint_pages=5, non_blocking=True)
+            dest.scatter_full((1, 2, 3), full, non_blocking=True)
+            dest.scatter_state(3, (2, 7), state, checkpoint_pages=5, non_blocking=True)
+            dest.gather_full((1, 2, 3), full_back, non_blocking=True)
+            dest.gather_state(3, (2, 7), state_back, checkpoint_pages=5, non_blocking=True)
+        stream.synchronize()
+        assert torch.equal(full, full_back) and torch.equal(state, state_back)
+        cpu, cpu_draft, *_ = d_fixture()
+        expected = torch.empty((3, layout.full_size), dtype=torch.uint8)
+        layout.bind_sglang(cpu, cpu_draft).gather_full((2, 3, 1), expected)
+        assert torch.equal(full, expected)
+    finally:
+        stream.synchronize()
+        for arena in arenas:
+            arena.release()

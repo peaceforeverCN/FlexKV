@@ -34,8 +34,11 @@ class Store:
     def host(self):
         return next(iter(self.hosts.values()), None)
 
-    def register_buffer(self, host):
+    def register_buffer(self, host, *, backing=None):
         assert threading.current_thread().daemon
+        if backing is not None:
+            assert host.data_ptr() == backing.data_ptr()
+            assert host.nbytes <= backing.nbytes
         self.hosts[host.data_ptr()] = host
 
     def unregister_buffer(self, host):
@@ -197,7 +200,22 @@ def test_unwedged_worker_continues_without_allocating_another_slot(make_reader):
     eventually(lambda: reader.snapshot()["free_slots"] == 2)
 
 
-def test_wedged_workers_replace_then_use_bounded_recovery_lane(make_reader):
+@pytest.mark.parametrize("hugepage", [False, True])
+def test_wedged_workers_replace_then_use_bounded_recovery_lane(make_reader, monkeypatch, hugepage):
+    from flexkv.transfer import host_buffer
+
+    mapped, freed = [], []
+    if hugepage:
+        monkeypatch.setenv("FLEXKV_DECODE_L3_USE_HUGEPAGE_HOST_BUFFER", "1")
+        monkeypatch.setenv("FLEXKV_HUGEPAGE_SIZE_BYTES", str(2 << 20))
+
+        def allocate(n, dtype, *, page_size_bytes, unmap_at_exit):
+            assert not unmap_at_exit
+            mapped.append((n, page_size_bytes))
+            return torch.empty(n, dtype=dtype)
+
+        monkeypatch.setattr(host_buffer, "alloc_hugepage_tensor", allocate)
+        monkeypatch.setattr(host_buffer, "free_hugepage_tensor", lambda tensor: freed.append(tensor.nbytes))
     build, gate = make_reader
     gates = {str(key): (threading.Event(), gate()) for key in (0, 20, 40)}
 
@@ -252,6 +270,10 @@ def test_wedged_workers_replace_then_use_bounded_recovery_lane(make_reader):
     gates["20"][1].set()
     eventually(lambda: reader.snapshot()["wedged_slots"] == 0)
     assert reader.snapshot()["discarded_late_waves"] == 3
+    assert mapped == [(2 << 20, 2 << 20)] * (3 if hugepage else 0)
+    assert not freed
+    eventually(reader.close)
+    assert freed == [2 << 20] * (3 if hugepage else 0)
 
 
 def test_failed_spare_registration_is_retained_and_bounded(tmp_path):
@@ -455,7 +477,25 @@ def test_hash_input_is_frozen_and_copy_is_split_into_waves(make_reader):
     reader.release(job)
 
 
-def test_cuda_event_is_placed_on_allocation_stream_and_gate_completion(make_reader, monkeypatch):
+@pytest.mark.parametrize("hugepage", [False, True])
+def test_cuda_event_is_placed_on_allocation_stream_and_gate_completion(make_reader, monkeypatch, hugepage):
+    from flexkv.transfer import host_buffer
+
+    native = []
+    if hugepage:
+        from flexkv.integration.sglang import comm
+
+        empty = torch.empty
+        monkeypatch.setenv("FLEXKV_DECODE_L3_USE_HUGEPAGE_HOST_BUFFER", "1")
+        monkeypatch.setenv("FLEXKV_HUGEPAGE_SIZE_BYTES", str(2 << 20))
+        monkeypatch.setattr(host_buffer, "alloc_hugepage_tensor", lambda n, dtype, **kw: empty(n, dtype=dtype))
+        monkeypatch.setattr(host_buffer, "free_hugepage_tensor", lambda tensor: native.append("unmap"))
+        monkeypatch.setattr(comm, "_load_cudart", lambda: SimpleNamespace(
+            cudaHostRegister=lambda *args: native.append("pin") or 0,
+            cudaHostUnregister=lambda ptr: native.append("unpin") or 0,
+        ))
+        monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+        monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     build, gate = make_reader
     completion = gate()
     queued = threading.Event()
@@ -487,7 +527,7 @@ def test_cuda_event_is_placed_on_allocation_stream_and_gate_completion(make_read
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: CopyStream())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     reader = build(
-        device="cuda", layout=SimpleNamespace(page_size=2, page_bytes=16, keys=Layout().keys, scatter=scatter)
+        device="cuda:0", layout=SimpleNamespace(page_size=2, page_bytes=16, keys=Layout().keys, scatter=scatter)
     )
     job = submit(reader)
     eventually(lambda: reader.ready_end(job, 0, 2) == 2)
@@ -497,9 +537,16 @@ def test_cuda_event_is_placed_on_allocation_stream_and_gate_completion(make_read
     assert wrappers == ["allocation", "wait", "scatter", "completion"]
     assert reader.poll(job) is ReaderStatus.PENDING
     assert not reader.drained(job)
-    completion.set()
-    eventually(lambda: reader.poll(job) is ReaderStatus.READY)
-    reader.release(job)
+    if hugepage:
+        assert reader.close() is False
+        assert native == ["pin"] and reader.store.host is not None
+        completion.set()
+        eventually(reader.close)
+        assert reader.store.host is None and native == ["pin", "unpin", "unmap"]
+    else:
+        completion.set()
+        eventually(lambda: reader.poll(job) is ReaderStatus.READY)
+        reader.release(job)
 
 
 def test_gpu_query_failure_never_recycles_unproven_destination(tmp_path, monkeypatch):

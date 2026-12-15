@@ -73,6 +73,18 @@ swa_multi_group: false
 如果在配置文件中设置，请去除`FLEXKV_`前缀并全部转换为小写，例如在yml文件中设置`server_client_mode: 1`将会覆盖`FLEXKV_SERVER_CLIENT_MODE`环境变量的值。
 部分配置只能通过环境变量设置。
 
+### GLM5.3 Decode L3 中转缓冲
+
+以下开关由 Decode L3 直接读取，不受 `FLEXKV_CONFIG_PATH` 影响，也不会改变 CPU/L2 或 SSD staging 的分配策略。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `FLEXKV_DECODE_L3_USE_HUGEPAGE_HOST_BUFFER` | `0` | 设为 `1` 后，Reader 常规、溢出、恢复缓冲和 Writer 的 FULL/STATE arena 优先使用 Linux hugetlb。 |
+| `FLEXKV_DECODE_L3_REQUIRE_HUGEPAGE_HOST_BUFFER` | `0` | 同时开启上一项且设为 `1` 时，不允许回退普通内存。默认只在确认没有残留注册时回退；原生所有权不明时保留该缓冲并报告失败。 |
+| `FLEXKV_HUGEPAGE_SIZE_BYTES` | `2097152` | 选择已预留的大页池及对齐粒度。每个 arena 独立向上取整；对齐填充不计入逻辑容量或数据传输。 |
+
+CUDA 路径将每个大页 arena 整体注册为 pinned，再独立向 Mooncake 注册；不使用 `FLEXKV_CUDAHOST_CHUNK_SIZE_GB`。可在启动日志中查找 `[decode_l3]` 的 `backing=hugetlb/...` 或 `HugePage fallback` 确认实际页型。1 GiB 页池会让较小的溢出和恢复缓冲也各占至少 1 GiB。
+
 ### 启用/禁用FLEXKV
 
 > 注：该配置只能通过环境变量设置

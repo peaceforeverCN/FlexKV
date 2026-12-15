@@ -67,8 +67,11 @@ class _Store:
         self.release_put.set()
         self.entered_put = threading.Event()
 
-    def register_buffer(self, arena):
+    def register_buffer(self, arena, *, backing=None):
         assert self.arena is None
+        if backing is not None:
+            assert backing.data_ptr() == arena.data_ptr()
+            assert backing.nbytes > arena.nbytes
         self.arena = arena
 
     def unregister_buffer(self, arena):
@@ -115,6 +118,32 @@ def writer_factory():
     for writer, store in writers:
         store.release_put.set()
         assert writer.close()
+
+
+@pytest.mark.parametrize("cleanup_ok", [False, True])
+def test_writer_constructor_handles_partial_store_registration(monkeypatch, cleanup_ok):
+    from flexkv.transfer import host_buffer
+
+    retained = []
+    monkeypatch.setattr(host_buffer, "_retained_decode_arenas", retained)
+
+    class FailingStore(_Store):
+        def register_buffer(self, arena):
+            super().register_buffer(arena)
+            raise RuntimeError("injected registration failure")
+
+        def unregister_buffer(self, arena):
+            if not cleanup_ok:
+                return False
+            super().unregister_buffer(arena)
+
+    store = FailingStore()
+    with pytest.raises(RuntimeError, match="injected registration failure" if cleanup_ok else "retaining"):
+        DecodeL3Writer(_Layout(), store, WriteSettings(), device="cpu")
+    if cleanup_ok:
+        assert store.arena is None and not retained
+    else:
+        assert len(retained) == 1 and retained[0].tensor is store.arena
 
 
 def test_full_only_layout_is_rejected_before_registration():
@@ -293,7 +322,15 @@ def _wait_for(predicate, timeout=1):
     assert predicate()
 
 
-def test_timed_out_put_quarantines_only_touched_capture_and_has_no_late_state(writer_factory):
+@pytest.mark.parametrize("hugepage", [False, True])
+def test_timed_out_put_quarantines_only_touched_capture_and_has_no_late_state(writer_factory, monkeypatch, hugepage):
+    from flexkv.transfer import host_buffer
+
+    freed = []
+    if hugepage:
+        monkeypatch.setenv("FLEXKV_DECODE_L3_USE_HUGEPAGE_HOST_BUFFER", "1")
+        monkeypatch.setattr(host_buffer, "alloc_hugepage_tensor", lambda n, dtype, **kw: torch.empty(n, dtype=dtype))
+        monkeypatch.setattr(host_buffer, "free_hugepage_tensor", lambda tensor: freed.append(tensor.nbytes))
     writer, layout, store = writer_factory(
         host_slots=2, put_timeout_s=0.03, cooldown_s=0.03, close_timeout_s=0.02, batch_pages=1,
     )
@@ -311,10 +348,12 @@ def test_timed_out_put_quarantines_only_touched_capture_and_has_no_late_state(wr
     writer.finish_step()
     assert writer.snapshot()["captured_pages"] == 2
     assert writer.snapshot()["put_timeouts"] == writer.snapshot()["breaker_trips"] == 1
-    assert not writer.close() and store.arena is not None
+    assert not writer.close() and store.arena is not None and not freed
     store.release_put.set()
     writer._thread.join(1)
     assert writer.close()
+    assert len(freed) == int(hugepage)
+    assert not freed or freed[0] > 2 * (layout.full_size + layout.state_size)
     assert len(store.puts) == 1 and all(key.startswith("full-") for key in store.data)
 
 

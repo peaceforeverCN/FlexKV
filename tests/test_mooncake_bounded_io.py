@@ -146,6 +146,54 @@ def test_decode_store_classifies_each_object_without_retry(decode_sdk):
     assert c.close()
 
 
+def test_decode_store_registers_padding_but_denies_data_access_and_overlap(decode_sdk):
+    cfg, sdk, _, _, _ = decode_sdk
+    registered, unregistered = [], []
+    sdk.register_buffer = lambda ptr, size: registered.append((ptr, size)) or 0
+    sdk.unregister_buffer = lambda ptr: unregistered.append(ptr) or 0
+    sdk.batch_get_into = lambda keys, ptrs, sizes: sizes
+    sdk.batch_put_from = lambda keys, ptrs, sizes: [0] * len(keys)
+    reader, writer = DecodeL3Store(cfg), DecodeL3Store(cfg)
+    backing = torch.empty(16, dtype=torch.uint8)
+    host = backing[:10]
+    base = host.data_ptr()
+    reader.register_buffer(host, backing=backing)
+    try:
+        assert registered == [(base, 16)]
+        assert reader.get_objects(["a"], [base + 9], [1]) == ["hit"]
+        assert reader.put_objects(["b"], [base + 9], [1]) == [True]
+        for transfer in (reader.get_objects, reader.put_objects):
+            for offset, size in ((9, 2), (10, 1), (15, 1), (16, -1)):
+                with pytest.raises(ValueError, match="outside"):
+                    transfer(["c"], [base + offset], [size])
+        with pytest.raises(RuntimeError, match="overlapping"):
+            writer.register_buffer(backing[10:])
+        writer.unregister_buffer(backing[10:])
+        assert not unregistered and registered == [(base, 16)]
+    finally:
+        reader.unregister_buffer(host)
+        assert reader.close() and writer.close()
+    assert unregistered == [base]
+
+
+def test_decode_store_failed_native_registration_is_not_usable_until_unregistered(decode_sdk):
+    cfg, sdk, _, _, _ = decode_sdk
+    events = []
+    sdk.register_buffer = lambda ptr, size: events.append(("register", size)) or -1
+    sdk.unregister_buffer = lambda ptr: events.append(("unregister", ptr)) or 0
+    store = DecodeL3Store(cfg)
+    backing = torch.empty(32, dtype=torch.uint8)
+    host = backing[:8]
+    with pytest.raises(RuntimeError, match="register_buffer failed"):
+        store.register_buffer(host, backing=backing)
+    with pytest.raises(ValueError, match="outside"):
+        store.get_objects(["a"], [host.data_ptr()], [1])
+    assert not store.close()
+    store.unregister_buffer(host)
+    assert store.close()
+    assert events == [("register", 32), ("unregister", host.data_ptr())]
+
+
 def test_decode_store_keeps_metadata_probe_out_of_put(decode_sdk):
     cfg, sdk, _, _, _ = decode_sdk
     c = DecodeL3Store(cfg)

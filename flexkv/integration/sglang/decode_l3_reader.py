@@ -20,11 +20,11 @@ from types import SimpleNamespace
 
 import torch
 
+from flexkv.transfer.host_buffer import DecodeL3HostBuffer, DecodeL3HostPolicy, DecodeL3HostRetainedError
+
 from .decode_l3_cost_model import DecodeL3CostModel
 
 logger = logging.getLogger(__name__)
-# A failed unregister may leave a native registration referencing the raw pointer.
-_retained_registrations = []
 
 
 @dataclass(frozen=True)
@@ -189,6 +189,9 @@ class DecodeL3Reader:
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if self.device.type not in ("cuda", "cpu"):
             raise ValueError("Decode L3 reader requires a CUDA or CPU device")
+        self._host_policy = DecodeL3HostPolicy.from_env()
+        if self._host_policy.page_bytes and self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.page_size, self.page_bytes = layout.page_size, layout.page_bytes
         if self.page_size <= 0 or self.page_bytes <= 0:
             raise ValueError("Decode L3 layout must have a positive page size and byte width")
@@ -239,13 +242,14 @@ class DecodeL3Reader:
             threading.Thread(target=self._copy_loop, name=f"decode-l3-h2d-{index}", daemon=True).start()
         threading.Thread(target=self._manage, name="decode-l3-control", daemon=True).start()
 
-    def _allocate_host(self, shape):
-        return torch.empty(shape, dtype=torch.uint8, pin_memory=self.device.type == "cuda")
+    def _allocate_host(self, shape, label):
+        return DecodeL3HostBuffer.open(
+            shape, store=self.store, device=self.device, policy=self._host_policy, label=label,
+        )
 
     def _manage(self):
         host = None
         pod_fds = []
-        registration_attempted = False
         try:
             root = Path(
                 self.settings.pod_lock_dir or ("/dev/shm" if Path("/dev/shm").is_dir() else tempfile.gettempdir())
@@ -259,9 +263,7 @@ class DecodeL3Reader:
                 if self._closed:
                     return
                 self._pod_fds, pod_fds = pod_fds, []
-            host = self._allocate_host((self.settings.host_slots, self.slot_pages, self.page_bytes))
-            registration_attempted = True
-            self.store.register_buffer(host)
+            host = self._allocate_host((self.settings.host_slots, self.slot_pages, self.page_bytes), "reader")
             with self._condition:
                 self._host = host
                 while not self._closed or self._jobs or self._registration_pending:
@@ -276,9 +278,11 @@ class DecodeL3Reader:
                     if self._closed and not (self._jobs or self._registration_pending):
                         break
                     self._condition.wait(None if deadline == math.inf else max(0, deadline - now))
-        except BaseException:
+        except BaseException as exc:
             logger.exception("Decode L3 reader initialization or control failed")
             with self._condition:
+                if isinstance(exc, DecodeL3HostRetainedError):
+                    self._record_retained_host(exc)
                 self.stats["control_errors"] += 1
                 self.close()
                 self._condition.wait_for(lambda: not self._jobs and not self._registration_pending)
@@ -287,7 +291,7 @@ class DecodeL3Reader:
                 os.close(fd)
             # Only enter native teardown after GET and H2D ownership of every
             # arena is proved gone. Pod locks have their own local drain path.
-            if registration_attempted:
+            if host is not None:
                 self._unregister_host(host)
             for slot, extra in self._overflow_hosts.items():
                 self._unregister_host(extra, slot=slot)
@@ -298,18 +302,20 @@ class DecodeL3Reader:
                 self._closed_drained = self._retained_host_bytes == 0
                 self._condition.notify_all()
 
+    def _record_retained_host(self, error, *, slot=None):
+        self.stats["unregister_errors"] += 1
+        self._retained_host_bytes += error.nbytes
+        if slot == self._recovery_slot:
+            self._recovery_slot_retained = True
+        elif slot is not None:
+            self._retained_overflow_slots += 1
+
     def _unregister_host(self, host, *, slot=None):
         try:
-            self.store.unregister_buffer(host)
-        except BaseException:
-            _retained_registrations.append((self.store, host))
+            host.release()
+        except DecodeL3HostRetainedError as exc:
             with self._condition:
-                self.stats["unregister_errors"] += 1
-                self._retained_host_bytes += host.nbytes
-                if slot == self._recovery_slot:
-                    self._recovery_slot_retained = True
-                elif slot is not None:
-                    self._retained_overflow_slots += 1
+                self._record_retained_host(exc, slot=slot)
             logger.exception("Cannot unregister Decode L3 reader arena; retaining storage")
 
     def _queue_overflow_slot(self, now, *, recovery=False):
@@ -346,12 +352,11 @@ class DecodeL3Reader:
 
     def _allocate_overflow_slot(self, slot):
         host = None
-        registration_attempted = published = False
+        published = False
         try:
-            pages = self._recovery_slot_pages if slot == self._recovery_slot else self.slot_pages
-            host = self._allocate_host((pages, self.page_bytes))
-            registration_attempted = True
-            self.store.register_buffer(host)
+            recovery = slot == self._recovery_slot
+            pages = self._recovery_slot_pages if recovery else self.slot_pages
+            host = self._allocate_host((pages, self.page_bytes), "reader recovery" if recovery else "reader overflow")
             with self._condition:
                 if not self._closed:
                     self._overflow_hosts[slot] = host
@@ -360,12 +365,14 @@ class DecodeL3Reader:
                     counter = "recovery_slots_allocated" if slot == self._recovery_slot else "overflow_slots_allocated"
                     self.stats[counter] += 1
                     self._condition.notify_all()
-        except Exception:
+        except Exception as exc:
             with self._condition:
+                if isinstance(exc, DecodeL3HostRetainedError):
+                    self._record_retained_host(exc, slot=slot)
                 self._overflow_failed()
             logger.exception("Cannot initialize Decode L3 overflow slot")
         finally:
-            if registration_attempted and not published:
+            if host is not None and not published:
                 self._unregister_host(host, slot=slot)
             with self._condition:
                 self._registration_pending = False
@@ -594,7 +601,7 @@ class DecodeL3Reader:
                 extra_key=getattr(req, "extra_key", None),
                 cache_salt=getattr(req, "cache_salt", None),
             )
-            host = self._host[slot] if slot < self.settings.host_slots else self._overflow_hosts[slot]
+            host = self._host.tensor[slot] if slot < self.settings.host_slots else self._overflow_hosts[slot].tensor
             deadline = now + self.settings.prefetch_timeout_s
             job = _Attempt(slot, host, start_page, end, start_page, deadline, load, suffix)
             self._free.remove(slot)

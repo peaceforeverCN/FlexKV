@@ -578,7 +578,8 @@ def _munmap_huge(addr: int, length: int) -> None:
 def alloc_hugepage_tensor(num_elements: int,
                           dtype: torch.dtype,
                           page_size_bytes: int = DEFAULT_HUGE_PAGE_SIZE,
-                          shareable: bool = False) -> torch.Tensor:
+                          shareable: bool = False,
+                          *, unmap_at_exit: bool = True) -> torch.Tensor:
     """Allocate ``num_elements`` values of ``dtype`` on HugePage-backed memory.
 
     Returns a 1-D ``torch.Tensor`` that zero-copy wraps the mmap'd region.
@@ -587,7 +588,8 @@ def alloc_hugepage_tensor(num_elements: int,
 
     Use ``free_hugepage_tensor(tensor)`` to explicitly release the mapping;
     otherwise it will be released when the tensor (and all references to it)
-    are garbage-collected.
+    are garbage-collected. With ``unmap_at_exit=False``, a still-live local
+    mapping is left to the OS at process exit, e.g. for an outstanding DMA.
 
     Raises:
         RuntimeError: if the mmap fails or if the resulting VMA is not backed
@@ -596,6 +598,8 @@ def alloc_hugepage_tensor(num_elements: int,
     num_bytes = num_elements * dtype.itemsize
 
     if shareable:
+        if not unmap_at_exit:
+            raise ValueError("unmap_at_exit=False is only supported for local HugePage mappings")
         mapping_alignment = _shareable_mapping_alignment(page_size_bytes)
         aligned = _align_to_page(num_bytes, mapping_alignment)
         if mapping_alignment != page_size_bytes:
@@ -642,6 +646,7 @@ def alloc_hugepage_tensor(num_elements: int,
     ptr = tensor.data_ptr()
     finalizer = weakref.finalize(tensor, _cleanup_hugepage_mapping,
                                  addr, aligned, fd, ptr)
+    finalizer.atexit = unmap_at_exit
     _live_hugepage_mappings[ptr] = _HugePageMapping(
         finalizer=finalizer,
         aligned=aligned,

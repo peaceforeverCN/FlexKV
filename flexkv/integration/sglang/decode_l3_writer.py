@@ -17,10 +17,9 @@ import torch
 
 from flexkv.common.hash_utils import Hasher, gen_hashes
 from flexkv.external.mooncake_store_utils import StoreRpcLane
+from flexkv.transfer.host_buffer import DecodeL3HostBuffer, DecodeL3HostPolicy
 
 logger = logging.getLogger(__name__)
-# An unregister failure can leave the store holding a raw pointer indefinitely.
-_retained_arenas: list[tuple[object, torch.Tensor]] = []
 # Unfenced CUDA streams may reference both source pools and the host arena.
 _unsafe_writers: set[DecodeL3Writer] = set()
 
@@ -154,20 +153,25 @@ class DecodeL3Writer:
         self._unsafe = False
         self._released = False
         full_bytes = settings.host_slots * self.full_size
-        self._arena = torch.empty(
-            full_bytes + settings.host_slots * self.state_size,
-            dtype=torch.uint8,
-            pin_memory=self.device.type == "cuda",
+        self._host = DecodeL3HostBuffer.open(
+            (full_bytes + settings.host_slots * self.state_size,),
+            store=self.store, device=self.device, policy=DecodeL3HostPolicy.from_env(), label="writer",
         )
-        self._full = self._arena[:full_bytes].view(settings.host_slots, self.full_size)
-        self._state = self._arena[full_bytes:].view(settings.host_slots, self.state_size)
-        self._thread = Thread(target=self._run, name="decode-l3-writer", daemon=True)
-        if self.store.register_buffer(self._arena) is False:
-            raise RuntimeError("Decode L3 host arena registration failed")
+        self._arena = self._host.tensor
+        try:
+            self._full = self._arena[:full_bytes].view(settings.host_slots, self.full_size)
+            self._state = self._arena[full_bytes:].view(settings.host_slots, self.state_size)
+            self._thread = Thread(target=self._run, name="decode-l3-writer", daemon=True)
+        except BaseException:
+            self._unregister()
+            raise
         try:
             self._thread.start()
         except Exception:
             self._unregister()
+            raise
+        except BaseException:
+            self._disable_unsafe()
             raise
         logger.info(
             "Decode L3 writer ready: host_slots=%d, pages_per_step=%d, host_MiB=%.1f",
@@ -459,13 +463,12 @@ class DecodeL3Writer:
         if self._unsafe:
             return
         try:
-            if self.store.unregister_buffer(self._arena) is False:
-                raise RuntimeError("Decode L3 host arena was not unregistered")
-            self._arena = self._full = self._state = self._arena.new_empty(0)
-            self._released = True
+            self._host.release()
         except Exception:
-            _retained_arenas.append((self.store, self._arena))
-            logger.exception("Decode L3 writer is retaining its still-registered host arena")
+            logger.exception("Decode L3 writer is retaining its host arena")
+        else:
+            self._arena = self._full = self._state = self._host = None
+            self._released = True
 
     def _reap(self):
         with self._health_lock:
@@ -540,6 +543,9 @@ class DecodeL3Writer:
                         for job in jobs:
                             if id(job) not in retained:
                                 self._release(job.slot, job.stop - job.start)
+        except BaseException:
+            self._disable_unsafe()
+            raise
         finally:
             self._unregister()
 

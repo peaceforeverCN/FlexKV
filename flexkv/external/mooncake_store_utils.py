@@ -941,7 +941,9 @@ class StoreRpcLane:
 @dataclass
 class _DecodeRegistration:
     tensor: torch.Tensor
+    backing: torch.Tensor
     end: int
+    registered_end: int
     users: int = 0
     changing: bool = True
     usable: bool = False
@@ -1098,9 +1100,9 @@ class DecodeL3Store:
                 raise RuntimeError("Decode L3 Store lease is closing")
             borrowed = {}
             for pointer, size in zip(pointers, sizes, strict=True):
-                ptr = int(pointer)
+                ptr, nbytes = int(pointer), int(size)
                 for begin, registration in self._registrations.items():
-                    if registration.usable and begin <= ptr and ptr + int(size) <= registration.end:
+                    if registration.usable and nbytes > 0 and begin <= ptr and ptr + nbytes <= registration.end:
                         borrowed[begin] = registration
                         break
                 else:
@@ -1117,22 +1119,27 @@ class DecodeL3Store:
                     registration.users -= 1
                 self._active -= 1
 
-    def register_buffer(self, tensor):
+    def register_buffer(self, tensor, *, backing=None):
+        """Register the full backing, but authorize data I/O only within tensor."""
         self._check_pid()
-        start, end = tensor.data_ptr(), tensor.data_ptr() + tensor.nbytes
-        if not start or end <= start or not tensor.is_contiguous():
-            raise ValueError("Expected a nonempty contiguous Decode L3 registration")
+        backing = tensor if backing is None else backing
+        start = tensor.data_ptr()
+        end, registered_end = start + tensor.nbytes, start + backing.nbytes
+        if (not start or end <= start or registered_end < end or backing.data_ptr() != start
+                or tensor.device.type != "cpu" or backing.device.type != "cpu"
+                or not tensor.is_contiguous() or not backing.is_contiguous()):
+            raise ValueError("Expected a nonempty contiguous Decode L3 registration with matching backing")
         with self._use() as client:
             with self._owner.lock:
                 if self._closing or any(
-                    begin < end and start < registered.end
+                    begin < registered_end and start < registered.registered_end
                     for (_, begin), registered in self._owner.registrations.items()
                 ):
                     raise RuntimeError("Cannot register an overlapping Decode L3 arena or a closing lease")
-                item = self._registrations[start] = _DecodeRegistration(tensor, end)
+                item = self._registrations[start] = _DecodeRegistration(tensor, backing, end, registered_end)
                 self._owner.registrations[(self, start)] = item
             try:
-                client.register_buffer(tensor)
+                client.register_buffer(backing)
             except BaseException:
                 # A thrown native call might have registered before failing.
                 # Keep the original tensor and require explicit unregister.
@@ -1149,12 +1156,15 @@ class DecodeL3Store:
         owner = self._owner
         with owner.lock:
             item = self._registrations.get(start)
-            if item is None or item.changing or item.users:
+            if item is None:
+                # No native call for this lease if setup/preflight failed.
+                return
+            if item.tensor is not tensor or item.changing or item.users:
                 raise RuntimeError("Decode L3 arena is unknown or still in use")
             item.changing = True
             item.usable = False
         try:
-            owner.client.unregister_buffer(tensor)
+            owner.client.unregister_buffer(item.backing)
         except BaseException:
             with owner.lock:
                 item.changing = False
