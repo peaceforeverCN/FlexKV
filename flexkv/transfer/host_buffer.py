@@ -275,6 +275,7 @@ class DecodeL3HostRetainedError(RuntimeError):
     def __init__(self, label, nbytes, mapped_bytes):
         super().__init__(f"Decode L3 {label}: native ownership not cleared; retaining {mapped_bytes} bytes until exit")
         self.nbytes = nbytes
+        self.mapped_bytes = mapped_bytes
 
 
 _retained_decode_arenas = []
@@ -344,7 +345,12 @@ class DecodeL3HostBuffer:
             raise DecodeL3HostRetainedError(self.label, self.nbytes, self.mapped_bytes) from exc
 
     @classmethod
-    def open(cls, shape, *, store, device, policy: DecodeL3HostPolicy, label):
+    def open(cls, shape, *, store, device, policy: DecodeL3HostPolicy, label, cancelled=None):
+        def check_cancelled():
+            if cancelled is not None and cancelled():
+                raise TimeoutError(f"Decode L3 {label}: arena allocation was abandoned")
+
+        check_cancelled()
         nbytes = math.prod(shape)
         page = policy.page_bytes
         if page:
@@ -356,8 +362,10 @@ class DecodeL3HostBuffer:
                     mapped_bytes, torch.uint8, page_size_bytes=page, unmap_at_exit=False,
                 )
                 buf = cls(backing[:nbytes].view(shape), store, device, label, backing, page)
+                check_cancelled()
                 if device.type == "cuda":
                     buf._pin()
+                check_cancelled()
                 buf._register()
             except BaseException as exc:
                 if buf is not None:
@@ -366,14 +374,17 @@ class DecodeL3HostBuffer:
                     free_hugepage_tensor(backing)
                 if policy.require_hugepage or not isinstance(exc, Exception):
                     raise
+                check_cancelled()  # No ordinary-pinned replacement after startup expired.
                 flexkv_logger.warning(f"[decode_l3] {label}: HugePage fallback ({exc})")
             else:
                 buf._log_ready()
                 return buf
 
+        check_cancelled()
         tensor = torch.empty(shape, dtype=torch.uint8, pin_memory=device.type == "cuda")
         buf = cls(tensor, store, device, label)
         try:
+            check_cancelled()
             buf._register()
         except BaseException:
             buf.release()

@@ -10,18 +10,31 @@ from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from queue import Empty, Queue
-from threading import Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 
 import numpy as np
 import torch
 
 from flexkv.common.hash_utils import Hasher, gen_hashes
 from flexkv.external.mooncake_store_utils import StoreRpcLane
-from flexkv.transfer.host_buffer import DecodeL3HostBuffer, DecodeL3HostPolicy
+from flexkv.transfer.host_buffer import DecodeL3HostBuffer, DecodeL3HostPolicy, DecodeL3HostRetainedError
 
 logger = logging.getLogger(__name__)
 # Unfenced CUDA streams may reference both source pools and the host arena.
 _unsafe_writers: set[DecodeL3Writer] = set()
+_writer_startups = BoundedSemaphore(8)
+
+
+class WriteStartupTimeout(TimeoutError):
+    def __init__(self, writer):
+        super().__init__("Decode L3 writer host arena startup deadline expired")
+        self.writer = writer
+
+
+class WriteStartupRetained(RuntimeError):
+    def __init__(self, writer):
+        super().__init__("Decode L3 writer startup failed; retaining its arena and Store owner")
+        self.writer = writer
 
 
 class WriteFenceError(RuntimeError):
@@ -39,6 +52,7 @@ class WriteSettings:
     put_timeout_s: float = 30.0
     failure_threshold: int = 3
     cooldown_s: float = 5.0
+    startup_timeout_s: float = 1.0
 
     def __post_init__(self):
         for name in ("pages_per_step", "host_slots", "batch_pages", "failure_threshold"):
@@ -47,7 +61,7 @@ class WriteSettings:
                 raise ValueError(f"Decode L3 writer {name} must be a positive integer")
         if not math.isfinite(self.close_timeout_s) or self.close_timeout_s < 0:
             raise ValueError("Decode L3 writer close timeout must be finite and nonnegative")
-        for name in ("probe_timeout_s", "dedup_timeout_s", "put_timeout_s", "cooldown_s"):
+        for name in ("startup_timeout_s", "probe_timeout_s", "dedup_timeout_s", "put_timeout_s", "cooldown_s"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"Decode L3 writer {name} must be finite and positive")
@@ -152,33 +166,79 @@ class DecodeL3Writer:
         self._close_queued = False
         self._unsafe = False
         self._released = False
-        full_bytes = settings.host_slots * self.full_size
-        self._host = DecodeL3HostBuffer.open(
-            (full_bytes + settings.host_slots * self.state_size,),
-            store=self.store, device=self.device, policy=DecodeL3HostPolicy.from_env(), label="writer",
+        self._host = self._arena = self._full = self._state = None
+        self._retained_bytes = 0
+        self._startup_error = None
+        self._startup_ready = Event()
+        self._startup_decided = Event()
+        self._startup_abandoned = True
+        policy = DecodeL3HostPolicy.from_env()
+        capacity = _writer_startups
+        self._thread = Thread(
+            target=self._start, args=(policy, capacity), name="decode-l3-writer", daemon=True,
         )
-        self._arena = self._host.tensor
+        if not capacity.acquire(blocking=False):
+            raise RuntimeError("Decode L3 writer startup capacity exhausted")
+        deadline = time.monotonic() + settings.startup_timeout_s
         try:
-            self._full = self._arena[:full_bytes].view(settings.host_slots, self.full_size)
-            self._state = self._arena[full_bytes:].view(settings.host_slots, self.state_size)
-            self._thread = Thread(target=self._run, name="decode-l3-writer", daemon=True)
-        except BaseException:
-            self._unregister()
-            raise
-        try:
-            self._thread.start()
-        except Exception:
-            self._unregister()
-            raise
-        except BaseException:
-            self._disable_unsafe()
-            raise
+            try:
+                self._thread.start()
+            except Exception:
+                capacity.release()
+                raise
+            if not self._startup_ready.wait(max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
+                raise WriteStartupTimeout(self)
+            if self._startup_error is not None:
+                if self._retained_bytes:
+                    raise WriteStartupRetained(self) from self._startup_error
+                raise self._startup_error
+            self._startup_abandoned = False
+        finally:
+            self._startup_decided.set()
         logger.info(
             "Decode L3 writer ready: host_slots=%d, pages_per_step=%d, host_MiB=%.1f",
             settings.host_slots,
             settings.pages_per_step,
             self._arena.numel() / (1024 * 1024),
         )
+
+    def _start(self, policy, capacity):
+        try:
+            try:
+                slots = self.settings.host_slots
+                full_bytes = slots * self.full_size
+                self._host = DecodeL3HostBuffer.open(
+                    (full_bytes + slots * self.state_size,),
+                    store=self.store, device=self.device, policy=policy, label="writer",
+                    cancelled=lambda: self._startup_decided.is_set() and self._startup_abandoned,
+                )
+                self._arena = self._host.tensor
+                self._full = self._arena[:full_bytes].view(slots, self.full_size)
+                self._state = self._arena[full_bytes:].view(slots, self.state_size)
+            except BaseException as exc:
+                if isinstance(exc, DecodeL3HostRetainedError):
+                    self._retained_bytes = exc.mapped_bytes
+                elif self._host is not None:
+                    self._unregister()
+                else:
+                    self._released = True
+                self._startup_error = exc
+                self._startup_ready.set()
+                return
+            self._startup_ready.set()
+            self._startup_decided.wait()
+            if self._startup_abandoned:
+                self._unregister()
+                return
+        finally:
+            # A wedged call or unresolved rollback keeps its startup credit.
+            if not self._retained_bytes:
+                capacity.release()
+        self._run()
+
+    @property
+    def closed_drained(self):
+        return not self._thread.is_alive() and self._released
 
     def begin_step(self):
         with self._capture_lock:
@@ -204,6 +264,9 @@ class DecodeL3Writer:
         # Mark closing even if a concurrent capture takes longer than the
         # caller's budget. A later close can retry the sentinel submission.
         self._closing = True
+        if self._startup_abandoned:
+            self._thread.join(max(0, deadline - time.monotonic()))
+            return self.closed_drained
         if not self._capture_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             return False
         try:
@@ -464,7 +527,8 @@ class DecodeL3Writer:
             return
         try:
             self._host.release()
-        except Exception:
+        except DecodeL3HostRetainedError as exc:
+            self._retained_bytes = exc.mapped_bytes
             logger.exception("Decode L3 writer is retaining its host arena")
         else:
             self._arena = self._full = self._state = self._host = None

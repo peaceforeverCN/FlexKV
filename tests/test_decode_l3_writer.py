@@ -122,8 +122,10 @@ def writer_factory():
 
 @pytest.mark.parametrize("cleanup_ok", [False, True])
 def test_writer_constructor_handles_partial_store_registration(monkeypatch, cleanup_ok):
+    from flexkv.integration.sglang import decode_l3_writer
     from flexkv.transfer import host_buffer
 
+    monkeypatch.setattr(decode_l3_writer, "_writer_startups", threading.BoundedSemaphore(1))
     retained = []
     monkeypatch.setattr(host_buffer, "_retained_decode_arenas", retained)
 
@@ -138,12 +140,56 @@ def test_writer_constructor_handles_partial_store_registration(monkeypatch, clea
             super().unregister_buffer(arena)
 
     store = FailingStore()
-    with pytest.raises(RuntimeError, match="injected registration failure" if cleanup_ok else "retaining"):
-        DecodeL3Writer(_Layout(), store, WriteSettings(), device="cpu")
     if cleanup_ok:
+        with pytest.raises(RuntimeError, match="injected registration failure"):
+            DecodeL3Writer(_Layout(), store, WriteSettings(), device="cpu")
         assert store.arena is None and not retained
     else:
+        with pytest.raises(decode_l3_writer.WriteStartupRetained) as caught:
+            DecodeL3Writer(_Layout(), store, WriteSettings(), device="cpu")
         assert len(retained) == 1 and retained[0].tensor is store.arena
+        assert not caught.value.writer.close()
+        with pytest.raises(RuntimeError, match="capacity exhausted"):
+            DecodeL3Writer(_Layout(), _Store(), WriteSettings(), device="cpu")
+
+
+@pytest.mark.parametrize("phase", ["register", "rollback"])
+def test_stalled_startup_retains_arena_until_native_call_returns(monkeypatch, phase):
+    from flexkv.integration.sglang import decode_l3_writer
+
+    monkeypatch.setattr(decode_l3_writer, "_writer_startups", threading.BoundedSemaphore(1))
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowStore(_Store):
+        def register_buffer(self, arena):
+            super().register_buffer(arena)
+            if phase == "rollback":
+                raise RuntimeError("partial registration")
+            entered.set()
+            assert release.wait(3)
+
+        def unregister_buffer(self, arena):
+            if phase == "rollback":
+                entered.set()
+                assert release.wait(3)
+            super().unregister_buffer(arena)
+
+    store = SlowStore()
+    started = time.monotonic()
+    try:
+        with pytest.raises(decode_l3_writer.WriteStartupTimeout) as caught:
+            DecodeL3Writer(_Layout(), store, WriteSettings(startup_timeout_s=0.1), device="cpu")
+        assert time.monotonic() - started < 1
+        assert entered.is_set() and store.arena is not None
+        assert not caught.value.writer.close()
+        with pytest.raises(RuntimeError, match="capacity exhausted"):
+            DecodeL3Writer(_Layout(), _Store(), WriteSettings(), device="cpu")
+    finally:
+        release.set()
+    _wait_for(lambda: caught.value.writer.closed_drained)
+    assert store.arena is None
+    replacement = DecodeL3Writer(_Layout(), _Store(), WriteSettings(), device="cpu")
+    assert replacement.close()
 
 
 def test_full_only_layout_is_rejected_before_registration():
