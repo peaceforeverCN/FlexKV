@@ -345,10 +345,15 @@ class MooncakeStoreClient:
             raise ValueError("parallel Get requires a positive aggregate byte budget")
         self._get_lock = threading.Lock()
         self._get_closed = False
+        self.concurrent_read_batches = read_only and self._get_concurrency > 1
+        self._get_batches = {}
+        self._get_lanes = tuple(
+            StoreRpcLane(f"flexkv-store-read-{i}") for i in range(self._get_concurrency)
+        ) if self.concurrent_read_batches else ()
         self._get_executor = (
             ThreadPoolExecutor(max_workers=self._get_concurrency,
                                thread_name_prefix="flexkv-store-get")
-            if self._get_concurrency > 1 else None
+            if self._get_concurrency > 1 and not self.concurrent_read_batches else None
         )
         self._store = None  # created lazily in setup()
         self._is_setup = False
@@ -730,6 +735,9 @@ class MooncakeStoreClient:
         buffer_sizes: list[int],
     ) -> List[bool]:
         """Read blocks, accepting only an exact byte count for each key."""
+        if self.concurrent_read_batches:
+            pending = self.submit_get(key_strs, buffer_ptrs, buffer_sizes)
+            return pending.result()[0] if pending is not None else [False] * len(key_strs)
         with self._get_lock:
             if self._get_closed:
                 raise RuntimeError("Mooncake Get workers are closed")
@@ -744,6 +752,51 @@ class MooncakeStoreClient:
             return [actual == expected for actual, expected in
                     zip(get_results, buffer_sizes, strict=True)]
 
+    def submit_get(self, keys, pointers, sizes):
+        """Admit an independent read, without queueing behind another batch."""
+        self._validate_buffers(keys, pointers, sizes)
+        if not self.concurrent_read_batches:
+            raise RuntimeError("Concurrent Mooncake batches require a read-only worker")
+        spans = sorted((ptr, ptr + size) for ptr, size in zip(pointers, sizes, strict=True))
+        if any(end > start for (_, end), (start, _) in zip(spans, spans[1:])):
+            return None
+        cost = sum(((int(size) + 4095) // 4096) * 4096 + 8192 for size in sizes)
+        with self._get_lock:
+            if self._get_closed:
+                raise RuntimeError("Mooncake Get workers are closed")
+            self._ensure_setup()
+            self._get_batches = {
+                future: entry for future, entry in self._get_batches.items() if not future.done()
+            }
+            if (len(self._get_batches) >= self._get_concurrency
+                    or cost + sum(entry[0] for entry in self._get_batches.values())
+                    > self._get_max_inflight_bytes):
+                return None
+            for _, old_spans, _ in self._get_batches.values():
+                left = right = 0
+                while left < len(spans) and right < len(old_spans):
+                    start, end = spans[left]
+                    old_start, old_end = old_spans[right]
+                    if end <= old_start:
+                        left += 1
+                    elif old_end <= start:
+                        right += 1
+                    else:
+                        return None
+            active = {entry[2] for entry in self._get_batches.values()}
+            lane = next(lane for lane in self._get_lanes if lane not in active)
+            future = lane.submit(
+                math.inf, self._read_batch, list(keys), list(pointers), list(sizes),
+            )
+            self._get_batches[future] = cost, spans, lane
+            return future
+
+    def _read_batch(self, keys, pointers, sizes):
+        started = time.perf_counter()
+        results = self.zero_copy_get_impl(keys, pointers, sizes)
+        return ([actual == expected for actual, expected in zip(results, sizes, strict=True)],
+                time.perf_counter() - started)
+
     def shutdown_get_workers(self) -> None:
         """Drain accepted reads before deregistering their destination buffers."""
         with self._get_lock:
@@ -751,6 +804,9 @@ class MooncakeStoreClient:
             if self._get_executor is not None:
                 self._get_executor.shutdown(wait=True)
                 self._get_executor = None
+            if self._get_batches:
+                wait(self._get_batches)
+                self._get_batches.clear()
 
     def _parallel_get(self, keys, pointers, sizes, limit):
         if not keys:

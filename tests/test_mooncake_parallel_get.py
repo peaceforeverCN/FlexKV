@@ -144,6 +144,37 @@ def test_worker_setup_uses_segment_only_for_writers(monkeypatch, segment, read_o
         c.shutdown_get_workers()
 
 
+def test_independent_read_budget_counts_wedged_batch_until_native_return(monkeypatch):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "2")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_MAX_INFLIGHT_BYTES", str(2 * 12288))
+    client = MooncakeStoreClient(MooncakeStoreConfig(), read_only=True, defer_setup=True)
+    client._is_setup = True
+    release, entered = Event(), Event()
+    calls = []
+
+    def get(keys, pointers, sizes):
+        calls.append(keys)
+        entered.set()
+        assert release.wait(5)
+        return sizes
+
+    client._store = SimpleNamespace(batch_get_into=get)
+    try:
+        first = client.submit_get(["a", "b"], [100, 200], [4, 4])
+        assert entered.wait(2)
+        assert client.batch_get(["c"], [300], [4]) == [False]
+        assert calls == [["a", "b"]]
+        assert not first.done()
+        release.set()
+        assert first.result(timeout=2)[0] == [True, True]
+        assert client.batch_get(["c"], [300], [4]) == [True]
+    finally:
+        release.set()
+        client.shutdown_get_workers()
+    with pytest.raises(RuntimeError, match="closed"):
+        client.submit_get(["d"], [400], [4])
+
+
 def test_backend_drains_before_unregister(monkeypatch):
     calls = []
     backend = MooncakeStoreBackend.__new__(MooncakeStoreBackend)

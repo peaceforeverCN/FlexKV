@@ -16,6 +16,8 @@ The contract these pin down is the reason the split is safe:
   cache block the plan holds.
 """
 
+from queue import Empty, Queue
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -224,6 +226,72 @@ def _batch_worker(monkeypatch, ops, raw=None):
     worker.finished_ops_queue = SimpleNamespace(put=report)
     worker._handle_control = Mock(return_value="ok")
     return worker, calls, completed, events
+
+
+def test_read_only_worker_completes_an_independent_batch_before_a_stuck_read(monkeypatch):
+    from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
+
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "2")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_MAX_INFLIGHT_BYTES", str(2 * 12288))
+    worker, _, _, _ = _batch_worker(monkeypatch, [])
+    client = MooncakeStoreClient(MooncakeStoreConfig(), read_only=True, defer_setup=True)
+    worker._backend.mooncake_client = client
+    client._is_setup = True
+    stuck, release = Event(), Event()
+    reads, completed = Queue(), Queue()
+    inbox = Queue()
+
+    class Pipe:
+        def poll(self, timeout=0):
+            try:
+                self.item = inbox.get(timeout=timeout)
+            except Empty:
+                return False
+            return True
+
+        def recv(self):
+            return self.item
+
+    def get(keys, pointers, sizes):
+        reads.put(pointers[0])
+        if not stuck.is_set():
+            stuck.set()
+            assert release.wait(5)
+        return sizes
+
+    client._store = SimpleNamespace(batch_get_into=get)
+    worker.transfer_conn = Pipe()
+    worker.finished_ops_queue = completed
+    thread = Thread(target=worker.run, daemon=True)
+    old, healthy, overlap, after = [_kv_op(i, 1) for i in range(1, 5)]
+    overlap.dst_block_ids = after.dst_block_ids = old.dst_block_ids.copy()
+    thread.start()
+    try:
+        inbox.put(old)
+        assert stuck.wait(2)
+        old_ptr = reads.get(timeout=2)
+        inbox.put(healthy)
+        result = completed.get(timeout=2)[0]
+        assert (result.transfer_op_id, result.block_results) == (2, (True,))
+        assert reads.get(timeout=2) != old_ptr
+        inbox.put(overlap)
+        result = completed.get(timeout=2)[0]
+        assert (result.transfer_op_id, result.block_results) == (3, (False,))
+        assert completed.empty() and reads.empty()
+        release.set()
+        result = completed.get(timeout=2)[0]
+        assert (result.transfer_op_id, result.block_results) == (1, (True,))
+        inbox.put(after)
+        result = completed.get(timeout=2)[0]
+        assert (result.transfer_op_id, result.block_results) == (4, (True,))
+        assert reads.get(timeout=2) == old_ptr
+    finally:
+        release.set()
+        inbox.put(None)
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        worker.drain_deferred_completions()
+        client.shutdown_get_workers()
 
 
 class TestMooncakeWorkerCoalesce:

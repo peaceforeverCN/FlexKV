@@ -1154,6 +1154,23 @@ class MooncakeStoreBackend(StorageBackend):
         return self.transfer_merged_blocks(
             worker, [(op, src_block_ids, dst_block_ids)])[0]
 
+    @property
+    def concurrent_read_batches(self) -> bool:
+        return bool(getattr(self.mooncake_client, "concurrent_read_batches", False))
+
+    def submit_read(self, op, src_block_ids, dst_block_ids):
+        pointers, sizes, keys = self._keys_and_ptrs(op, src_block_ids, dst_block_ids)
+        if not (len(pointers) == len(sizes) == len(keys) == op.valid_block_num):
+            raise ValueError("Mooncake read geometry does not match its op")
+        return self.mooncake_client.submit_get(keys, pointers, sizes)
+
+    @staticmethod
+    def finish_read(future):
+        results, elapsed = future.result()
+        if is_mooncake_fault_inject_enabled():
+            results = inject_mooncake_fault(results, TransferType.REMOTE2H)
+        return tuple(bool(ok) for ok in results), elapsed
+
     def transfer_merged_blocks(
         self,
         worker: "TransferWorkerBase",
