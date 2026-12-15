@@ -3922,6 +3922,7 @@ class FlexKVConnector:
         snapshot = entry.get("progress")
         terminal = bool(snapshot is not None and snapshot.terminal)
         lease_valid = bool(snapshot is not None and snapshot.lease_valid)
+        read_claimed = getattr(snapshot, "read_claimed", None)
         return dict(
             ticket=entry["ticket"],
             admission_state=entry.get("admission_state", "pending"),
@@ -3937,7 +3938,10 @@ class FlexKVConnector:
                 and (getattr(snapshot, "query_latency_s", None) is not None or terminal)
             ),
             read_started_at=getattr(snapshot, "read_started_at", None),
-            read_complete=bool(getattr(snapshot, "read_complete", False)),
+            read_claimed=read_claimed,
+            read_complete=bool(
+                read_claimed is not None and getattr(snapshot, "read_complete", False)
+            ),
             benefit_tokens=max(
                 0,
                 (getattr(snapshot, "planned_end_token", None) or 0)

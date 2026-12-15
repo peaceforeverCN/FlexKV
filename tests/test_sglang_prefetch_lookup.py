@@ -119,6 +119,7 @@ class _Manager:
 
 def _connector(manager, *, leader=True, scatter=None):
     connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.model_config = SimpleNamespace(pp_size=1, nnodes=1)
     connector.page_size = 2
     connector._prefetch_enabled = connector._queued_prefetch = True
     connector._chunked_prefetch = manager.chunked
@@ -1378,7 +1379,11 @@ def test_local_snapshot_distinguishes_partial_metadata_and_final_read_prediction
     entry["progress"].query_latency_s = 0.01
     entry["progress"].read_complete = True
     snapshot = connector.local_prefetch_snapshot("r")
-    assert snapshot["metadata_done"] and snapshot["read_complete"]
+    assert snapshot["metadata_done"] and not snapshot["read_complete"]
+    assert snapshot["read_claimed"] is None
+    entry["progress"].read_claimed = True
+    snapshot = connector.local_prefetch_snapshot("r")
+    assert snapshot["read_claimed"] and snapshot["read_complete"]
     entry["progress"].error = "backend read failed"
     assert connector.local_prefetch_snapshot("r")["error"] == "backend read failed"
 

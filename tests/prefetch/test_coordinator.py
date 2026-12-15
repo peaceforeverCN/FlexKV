@@ -675,17 +675,28 @@ def test_latency_snapshot_distinguishes_confirmed_window_from_final_query():
     clock.now = 3
     future.set_result(None)
     c.converge()
-    assert c.snapshot(h).query_latency_s == 3
-    assert c.snapshot(h).read_complete
-    assert not c.snapshot(h).terminal
+    snapshot = c.snapshot(h)
+    assert snapshot.query_latency_s == 3
+    assert snapshot.read_claimed
+    assert not snapshot.read_complete
+    assert not snapshot.terminal
+    assert snapshot.reusable_prefix_end_token == 0
     clock.now = 4
     c.converge()
     assert c.snapshot(h).query_latency_s == 3
     finish(c, b.sent[0])
+    snapshot = c.snapshot(h)
+    assert snapshot.read_complete
+    assert snapshot.reusable_prefix_end_token == 0
+    assert snapshot.inflight_bytes > 0
     clock.now = 5
     c.tick()
-    assert c.snapshot(h).read_latency_s == 3
-    assert c.snapshot(h).planned_start_token == 0
+    snapshot = c.snapshot(h)
+    assert snapshot.read_latency_s == 3
+    assert snapshot.planned_start_token == 0
+    assert snapshot.read_complete and snapshot.terminal
+    assert snapshot.reusable_prefix_end_token == 4
+    assert snapshot.inflight_bytes == 0
 
 
 def test_latency_snapshot_does_not_learn_partial_or_aborted_reads():
@@ -808,6 +819,11 @@ def test_progress_report_has_fresh_global_metrics_without_live_handles():
     snapshots, metrics = c.progress_report([h])
     assert snapshots[h].storage_metrics is metrics
     assert metrics["reserved_bytes"] == 42
+    assert metrics["capacity_bytes"] == c.max_reserved_bytes
+    c.max_reserved_bytes = 42
+    updated = c.storage_metrics()
+    assert updated["reserved_bytes"] == updated["capacity_bytes"] == 42
+    assert metrics["capacity_bytes"] != updated["capacity_bytes"]
     c.release(h)
     c.reserved_bytes = 0
     snapshots, metrics = c.progress_report([])

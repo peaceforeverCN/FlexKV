@@ -120,6 +120,7 @@ class PrefetchSnapshot:
     planned_start_token: int = 0
     read_complete: bool = False
     storage_metrics: Optional[Dict[str, float]] = None
+    read_claimed: Optional[bool] = None
 
     @property
     def loaded_tokens(self) -> int:

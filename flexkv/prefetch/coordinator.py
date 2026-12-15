@@ -203,7 +203,7 @@ class PrefetchCoordinator:
 
     def _published_storage_metrics(self):
         key = (
-            self.reserved_bytes, self.stalled_chunks,
+            self.reserved_bytes, self.max_reserved_bytes, self.stalled_chunks,
             self.storage.scheduler_visible_bw_bps, self.storage.native_bw_bps,
             self.storage.dev_s, self.storage.stall_ewma,
             self.storage.wasted_bytes, self.storage.completed_bytes,
@@ -216,6 +216,7 @@ class PrefetchCoordinator:
             values.update(
                 scheduler_visible_bw_bps=metrics.scheduler_visible_bw_bps,
                 wasted_fetch_ratio=metrics.wasted_fetch_ratio,
+                capacity_bytes=self.max_reserved_bytes,
             )
             self._storage_metrics_snapshot = _StorageMetricsSnapshot(values)
             self._storage_metrics_key = key
@@ -622,6 +623,14 @@ class PrefetchCoordinator:
                 outcome = "complete" if spans else "empty"
             else:
                 outcome = "partial" if spans else "empty"
+        read_claimed = bool(
+            session.target is not None
+            and session.target > session.start
+            and session.cursor >= session.target
+            and self._remote_query_settled(session)
+            and session.reason in (None, "complete")
+            and session.read_started_at is not None
+        )
         return PrefetchSnapshot(
             handle,
             session.version,
@@ -642,15 +651,9 @@ class PrefetchCoordinator:
             read_started_at=session.read_started_at,
             read_latency_s=session.read_latency_s,
             planned_start_token=session.start,
-            read_complete=bool(
-                session.target is not None
-                and session.cursor >= session.target
-                and self._remote_query_settled(session)
-                and session.reason in (None, "complete")
-                and session.committed < session.target
-                and session.read_started_at is not None
-            ),
+            read_complete=read_claimed and all(chunk.done for chunk in session.chunks.values()),
             storage_metrics=self._published_storage_metrics(),
+            read_claimed=read_claimed,
         )
 
     def next_wakeup(self, poll_s):
