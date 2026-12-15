@@ -346,7 +346,7 @@ class MooncakeChunkPlanner:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
             )
-            client = MooncakeStoreClient(config, query_only=True)
+            client = MooncakeStoreClient(config, query_only=True, background_query_setup=True)
             if context.bootstrap_query:
                 self._bootstrap_query_client = client
             else:
@@ -396,6 +396,8 @@ class MooncakeChunkPlanner:
                 return sequence, matched
         matched = start_block
         checkpoints = []
+        metadata_fault = False
+        bounded_query = getattr(client, "batch_exists_bounded", None)
         checkpoint_kind = {
             PoolId.SWA: PoolKind.SWA,
             PoolId.MAMBA: PoolKind.MAMBA,
@@ -405,26 +407,31 @@ class MooncakeChunkPlanner:
                 break
             hashes = sequence.block_hashes[begin : begin + 256]
             keys = [remote._build_pool_key(str(h), PoolKind.KV) for h in hashes]
-            if checkpoint_kind is not None:
-                checkpoint_keys = [
-                    remote._build_pool_key(str(h), checkpoint_kind) for h in hashes
-                ]
+            checkpoint_keys = (
+                [remote._build_pool_key(str(h), checkpoint_kind) for h in hashes]
+                if checkpoint_kind is not None else []
+            )
+            if bounded_query is not None:
+                exists = bounded_query(keys + checkpoint_keys, wait_for_setup=True)
+            elif checkpoint_keys:
                 exists = client.batch_exists_impl(keys + checkpoint_keys)
-                if len(exists) != 2 * len(keys):
-                    raise RuntimeError("invalid Mooncake checkpoint metadata result")
-                count = next(
-                    (i for i, found in enumerate(exists[: len(keys)]) if found != 1),
-                    len(keys),
-                )
-                checkpoints.extend(
-                    (begin + i + 1) * self.block_size
-                    for i, found in enumerate(exists[len(keys) : len(keys) + count])
-                    if found == 1
-                )
             else:
                 count = int(client.batch_exists(keys))
-            if not 0 <= count <= len(keys):
+                if not 0 <= count <= len(keys):
+                    raise RuntimeError("invalid Mooncake metadata result")
+                exists = [1] * count + [0] * (len(keys) - count)
+            if exists is None:
+                metadata_fault = True
+                break
+            if len(exists) != len(keys) + len(checkpoint_keys):
                 raise RuntimeError("invalid Mooncake metadata result")
+            count = next((i for i, found in enumerate(exists[:len(keys)]) if found != 1), len(keys))
+            checkpoints.extend(
+                (begin + i + 1) * self.block_size
+                for i, found in enumerate(exists[len(keys):len(keys) + count])
+                if found == 1
+            )
+            metadata_fault = -1 in exists
             matched += count
             usable = matched
             if context.checkpoint_pool != PoolId.FULL_KV:
@@ -433,7 +440,7 @@ class MooncakeChunkPlanner:
                     if checkpoints else start_block
                 )
             self._publish_query(context, sequence, usable, checkpoints)
-            if count != len(keys):
+            if metadata_fault or count != len(keys):
                 break
         context.checkpoints = tuple(checkpoints)
         if context.checkpoint_pool != PoolId.FULL_KV:
@@ -443,7 +450,7 @@ class MooncakeChunkPlanner:
                 if checkpoints
                 else start_block
             )
-        if not context.cancel_query.is_set():
+        if not metadata_fault and not context.cancel_query.is_set():
             self._record_remote_observation(
                 context,
                 (sequence.num_blocks, start_block, matched, context.checkpoints),

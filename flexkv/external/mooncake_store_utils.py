@@ -315,9 +315,24 @@ class MooncakeStoreClient:
     """
 
     def __init__(
-        self, config: MooncakeStoreConfig, query_only: bool = False, *, defer_setup: bool = False
+        self, config: MooncakeStoreConfig, query_only: bool = False, *,
+        defer_setup: bool = False, background_query_setup: bool = False,
     ) -> None:
+        if background_query_setup and (not query_only or defer_setup):
+            raise ValueError("Background Mooncake setup requires a query-only client")
         self._config = config
+        self._pid = os.getpid()
+        self._background_query_setup = background_query_setup
+        timeout_ms = float(os.getenv("FLEXKV_MOONCAKE_METADATA_TIMEOUT_MS", "1000"))
+        cooldown_s = float(os.getenv("FLEXKV_MOONCAKE_METADATA_COOLDOWN_S", "1"))
+        if any(not math.isfinite(x) or x < 0 for x in (timeout_ms, cooldown_s)):
+            raise ValueError("Mooncake metadata timing must be finite and nonnegative")
+        self._metadata_timeout_s = timeout_ms / 1000 or 1.0
+        self._metadata = _BoundedMetadata(cooldown_s)
+        self._query_setup_lock = threading.Lock()
+        self._query_setup = None
+        self._query_retry_at = 0.0
+        self._query_setup_failed = False
         concurrency = int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
         if not 1 <= concurrency <= 8:
             raise ValueError("FLEXKV_MOONCAKE_GET_CONCURRENCY must be in [1, 8]")
@@ -339,6 +354,9 @@ class MooncakeStoreClient:
         self._query_only = query_only
         if defer_setup:
             return
+        if background_query_setup:
+            self._start_query_setup()
+            return
         try:
             self.setup()
             print("client setup done")
@@ -349,6 +367,39 @@ class MooncakeStoreClient:
         except BaseException:
             self.shutdown_get_workers()
             raise
+
+    def _start_query_setup(self) -> None:
+        with self._query_setup_lock:
+            if (self._is_setup or self._query_setup_failed
+                    or time.monotonic() < self._query_retry_at
+                    or (self._query_setup is not None and not self._query_setup.done())):
+                return
+            try:
+                self._query_setup = StoreRpcLane.start(
+                    "flexkv-store-query-setup", self._setup_query_client,
+                )
+            except RuntimeError:
+                self._query_retry_at = time.monotonic() + self._metadata.cooldown_s
+                flexkv_logger.warning("Cannot start Mooncake query setup", exc_info=True)
+
+    def _setup_query_client(self) -> None:
+        try:
+            self.setup()
+        except Exception:
+            self._is_setup = False
+            flexkv_logger.warning("Mooncake query setup failed; bypassing Store", exc_info=True)
+            if self._store is not None:
+                # Until close is confirmed, never start a second native watcher.
+                try:
+                    status = self._store.close()
+                    if status is not None and status is not True and not (type(status) is int and status == 0):
+                        raise RuntimeError(f"Mooncake query close was not confirmed: {status}")
+                except Exception:
+                    self._query_setup_failed = True
+                    flexkv_logger.warning("Cannot drain failed Mooncake query setup", exc_info=True)
+                    return
+                self._store = None
+            self._query_retry_at = time.monotonic() + self._metadata.cooldown_s
 
     def setup(self) -> None:
         """Initialise the underlying MooncakeDistributedStore.
@@ -647,37 +698,20 @@ class MooncakeStoreClient:
         if not key_strs:
             return []
 
-        exist_results = self.batch_exists_impl(key_strs)
-        flexkv_logger.info(f"[MooncakeStoreClient] batch_put exist_results: {exist_results}")
-        set_keys = []
-        set_buffer_ptrs = []
-        set_buffer_sizes = []
-        set_indices = []
-        set_results = [-1] * len(key_strs)
-        total_size = 0
-        for i in range(len(key_strs)):
-            if exist_results[i] != 1:
-                set_keys.append(key_strs[i])
-                set_buffer_ptrs.append(buffer_ptrs[i])
-                set_buffer_sizes.append(buffer_sizes[i])
-                set_indices.append(i)
-                total_size += buffer_sizes[i]
-            else:
-                set_results[i] = 0
-
-        if len(set_keys) > 0:
-            start_time = time.perf_counter()
+        exist_results = self.batch_exists_bounded(key_strs)
+        if exist_results is None:
+            return [False] * len(key_strs)
+        results = [code == 1 for code in exist_results]
+        missing = [i for i, code in enumerate(exist_results) if code == 0]
+        if missing:
             put_results = self.zero_copy_put_impl(
-                set_keys, set_buffer_ptrs, set_buffer_sizes
+                [key_strs[i] for i in missing],
+                [buffer_ptrs[i] for i in missing],
+                [buffer_sizes[i] for i in missing],
             )
-            end_time = time.perf_counter()
-            flexkv_logger.info(
-                f"[MooncakeStoreClient] batch_put: "
-                f"{len(set_keys)} keys put in {end_time - start_time:.2f} seconds"
-            )
-            for i in range(len(set_indices)):
-                set_results[set_indices[i]] = put_results[i]
-        return self._check_success(set_results, is_set_operate=True)
+            for i, code in zip(missing, put_results, strict=True):
+                results[i] = code == 0
+        return results
 
     def get(self, key: str, buffer_ptr: int, buffer_size: int) -> bool:
         """Read a KV block from the store."""
@@ -766,20 +800,37 @@ class MooncakeStoreClient:
         Returns:
             int: longest prefix of keys that exist in the store.
         """
-        self._ensure_setup()
-        exit_results = self.batch_exists_impl(keys_strs)
-        flexkv_logger.info(f"[MooncakeStoreClient] batch_exists, exit_results: {exit_results}")
-        for i in range(len(keys_strs)):
-            if exit_results[i] != 1:
-                return i
-
-        return len(keys_strs)
+        results = self.batch_exists_bounded(keys_strs)
+        if results is None:
+            return 0
+        return next((i for i, code in enumerate(results) if code != 1), len(results))
 
     def exists(self, key: str) -> bool:
         """Check existence of a key in the store."""
-        self._ensure_setup()
-        result = self._store.batch_is_exist([key])
-        return result[0] == 1
+        return self.batch_exists([key]) == 1
+
+    def batch_exists_bounded(self, keys, *, wait_for_setup=False):
+        """Return 1/0/-1 per key, or None if the metadata RPC is unavailable."""
+        if not keys:
+            return []
+        if self._pid != os.getpid():
+            return None
+        deadline = time.monotonic() + self._metadata_timeout_s
+        if self._background_query_setup:
+            self._start_query_setup()
+            startup = self._query_setup
+            if startup is None:
+                return None
+            if not startup.done():
+                if not wait_for_setup:
+                    return None
+                try:
+                    StoreRpcLane.wait(startup, deadline)
+                except Exception:
+                    return None
+        if not self._is_setup:
+            return None
+        return self._metadata.query(deadline, self.batch_exists_impl, list(keys))
 
     @staticmethod
     def _validate_buffers(keys, pointers, sizes) -> None:
@@ -862,10 +913,6 @@ class MooncakeStoreClient:
         self._check_result_count(results, len(keys_strs), "batch_is_exist")
         return results
 
-    def _check_success(self, results: List[int], is_set_operate: bool) -> List[bool]:
-        # put: success when return == 0; get: success when return > 0 (bytes read)
-        return [k_res == 0 if is_set_operate else k_res > 0 for k_res in results]
-
     def _ensure_setup(self) -> None:
         if not self._is_setup:
             raise RuntimeError(
@@ -947,6 +994,41 @@ class StoreRpcLane:
         if time.monotonic() >= deadline:
             raise TimeoutError("Mooncake RPC result arrived past its deadline")
         return future.result()
+
+
+class _BoundedMetadata:
+    """One in-flight metadata call per client, with no payload buffer ownership."""
+
+    def __init__(self, cooldown_s):
+        self.cooldown_s = cooldown_s
+        self._lane = StoreRpcLane("flexkv-store-metadata")
+        self._gate = threading.Lock()
+        self._retry_at = 0.0
+        self._pending = None
+
+    def query(self, deadline, operation, keys):
+        if not self._gate.acquire(blocking=False):
+            return None
+        try:
+            if (time.monotonic() < self._retry_at
+                    or (self._pending is not None and not self._pending.done())):
+                return None
+            try:
+                self._pending = self._lane.submit(deadline, operation, keys)
+                raw = StoreRpcLane.wait(self._pending, deadline)
+                results = [
+                    int(code) if isinstance(code, (int, np.integer))
+                    and not isinstance(code, bool) and code in (0, 1) else -1
+                    for code in raw
+                ]
+            except Exception:
+                self._retry_at = time.monotonic() + self.cooldown_s
+                return None
+            if -1 in results:
+                self._retry_at = time.monotonic() + self.cooldown_s
+            return results
+        finally:
+            self._gate.release()
 
 
 @dataclass
@@ -1326,7 +1408,7 @@ class MooncakeStoreCacheEngine:
                 "[MooncakeStoreCacheEngine] MooncakeStoreConfig is not found in cache config"
             )
         self.mooncake_store_client = MooncakeStoreClient(
-            mooncake_store_config, query_only=True
+            mooncake_store_config, query_only=True, background_query_setup=True,
         )
 
         flexkv_logger.info(
@@ -1353,6 +1435,11 @@ class MooncakeStoreCacheEngine:
             layout_version=self.layout_version or None,
             mamba_draft_tail_tag=getattr(self, "mamba_draft_tail_tag", ""),
         )
+
+    def _query_statuses(self, keys):
+        client = self.mooncake_store_client
+        query = getattr(client, "batch_exists_bounded", None)
+        return query(keys) if query is not None else client.batch_exists_impl(keys)
 
     def _longest_kv_prefix(self, exists: List[int], n_blocks: int) -> int:
         matched = 0
@@ -1399,7 +1486,9 @@ class MooncakeStoreCacheEngine:
         swa_keys = [self._build_pool_key(h, PoolKind.SWA) for h in block_hashes]
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length kv_keys: {kv_keys}")
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length swa_keys: {swa_keys}")
-        raw = self.mooncake_store_client.batch_exists_impl(kv_keys + swa_keys)
+        raw = self._query_statuses(kv_keys + swa_keys)
+        if raw is None:
+            return 0, 0, 0
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length raw: {raw}")
         kv_exists = raw[:n_blocks]
         swa_exists = raw[n_blocks:]
@@ -1429,7 +1518,9 @@ class MooncakeStoreCacheEngine:
             return 0, 0
         kv_keys = [self._build_pool_key(h, PoolKind.KV) for h in block_hashes]
         state_keys = [self._build_pool_key(h, PoolKind.MAMBA) for h in block_hashes]
-        exists = self.mooncake_store_client.batch_exists_impl(kv_keys + state_keys)
+        exists = self._query_statuses(kv_keys + state_keys)
+        if exists is None:
+            return 0, 0
         if len(exists) != 2 * n:
             raise ValueError("Mooncake returned incomplete Mamba existence results")
         full_hit = self._longest_kv_prefix(exists, n)
@@ -1443,11 +1534,12 @@ class MooncakeStoreCacheEngine:
         key = self._build_pool_key(str(tail_hash), PoolKind.MAMBA)
         return self.mooncake_store_client.batch_exists([key]) > 0
 
-    def swa_tail_key_exists(self, tail_hash: str) -> bool:
+    def swa_tail_key_exists(self, tail_hash: str) -> Optional[bool]:
         if not self._swa_enabled:
             return False
         key = self._build_pool_key(str(tail_hash), PoolKind.SWA)
-        return self.mooncake_store_client.batch_exists([key]) > 0
+        result = self._query_statuses([key])
+        return bool(result[0]) if result and result[0] in (0, 1) else None
 
     def match_swa_from_result(self, match_result, sequence_meta, upper_bound_blocks: int,
                               lock_for_load: bool = False):

@@ -448,9 +448,8 @@ def _mooncake_swa_case(swa_enabled=True, num_blocks=3):
         manager.cache_engines[DeviceType.CPU] = manager.cpu_cache_engine
     manager.swa_op_constructor = SWAOpConstructor(manager)
     sdk = _MooncakePutSDK()
-    client = object.__new__(MooncakeStoreClient)
+    client = MooncakeStoreClient(MooncakeStoreConfig(max_put_batch_bytes=4), defer_setup=True)
     client._is_setup = True
-    client._config = MooncakeStoreConfig(max_put_batch_bytes=4)
     client._store = sdk
     remote = object.__new__(MooncakeStoreCacheEngine)
     remote.tokens_per_block = 1
@@ -461,6 +460,7 @@ def _mooncake_swa_case(swa_enabled=True, num_blocks=3):
     remote.node_layer_start = 0
     remote.node_layer_end = 1
     remote.total_layers = 2
+    remote.layout_version = ""
     for block_hash in sequence.block_hashes:
         sdk.values[remote._build_pool_key(str(block_hash), PoolKind.KV)] = b"full"
     manager.remote_cache_engine = remote
@@ -473,6 +473,8 @@ def _mooncake_swa_case(swa_enabled=True, num_blocks=3):
     backend.node_layer_start = remote.node_layer_start
     backend.node_layer_end = remote.node_layer_end
     backend.total_layers = remote.total_layers
+    backend.layout_version = remote.layout_version
+    backend.mamba_draft_tail_tag = ""
     backend.block_size_bytes = 4
     backend._cpu_buffer = torch.arange(32, dtype=torch.uint8)
     worker = object.__new__(CPURemoteTransferWorker)

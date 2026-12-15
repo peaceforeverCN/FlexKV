@@ -29,14 +29,9 @@ def client(get_results=None, put_results=None, limit=8, exists=None):
         calls.append(("put", list(keys), list(pointers), list(sizes)))
         return [put_results[k] for k in keys] if put_results is not None else [0] * len(keys)
 
-    c = MooncakeStoreClient.__new__(MooncakeStoreClient)
+    config = MooncakeStoreConfig(max_get_batch_bytes=limit, max_put_batch_bytes=limit)
+    c = MooncakeStoreClient(config, defer_setup=True)
     c._is_setup = True
-    c._get_lock = threading.Lock()
-    c._get_closed = False
-    c._get_concurrency = 1
-    c._get_max_inflight_bytes = 512 * 1024 * 1024
-    c._get_executor = None
-    c._config = MooncakeStoreConfig(max_get_batch_bytes=limit, max_put_batch_bytes=limit)
     c._store = SimpleNamespace(
         batch_get_into=batch_get_into,
         batch_put_from=batch_put_from,
@@ -68,6 +63,104 @@ def test_put_batches_keep_existing_keys_and_per_key_status():
     assert c.put("a", 10, 4) is True
 
 
+def test_put_dedup_unknown_is_not_a_miss(monkeypatch):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_METADATA_COOLDOWN_S", "60")
+    c, calls = client()
+    c._store.batch_is_exist = lambda keys: [1, -1, 0, False, 0.0, -704]
+    assert c.batch_put(list("abcdef"), [10, 20, 30, 40, 50, 60], [4] * 6) == [
+        True, False, True, False, False, False,
+    ]
+    assert calls == [("put", ["c"], [30], [4])]
+    assert c.batch_put(["b"], [20], [4]) == [False]
+    assert len(calls) == 1
+
+
+def test_dedup_timeout_never_consumes_late_missing_result(monkeypatch):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_METADATA_TIMEOUT_MS", "100")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_METADATA_COOLDOWN_S", "0")
+    c, calls = client()
+    started, release = threading.Event(), threading.Event()
+    probes = []
+
+    def query(keys):
+        probes.append(keys)
+        started.set()
+        assert release.wait(5)
+        return [0]
+
+    c._store.batch_is_exist = query
+    try:
+        assert c.batch_put(["a"], [10], [4]) == [False]
+        assert started.is_set()
+        assert c.batch_put(["b"], [20], [4]) == [False]
+        assert probes == [["a"]]
+    finally:
+        release.set()
+    c._metadata._pending.result(timeout=2)
+    assert calls == []
+    c._store.batch_is_exist = lambda keys: [1]
+    assert c.batch_put(["a"], [10], [4]) == [True]
+    assert calls == []
+
+
+@pytest.mark.parametrize("pool", ["full", "swa", "mamba"])
+def test_ordinary_match_bypasses_blocked_setup_and_resumes(monkeypatch, pool):
+    monkeypatch.setattr(MooncakeStoreConfig, "from_file", lambda cfg: MooncakeStoreConfig())
+    started, release = threading.Event(), threading.Event()
+    setups = []
+
+    def setup(c):
+        setups.append(c)
+        started.set()
+        assert release.wait(5)
+        c._store = SimpleNamespace(batch_is_exist=lambda keys: [1] * len(keys))
+        c._is_setup = True
+
+    monkeypatch.setattr(MooncakeStoreClient, "setup", setup)
+    engine = mc.MooncakeStoreCacheEngine(SimpleNamespace(
+        tokens_per_block=4,
+        swa=SimpleNamespace(enabled=pool == "swa"),
+        mamba=SimpleNamespace(enabled=pool == "mamba"),
+    ))
+    sequence = SimpleNamespace(num_blocks=2, block_hashes=[1, 2])
+    try:
+        assert started.wait(2)
+        assert engine.match(sequence).kv_matched_blocks == 0
+        assert engine.match(sequence).kv_matched_blocks == 0
+        assert len(setups) == 1
+        if pool == "swa":
+            assert engine.swa_tail_key_exists("1") is None
+    finally:
+        release.set()
+    engine.mooncake_store_client._query_setup.result(timeout=2)
+    match = engine.match(sequence)
+    assert match.kv_matched_blocks == 2
+    if pool == "swa":
+        assert match.swa_hit_blocks == 2
+    if pool == "mamba":
+        assert match.mamba_hit_blocks == 2
+
+
+@pytest.mark.parametrize("close_status,retry", [(0, True), (-1, False)])
+def test_query_setup_does_not_replace_an_undrained_watcher(monkeypatch, close_status, retry):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_METADATA_COOLDOWN_S", "0")
+    setups = []
+
+    def setup(c):
+        setups.append(c)
+        if len(setups) == 1:
+            c._store = SimpleNamespace(close=lambda: close_status)
+            raise RuntimeError("setup failed after native allocation")
+        c._store = SimpleNamespace(batch_is_exist=lambda keys: [1])
+        c._is_setup = True
+
+    monkeypatch.setattr(MooncakeStoreClient, "setup", setup)
+    c = MooncakeStoreClient(MooncakeStoreConfig(), query_only=True, background_query_setup=True)
+    c._query_setup.result(timeout=2)
+    assert c.batch_exists_bounded(["a"], wait_for_setup=True) == ([1] if retry else None)
+    assert len(setups) == (2 if retry else 1)
+
+
 @pytest.mark.parametrize("operation", ["batch_get", "batch_put"])
 @pytest.mark.parametrize("sizes", [[4], [4, 0], [4, -1], [4, 9]])
 def test_invalid_buffers_fail_before_io(operation, sizes):
@@ -88,8 +181,11 @@ def test_malformed_result_count_raises(operation, sdk, results):
         return results
 
     setattr(c._store, sdk, malformed)
-    with pytest.raises(RuntimeError, match="results for 1 keys"):
-        getattr(c, operation)(["a"], [10], [4])
+    if sdk == "batch_is_exist":
+        assert c.batch_put(["a"], [10], [4]) == [False]
+    else:
+        with pytest.raises(RuntimeError, match="results for 1 keys"):
+            getattr(c, operation)(["a"], [10], [4])
 
 
 @pytest.mark.parametrize("operation", ["batch_get", "batch_put"])
