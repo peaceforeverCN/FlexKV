@@ -317,6 +317,7 @@ class MooncakeStoreClient:
     def __init__(
         self, config: MooncakeStoreConfig, query_only: bool = False, *,
         defer_setup: bool = False, background_query_setup: bool = False,
+        read_only: bool = False,
     ) -> None:
         if background_query_setup and (not query_only or defer_setup):
             raise ValueError("Background Mooncake setup requires a query-only client")
@@ -352,6 +353,7 @@ class MooncakeStoreClient:
         self._store = None  # created lazily in setup()
         self._is_setup = False
         self._query_only = query_only
+        self._read_only = read_only
         if defer_setup:
             return
         if background_query_setup:
@@ -360,7 +362,7 @@ class MooncakeStoreClient:
         try:
             self.setup()
             print("client setup done")
-            if not self._query_only:
+            if not (self._query_only or self._read_only):
                 self.check_server()
                 print("client check server done")
                 self.warm_up()
@@ -421,7 +423,7 @@ class MooncakeStoreClient:
         cfg = self._config
         self._effective_cluster_id = self._apply_cluster_id(cfg.cluster_id)
         protocol = "rpc_only" if self._query_only else cfg.protocol
-        global_segment_size = 0 if self._query_only else cfg.global_segment_size
+        global_segment_size = 0 if (self._query_only or self._read_only) else cfg.global_segment_size
         local_segment_size = 0 if self._query_only else DEFAULT_LOCAL_BUFFER_SIZE
         self._store = MooncakeDistributedStore()
         ret_code = self._store.setup(
@@ -599,6 +601,8 @@ class MooncakeStoreClient:
         return False
 
     def warm_up(self):
+        if self._read_only:
+            raise RuntimeError("Mooncake client is read-only")
         flexkv_logger.info(
             "[MooncakeStoreClient] Warmup the mooncake store server by writing a 4KB warmup value to the store."
         )
@@ -697,6 +701,8 @@ class MooncakeStoreClient:
         self._validate_buffers(key_strs, buffer_ptrs, buffer_sizes)
         if not key_strs:
             return []
+        if self._read_only:
+            return [False] * len(key_strs)
 
         exist_results = self.batch_exists_bounded(key_strs)
         if exist_results is None:
@@ -889,6 +895,8 @@ class MooncakeStoreClient:
         self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int], *, deadline=None
     ) -> List[int]:
         """Write byte-bounded batches, preserving the SDK's per-key statuses."""
+        if self._read_only:
+            raise RuntimeError("Mooncake client is read-only")
         return self._bounded_io(
             self._store.batch_put_from, keys_strs, buffer_ptrs, buffer_sizes,
             self._config.max_put_batch_bytes, deadline,
@@ -922,6 +930,8 @@ class MooncakeStoreClient:
 
     def clear(self) -> None:
         """Clear the store."""
+        if self._read_only:
+            raise RuntimeError("Mooncake client is read-only")
         self._ensure_setup()
         self._store.remove_all()
 

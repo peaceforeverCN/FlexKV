@@ -200,6 +200,7 @@ def _batch_worker(monkeypatch, ops, raw=None):
     backend.pp_rank = backend.node_layer_start = backend.node_layer_end = 0
     backend.pp_size = 1
     backend.total_layers = 0
+    backend.layout_version = backend.mamba_draft_tail_tag = ""
     calls = []
     events = []
 

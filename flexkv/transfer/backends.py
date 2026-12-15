@@ -913,8 +913,11 @@ class MooncakeStoreBackend(StorageBackend):
         cache_config: Any,
         pool_kind: Any,
         override_global_segment_size: Optional[int] = None,
+        *, read_only: bool = False,
     ) -> None:
         from flexkv.external.mooncake_store_keys import PoolKind, build_mamba_draft_tail_tag
+
+        self.read_only = read_only
 
         self.cache_config = cache_config
         self.pool_kind = pool_kind
@@ -967,7 +970,7 @@ class MooncakeStoreBackend(StorageBackend):
             self.cache_config,
             override_global_segment_size=self.override_global_segment_size,
         )
-        self.mooncake_client = MooncakeStoreClient(store_config)
+        self.mooncake_client = MooncakeStoreClient(store_config, read_only=self.read_only)
         self._registered_regions = _register_mooncake_regions(
             self.mooncake_client, self._registration_regions(cpu))
         # One opaque value per block, so a block is exactly what is stored.

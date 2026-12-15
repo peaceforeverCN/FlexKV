@@ -562,6 +562,39 @@ class TransferEngine:
             **self._get_multi_group_kwargs(worker_key, pool_id=pool_id),
         )
 
+    def _init_mooncake_workers(self, cpu, pool_id, pool_kind, dtype) -> None:
+        isolate_rw = os.getenv("FLEXKV_MOONCAKE_ISOLATE_RW_WORKERS", "1").strip().lower() not in {
+            "0", "false", "no", "off",
+        }
+
+        def spawn(read_only):
+            # Only FULL's writable worker may contribute the configured segment.
+            # Sidecars and readers register the shared CPU buffers as clients.
+            segment = None if pool_id is PoolId.FULL_KV and not read_only else 0
+            return CPURemoteTransferWorker.create_worker(
+                mp_ctx=self.mp_ctx,
+                finished_ops_queue=self.finished_ops_queue,
+                op_buffer_tensor=self.pin_buffer.get_buffer(),
+                cpu_blocks=cpu.get_worker_tensor(),
+                cpu_kv_layout=cpu.kv_layout,
+                dtype=dtype,
+                cpu_numa_regions=cpu.numa_regions,
+                backend=MooncakeStoreBackend(
+                    cache_config=self.cache_config,
+                    pool_kind=pool_kind,
+                    override_global_segment_size=segment,
+                    read_only=read_only,
+                ),
+            )
+
+        writer = spawn(False)
+        self._register_worker(pool_id, TransferType.H2REMOTE, writer)
+        reader = spawn(True) if isolate_rw else writer
+        self._register_worker(pool_id, TransferType.REMOTE2H, reader)
+        flexkv_logger.info(
+            f"[TransferEngine] {pool_id.name} Mooncake Store workers initialized "
+            f"(isolated_rw={isolate_rw})")
+
     def _init_workers(self) -> None:
         if self._running:
             return
@@ -729,23 +762,9 @@ class TransferEngine:
             self._register_worker(PoolId.FULL_KV, TransferType.REMOTE2H, self.remotecpu_read_worker)
         elif (getattr(self.cache_config, 'use_mooncake_store_backend', False)
               and self._cpu_handle is not None):
-            self.mooncake_store_worker: WorkerHandle = CPURemoteTransferWorker.create_worker(
-                mp_ctx=self.mp_ctx,
-                finished_ops_queue=self.finished_ops_queue,
-                op_buffer_tensor=self.pin_buffer.get_buffer(),
-                cpu_blocks=self._cpu_handle.get_worker_tensor(),
-                cpu_kv_layout=self._cpu_handle.kv_layout,
-                dtype=self._cpu_handle.dtype,
-                cpu_numa_regions=self._cpu_handle.numa_regions,
-                backend=MooncakeStoreBackend(
-                    cache_config=self.cache_config,
-                    pool_kind=PoolKind.KV,
-                ),
+            self._init_mooncake_workers(
+                self._cpu_handle, PoolId.FULL_KV, PoolKind.KV, self._cpu_handle.dtype,
             )
-            self._register_worker(PoolId.FULL_KV, TransferType.H2REMOTE, self.mooncake_store_worker)
-            self._register_worker(PoolId.FULL_KV, TransferType.REMOTE2H, self.mooncake_store_worker)
-            flexkv_logger.info(
-                "[TransferEngine] mooncake-store workers created for H2REMOTE/REMOTE2H")
         if self.cache_config.enable_gds:
             assert self._ssd_handle is not None
             if self.cache_config.enable_nixl:
@@ -880,25 +899,9 @@ class TransferEngine:
             # ---- SWA CPU<->Remote workers -----------------------------------
             if (getattr(self.cache_config, 'use_mooncake_store_backend', False)
                     and self._swa_cpu_handle is not None):
-                swa_mooncake_store_worker = (
-                    CPURemoteTransferWorker.create_worker(
-                        mp_ctx=self.mp_ctx,
-                        finished_ops_queue=self.finished_ops_queue,
-                        op_buffer_tensor=self.pin_buffer.get_buffer(),
-                        cpu_blocks=self._swa_cpu_handle.get_worker_tensor(),
-                        cpu_kv_layout=self._swa_cpu_handle.kv_layout,
-                        dtype=self._swa_cpu_handle.dtype,
-                        cpu_numa_regions=self._swa_cpu_handle.numa_regions,
-                        backend=MooncakeStoreBackend(
-                            cache_config=self.cache_config,
-                            pool_kind=PoolKind.SWA,
-                            override_global_segment_size=0,
-                        ),
-                    ))
-                self._register_worker(PoolId.SWA, TransferType.REMOTE2H, swa_mooncake_store_worker)
-                self._register_worker(PoolId.SWA, TransferType.H2REMOTE, swa_mooncake_store_worker)
-                flexkv_logger.info(
-                    "TransferEngine: swa mooncake-store workers initialized")
+                self._init_mooncake_workers(
+                    self._swa_cpu_handle, PoolId.SWA, PoolKind.SWA, self._swa_cpu_handle.dtype,
+                )
             elif self._swa_remote_handle is not None and self._swa_cpu_handle is not None:
                 swa_remotecpu_read_worker = CPURemoteTransferWorker.create_worker(
                     mp_ctx=self.mp_ctx,
@@ -974,22 +977,7 @@ class TransferEngine:
                     )
                     self._register_worker(PoolId.MAMBA, direction, worker)
             if self.cache_config.use_mooncake_store_backend:
-                worker = CPURemoteTransferWorker.create_worker(
-                    mp_ctx=self.mp_ctx,
-                    finished_ops_queue=self.finished_ops_queue,
-                    op_buffer_tensor=self.pin_buffer.get_buffer(),
-                    cpu_blocks=cpu.get_worker_tensor(),
-                    cpu_kv_layout=cpu.kv_layout,
-                    dtype=torch.uint8,
-                    cpu_numa_regions=cpu.numa_regions,
-                    backend=MooncakeStoreBackend(
-                        cache_config=self.cache_config,
-                        pool_kind=PoolKind.MAMBA,
-                        override_global_segment_size=0,
-                    ),
-                )
-                self._register_worker(PoolId.MAMBA, TransferType.H2REMOTE, worker)
-                self._register_worker(PoolId.MAMBA, TransferType.REMOTE2H, worker)
+                self._init_mooncake_workers(cpu, PoolId.MAMBA, PoolKind.MAMBA, torch.uint8)
             elif self._mamba_remote_handle is not None:
                 remote = self._mamba_remote_handle
                 for direction in (TransferType.H2REMOTE, TransferType.REMOTE2H):

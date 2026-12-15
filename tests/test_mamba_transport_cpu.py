@@ -651,7 +651,8 @@ class MambaWorkerRegistrationTests(unittest.TestCase):
                    build_compressors=lambda **kw: {"cpu_ssd": None, "gpu_cpu": None},
                    CPUSSDDiskTransferWorker=MagicMock(), CPURemoteTransferWorker=MagicMock(),
                    PcfsRemoteBackend=MagicMock(), MooncakeStoreBackend=MagicMock(),
-                   os=types.SimpleNamespace(pipe=lambda: (-1, -1)))
+                   os=types.SimpleNamespace(pipe=lambda: (-1, -1), getenv=os.getenv))
+        env["CPURemoteTransferWorker"].create_worker.side_effect = lambda **kwargs: MagicMock()
         load("flexkv/external/mooncake_store_keys.py", env, {"PoolKind"})
         load("flexkv/transfer/transfer_engine.py", env, {"TransferEngine"})
         def handle(tier, pool=PoolId.FULL_KV):
@@ -729,16 +730,28 @@ class MambaWorkerRegistrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine._worker_entry_for(types.SimpleNamespace(pool_id=PoolId.MAMBA, transfer_type=TransferType.DISK2D))
 
-    def test_mooncake_uses_mamba_namespace_without_duplicate_segment(self):
-        env, engine, _ = self.engine(mooncake=True)
+    def test_mooncake_uses_read_only_routes_without_duplicate_segments(self):
+        with patch.dict(os.environ, FLEXKV_MOONCAKE_ISOLATE_RW_WORKERS="1"):
+            env, engine, _ = self.engine(mooncake=True)
         calls = env["MooncakeStoreBackend"].call_args_list
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0].kwargs["pool_kind"], env["PoolKind"].KV)
-        self.assertEqual(calls[1].kwargs["pool_kind"], env["PoolKind"].MAMBA)
-        self.assertEqual(calls[1].kwargs["override_global_segment_size"], 0)
-        self.assertIs(engine._workers[PoolId.MAMBA][TransferType.H2REMOTE],
-                      engine._workers[PoolId.MAMBA][TransferType.REMOTE2H])
+        self.assertEqual(
+            [(c.kwargs["pool_kind"].name, c.kwargs["read_only"],
+              c.kwargs["override_global_segment_size"]) for c in calls],
+            [("KV", False, None), ("KV", True, 0), ("MAMBA", False, 0), ("MAMBA", True, 0)],
+        )
+        for pool in (PoolId.FULL_KV, PoolId.MAMBA):
+            routes = engine._workers[pool]
+            self.assertIsNot(routes[TransferType.H2REMOTE], routes[TransferType.REMOTE2H])
         env["PcfsRemoteBackend"].assert_not_called()
+
+    def test_mooncake_can_reuse_the_writable_worker(self):
+        with patch.dict(os.environ, FLEXKV_MOONCAKE_ISOLATE_RW_WORKERS="0"):
+            env, engine, _ = self.engine(mooncake=True)
+        calls = env["MooncakeStoreBackend"].call_args_list
+        self.assertEqual([c.kwargs["read_only"] for c in calls], [False, False])
+        for pool in (PoolId.FULL_KV, PoolId.MAMBA):
+            routes = engine._workers[pool]
+            self.assertIs(routes[TransferType.H2REMOTE], routes[TransferType.REMOTE2H])
 
     def test_cpu_only_registration_keeps_original_two_routes(self):
         def cpu_only(kwargs):

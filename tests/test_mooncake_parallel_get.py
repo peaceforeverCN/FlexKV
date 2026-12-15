@@ -1,5 +1,6 @@
 """Bounded completion-driven reads without a live Store or GPU allocation."""
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
@@ -117,6 +118,30 @@ def test_query_only_client_has_no_get_executor(monkeypatch):
         assert instance._get_executor is None
     finally:
         instance.shutdown_get_workers()
+
+
+@pytest.mark.parametrize("segment", [0, 1 << 30])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_worker_setup_uses_segment_only_for_writers(monkeypatch, segment, read_only):
+    events = []
+    sdk = SimpleNamespace(setup=lambda *args: events.append(("setup", args[2], args[4])) or 0)
+    monkeypatch.setitem(sys.modules, "mooncake.store", SimpleNamespace(MooncakeDistributedStore=lambda: sdk))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: events.append(("check",)))
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: events.append(("warmup",)))
+    config = MooncakeStoreConfig(global_segment_size=segment)
+    c = MooncakeStoreClient(config, read_only=read_only)
+    try:
+        assert events == [("setup", 0 if read_only else segment, config.protocol)] + (
+            [] if read_only else [("check",), ("warmup",)]
+        )
+        if read_only:
+            assert c.batch_put(["k"], [10], [4]) == [False]
+            with pytest.raises(RuntimeError, match="read-only"):
+                c.zero_copy_put_impl(["k"], [10], [4])
+            with pytest.raises(RuntimeError, match="read-only"):
+                c.clear()
+    finally:
+        c.shutdown_get_workers()
 
 
 def test_backend_drains_before_unregister(monkeypatch):
