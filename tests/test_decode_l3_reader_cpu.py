@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from flexkv.external.mooncake_store_utils import DecodeL3Store, MooncakeStoreClient, MooncakeStoreConfig
 from flexkv.integration.sglang.decode_l3_reader import DecodeL3Reader, PullSettings, ReaderStatus
 
 
@@ -169,6 +170,58 @@ def test_zero_wait_during_wedged_get_and_feedback_only_after_late_wave(make_read
     assert feedback["wasted_prefetched_pages"] == 2
     assert feedback["ewma_store_rpc_ms"] == before["ewma_store_rpc_ms"]
     assert feedback["ewma_hit_rate"] == before["ewma_hit_rate"]
+
+
+@pytest.mark.parametrize("stop", ["deadline", "cancel"])
+def test_decode_store_stops_native_batches_without_recycling_inflight_arena(
+    make_reader, monkeypatch, stop,
+):
+    build, gate = make_reader
+    release, entered = gate(), threading.Event()
+    calls, registered = [], set()
+
+    def get(keys, pointers, sizes):
+        calls.extend(keys)
+        if keys == ["0"]:
+            entered.set()
+            assert release.wait(3)
+        for pointer, size in zip(pointers, sizes, strict=True):
+            ctypes.memset(pointer, 7, size)
+        return sizes
+
+    def setup(client):
+        client._store = SimpleNamespace(
+            batch_get_into=get,
+            register_buffer=lambda ptr, size: registered.add(ptr) or 0,
+            unregister_buffer=lambda ptr: registered.remove(ptr) or 0,
+            close=lambda: None,
+        )
+        client._is_setup = True
+
+    monkeypatch.setattr(MooncakeStoreClient, "setup", setup)
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self, deadline: None)
+    store = DecodeL3Store(MooncakeStoreConfig(global_segment_size=0, max_get_batch_bytes=16))
+    reader = build(store=store, host_slots=1, get_wave_pages=4, max_wedged_slots=0,
+                   prefetch_timeout_s=0.25 if stop == "deadline" else 3, cooldown_s=0)
+    job = submit(reader, end=4)
+    try:
+        assert entered.wait(2)
+        if stop == "deadline":
+            eventually(lambda: reader.snapshot()["store_timeouts"] == 1)
+        else:
+            reader.cancel(job)
+        assert reader.ready_end(job, 0, 4) == 0
+        assert not job.get_done and registered
+        assert reader.snapshot()["free_slots"] == 0
+        assert reader.submit(request(), 0, 4) is None
+    finally:
+        release.set()
+    eventually(lambda: job.get_done and reader.snapshot()["free_slots"] == 1)
+    assert calls == ["0"]
+    dropped = "discarded_late_waves" if stop == "deadline" else "discarded_cancelled_waves"
+    assert reader.snapshot()[dropped] == 1
+    eventually(reader.close)
+    assert not registered and store.close()
 
 
 def test_unwedged_worker_continues_without_allocating_another_slot(make_reader):

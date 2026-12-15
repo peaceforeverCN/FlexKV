@@ -21,7 +21,7 @@ import math
 import os
 import re
 import threading
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, replace
 from typing import Optional, Set, Union, Any, List, Tuple, TYPE_CHECKING
@@ -796,7 +796,9 @@ class MooncakeStoreClient:
                 f"Mooncake {operation} returned {actual} results for {expected} keys"
             )
 
-    def _bounded_io(self, operation, keys, pointers, sizes, limit: int, deadline=None) -> List[int]:
+    def _bounded_io(
+        self, operation, keys, pointers, sizes, limit: int, deadline=None, *, get=False, cancel_event=None
+    ) -> List[int]:
         self._ensure_setup()
         self._validate_buffers(keys, pointers, sizes)
         # Validate before submitting any slice so an oversized block cannot
@@ -804,24 +806,32 @@ class MooncakeStoreClient:
         if limit and any(size > limit for size in sizes):
             raise ValueError(f"Mooncake block exceeds the {limit}-byte batch limit")
         results = []
-        start = 0
-        batch_bytes = 0
+
+        def check_stopped():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Mooncake {'GET' if get else 'PUT'} SDK batch deadline expired")
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError("Mooncake GET stopped")
+
+        def run_batch(begin, end):
+            args = keys[begin:end], pointers[begin:end], sizes[begin:end]
+            check_stopped()
+            batch = operation(*args)
+            # A synchronous native call cannot be preempted. We hold ownership
+            # until it returns, then reject any late/cancelled GET result.
+            if get:
+                check_stopped()
+            self._check_result_count(batch, end - begin, operation.__name__)
+            results.extend(batch)
+
+        start = batch_bytes = 0
         for end, size in enumerate(sizes):
             if limit and batch_bytes + size > limit:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("Mooncake PUT deadline expired between SDK batches")
-                batch = operation(keys[start:end], pointers[start:end], sizes[start:end])
-                self._check_result_count(batch, end - start, operation.__name__)
-                results.extend(batch)
-                start = end
-                batch_bytes = 0
+                run_batch(start, end)
+                start, batch_bytes = end, 0
             batch_bytes += size
         if start < len(keys):
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Mooncake PUT deadline expired before SDK batch")
-            batch = operation(keys[start:], pointers[start:], sizes[start:])
-            self._check_result_count(batch, len(keys) - start, operation.__name__)
-            results.extend(batch)
+            run_batch(start, len(keys))
         return results
 
     def zero_copy_put_impl(
@@ -834,12 +844,13 @@ class MooncakeStoreClient:
         )
 
     def zero_copy_get_impl(
-        self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int]
+        self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int], *,
+        deadline=None, cancel_event=None,
     ) -> List[int]:
         """Read byte-bounded batches, preserving the SDK's per-key byte counts."""
         return self._bounded_io(
             self._store.batch_get_into, keys_strs, buffer_ptrs, buffer_sizes,
-            self._config.max_get_batch_bytes,
+            self._config.max_get_batch_bytes, deadline, get=True, cancel_event=cancel_event,
         )
 
     def batch_exists_impl(self, keys_strs: list[str]) -> List[int]:
@@ -1173,9 +1184,14 @@ class DecodeL3Store:
             del self._registrations[start]
             del owner.registrations[(self, start)]
 
-    def get_objects(self, keys, pointers, sizes):
+    supports_get_cancellation = True
+
+    def get_objects(self, keys, pointers, sizes, *, deadline=None, cancel_event=None):
+        """Stop at SDK batch boundaries; never return while native GET owns the buffers."""
         with self._use(pointers, sizes) as client:
-            codes = client.zero_copy_get_impl(keys, pointers, sizes)
+            codes = client.zero_copy_get_impl(
+                keys, pointers, sizes, deadline=deadline, cancel_event=cancel_event,
+            )
         result = []
         for code, size in zip(codes, sizes, strict=True):
             if not isinstance(code, (int, np.integer)) or isinstance(code, bool):

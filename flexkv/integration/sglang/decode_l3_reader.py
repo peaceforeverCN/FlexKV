@@ -13,7 +13,8 @@ import threading
 import time
 from array import array
 from collections import Counter, deque
-from dataclasses import dataclass
+from concurrent.futures import CancelledError
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
@@ -155,7 +156,7 @@ class _Attempt:
     decode_load: float
     suffix_tokens: int
     wait_started_at: float | None = None
-    stop_get: bool = False
+    stop_get: threading.Event = field(default_factory=threading.Event)
     get_done: bool = False
     worker: _GetWorker | None = None
     in_store: bool = False
@@ -186,6 +187,7 @@ class DecodeL3Reader:
 
     def __init__(self, layout, store, settings=PullSettings(), *, device):
         self.layout, self.store, self.settings = layout, store, settings
+        self._cancellable_get = getattr(store, "supports_get_cancellation", False) is True
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if self.device.type not in ("cuda", "cpu"):
             raise ValueError("Decode L3 reader requires a CUDA or CPU device")
@@ -461,7 +463,7 @@ class DecodeL3Reader:
     @staticmethod
     def _get_deadline_active(job):
         # A late wave still owns the raw pointer even after commit or cancel.
-        return not job.get_done and not job.get_fault and (not job.stop_get or job.in_store)
+        return not job.get_done and not job.get_fault and (not job.stop_get.is_set() or job.in_store)
 
     def _expire(self, job, now, *, store_returned=False):
         if self._get_deadline_active(job) and now >= job.deadline:
@@ -482,7 +484,7 @@ class DecodeL3Reader:
             self._copy_error(job, timeout=True)
 
     def _usable(self, job):
-        return job in self._jobs and not job.stop_get and not self._closed
+        return job in self._jobs and not job.stop_get.is_set() and not self._closed
 
     def _is_quarantined(self, now):
         if not self._closed and self._quarantine_until and now >= self._quarantine_until:
@@ -639,7 +641,7 @@ class DecodeL3Reader:
         deadline = job.deadline if store else job.copy_deadline
         budget = self._get_budget if store else self._copy_budget
         with self._condition:
-            while not (job.stop_get if store else job.cancelled or job.copy_fault):
+            while not (job.stop_get.is_set() if store else job.cancelled or job.copy_fault):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self._expire(job, time.monotonic())
@@ -664,18 +666,32 @@ class DecodeL3Reader:
                 raise ValueError("Incorrect number of Decode L3 keys")
             while observed < len(keys):
                 with self._condition:
-                    if job.stop_get:
+                    if job.stop_get.is_set():
                         break
                     wave = self.cost_model.select_get_wave_pages(self.get_wave_pages, observed)
                 batch = keys[observed : observed + wave]
                 count = len(batch)
+                pointers = [base + (observed + i) * size for i in range(count)]
+                sizes = [size] * count
                 if not self._pace(job, count * size, store=True):
                     break
                 started = time.monotonic()
                 try:
-                    result = self.store.get_objects(
-                        batch, [base + (observed + i) * size for i in range(count)], [size] * count
-                    )
+                    if self._cancellable_get:
+                        result = self.store.get_objects(
+                            batch, pointers, sizes, deadline=job.deadline, cancel_event=job.stop_get,
+                        )
+                    else:
+                        result = self.store.get_objects(batch, pointers, sizes)
+                except (CancelledError, TimeoutError) as exc:
+                    with self._condition:
+                        if time.monotonic() >= job.deadline:
+                            self.stats["discarded_late_waves"] += 1
+                        elif isinstance(exc, CancelledError) and job.stop_get.is_set():
+                            self.stats["discarded_cancelled_waves"] += 1
+                        else:
+                            raise
+                    break
                 finally:
                     returned = time.monotonic()
                     with self._condition:
@@ -693,6 +709,9 @@ class DecodeL3Reader:
                     if job.get_fault:
                         self.stats["discarded_late_waves"] += 1
                         break
+                    if job.stop_get.is_set():
+                        self.stats["discarded_cancelled_waves"] += 1
+                        break
                     shorts, errors = result.count("short"), result.count("error")
                     self.stats["store_short_objects"] += shorts
                     self.stats["store_transport_error_objects"] += errors
@@ -705,12 +724,11 @@ class DecodeL3Reader:
                             count * size, hits, count, returned - started, transfer_hit_pages=transfer_hits
                         )
                     observed += hits
-                    if not job.stop_get:
-                        job.ready += hits
-                        self.stats["prefetched_pages"] += hits
-                        self.stats["prefetched_bytes"] += hits * size
+                    job.ready += hits
+                    self.stats["prefetched_pages"] += hits
+                    self.stats["prefetched_bytes"] += hits * size
                     finished_search = not job.get_fault and (hits < count or observed == len(keys))
-                    if job.stop_get or job.get_fault or finished_search:
+                    if job.get_fault or finished_search:
                         break
         except BaseException:
             logger.exception("Decode L3 prefetch failed")
@@ -917,7 +935,7 @@ class DecodeL3Reader:
             return ReaderStatus.READY if attempt.copy_drained else ReaderStatus.PENDING
 
     def _stop_get(self, job):
-        job.stop_get = True
+        job.stop_get.set()
         if job.worker is None and not job.get_done:
             # A queued but unstarted job has never handed a pointer to the SDK.
             for queue in (self._get_queue, self._recovery_queue):
@@ -976,7 +994,8 @@ class DecodeL3Reader:
             h2d_cooldown = max(0.0, self._cooldown_until["h2d"] - now)
             stats = dict.fromkeys((
                 "wedged_gets", "wedged_gets_drained", "escaped_get_workers", "wedged_worker_cap_hits",
-                "discarded_late_waves", "get_recovery_attempts", "get_recovery_workers_started",
+                "discarded_late_waves", "discarded_cancelled_waves",
+                "get_recovery_attempts", "get_recovery_workers_started",
                 "overflow_slots_allocated", "overflow_slot_errors", "recovery_slots_allocated",
                 "quarantines", "quarantined_private_pages", "quarantine_recoveries", "store_timeouts",
                 "store_short_objects", "store_transport_errors", "store_misses", "store_partial_hits",
