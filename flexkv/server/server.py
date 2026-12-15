@@ -19,6 +19,7 @@ import subprocess
 import textwrap
 import numpy as np
 
+from flexkv.common.block import require_legacy_prefetch_prefix
 from flexkv.common.config import CacheConfig, ModelConfig
 from flexkv.common.debug import flexkv_logger
 from flexkv.cache.redis_meta import RedisMeta
@@ -579,7 +580,7 @@ class KVServer:
         query_contexts = []
         setup_rejections = {}
         try:
-            if req.protocol_version != 1:
+            if type(req.protocol_version) is not int or req.protocol_version != 1:
                 raise ValueError("unsupported control protocol version")
             if req.dp_client_id not in self.client_manager.client_dict:
                 raise ValueError("unregistered control client")
@@ -599,8 +600,17 @@ class KVServer:
                 if call[0] != "progress" and "include_recs_owner_sample" in call[1]:
                     raise ValueError("owner samples require a progress report")
             runtime = getattr(self.kv_task_engine, "_runtime", None)
+            prune_leases = False
             for index, (action, payload) in enumerate(calls):
                 context = None
+                if action in ("start", "start_report"):
+                    try:
+                        require_legacy_prefetch_prefix(payload.get("prepared_prefix"))
+                    except ValueError as exc:
+                        setup_rejections[index] = ControlResponse(error=f"ValueError: {exc}")
+                        query_contexts.append(None)
+                        continue
+                prune_leases = prune_leases or action != "prefetch_key_contract"
                 if action == "start_report" and runtime is not None:
                     from queue import Full
                     from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchSessionCapacityExhausted
@@ -617,9 +627,11 @@ class KVServer:
                                 dp_client_id=req.dp_client_id, **payload,
                             )
                         except PrefetchSessionCapacityExhausted:
-                            setup_rejections[index] = PrefetchAdmissionResult("capacity_rejected")
+                            setup_rejections[index] = ControlResponse(
+                                result=PrefetchAdmissionResult("capacity_rejected"),
+                            )
                 query_contexts.append(context)
-            if runtime and hasattr(self.kv_task_engine, "_prefetch"):
+            if prune_leases and runtime and hasattr(self.kv_task_engine, "_prefetch"):
                 live = getattr(runtime, "call_inline", runtime.call)(
                     lambda: set(self.kv_task_engine._prefetch.sessions)
                     | set(self.kv_task_engine._prefetch.expired)
@@ -634,8 +646,9 @@ class KVServer:
             for index, ((action, payload), query_context) in enumerate(zip(calls, query_contexts)):
                 try:
                     if index in setup_rejections:
-                        value = setup_rejections[index]
-                    elif action == "close" and any(isinstance(item.result, Future) for item in result):
+                        result.append(setup_rejections[index])
+                        continue
+                    if action == "close" and any(isinstance(item.result, Future) for item in result):
                         value = Future()
                         value._flexkv_control_call = (action, payload)
                     else:
@@ -815,6 +828,10 @@ class KVServer:
             raise ValueError("query_context is internal")
         engine = self.kv_task_engine
         runtime = getattr(engine, "_runtime", None)
+        if action == "prefetch_key_contract":
+            if payload:
+                raise ValueError("prefetch key contract takes no arguments")
+            return engine.prefetch_key_contract()
         if action == "forward_pause_capabilities":
             return bool(runtime is not None and hasattr(runtime, "submit_background"))
         if action == "forward_pause":

@@ -1332,6 +1332,196 @@ def test_delayed_get_rpc_callback_cancel_errors_and_close_ownership(tmp_path):
     assert not server_thread.is_alive() and not errors
 
 
+def test_prefetch_key_contract_and_early_wide_rejection_over_zmq(engine, tmp_path, monkeypatch):
+    from flexkv.common.block import PreparedPrefix
+    from flexkv.common.hash_utils import HASH_BITS_WIDE
+    from flexkv.prefetch.planner import MooncakeChunkPlanner
+    from flexkv.server.request import IsReadyRequest, RegisterDPClientRequest, StartRequest
+    from flexkv.server.server import ClientManager
+    from test_kvtask_lifecycle import _engine, TPB
+
+    address = "ipc://" + str(tmp_path / "prefetch-keys")
+    cache = _engine()
+    engine.cache_engine, engine.cache_config, engine.model_config = cache, cache.cache_config, cache.model_config
+    tokens = np.arange(2 * TPB, dtype=np.int64)
+    wide = PreparedPrefix(tokens, TPB, hash_bits=HASH_BITS_WIDE)
+    store = Mock(return_value=0)
+    cache.remote_cache_engine = NS(_build_pool_key=lambda digest, kind: str(digest))
+    planner = MooncakeChunkPlanner(engine, 1 << 20)
+    planner._query_client = planner._bootstrap_query_client = NS(batch_exists=store)
+    planner.begin = Mock(wraps=planner.begin)
+    planner.reserve = Mock(wraps=planner.reserve)
+    planner.submit_batch = Mock(wraps=planner.submit_batch)
+    coordinator = PrefetchCoordinator(planner, max_reserved_bytes=1 << 20)
+    engine._runtime.call(lambda: setattr(engine, "_prefetch", coordinator))
+    engine.task_id_counter = 100
+    engine.is_ready = lambda: True
+    server = KVServer.__new__(KVServer)
+    server.kv_task_engine, server.model_config = engine, cache.model_config
+    server._prefetch_clients = {}
+    server.client_manager = ClientManager(1)
+    dispatch = server._dispatch_control
+    expected = dict(schema_version=1, key_protocol="xxh64-v1", key_width_bytes=8,
+                    lane_order="single-u64", wide_prefetch_supported=False)
+    replies = iter([
+        None, "unknown", {**expected, "schema_version": 0},
+        {**expected, "schema_version": True}, {"ready": True, "HASH128_ABI": 1},
+        {**expected, "wide_prefetch_supported": True},
+    ])
+
+    def dispatch_with_legacy_replies(req, action, payload, **kwargs):
+        if action == "prefetch_key_contract":
+            value = next(replies)
+            if value == "unknown":
+                return dispatch(req, "_unknown", payload, **kwargs)
+            if value is not None:
+                return value
+        return dispatch(req, action, payload, **kwargs)
+
+    server._dispatch_control = dispatch_with_legacy_replies
+    handlers = {StartRequest: server._handle_start_request,
+                RegisterDPClientRequest: server._handle_register_dp_client_request,
+                IsReadyRequest: server._handle_is_ready_request, ControlRequest: server._handle_control}
+    arrived, errors = [], []
+    ready, stop = threading.Event(), threading.Event()
+
+    def serve():
+        context = zmq.Context()
+        server.context = context
+        recv = context.socket(zmq.PULL)
+        recv.bind(address)
+        ready.set()
+        try:
+            while not stop.is_set():
+                if recv.poll(2):
+                    req = recv.recv_pyobj()
+                    arrived.append(req)
+                    handlers[type(req)](req)
+                server._drain_control_replies()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            for reply in getattr(server, "_control_replies", {}).values():
+                reply.close(0)
+            for registered in server.client_manager.client_dict.values():
+                registered.send_to_client.close(0)
+            recv.close(0)
+            context.term()
+
+    worker = threading.Thread(target=serve)
+    worker.start()
+    assert ready.wait(2)
+    client = KVDPClient(address, cache.model_config, 0)
+    client.recv_from_server.setsockopt(zmq.RCVTIMEO, 5000)
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode, manager.dp_client, manager.owns_mps = True, client, False
+    local = native_manager(engine)
+    reply_port = "ipc:///tmp/flexkv-control-" + uuid.uuid4().hex
+    raw_reply = client.send_to_server.context.socket(zmq.PULL)
+    raw_reply.bind(reply_port)
+    raw_reply.setsockopt(zmq.RCVTIMEO, 5000)
+    rejection = "production prefetch requires XXH64"
+    try:
+        manager.start()
+        assert manager.is_ready() is True
+        assert [type(req) for req in arrived] == [StartRequest, RegisterDPClientRequest, IsReadyRequest]
+        assert not hasattr(client, "_control_owner")
+        assert local.prefetch_key_contract() == expected
+
+        calls = []
+        with monkeypatch.context() as scoped:
+            forbidden = Mock(side_effect=AssertionError("SDK must not hash a wide prefix"))
+            scoped.setattr(wide, "sequence", forbidden)
+            for bootstrap in (False, True):
+                payload = dict(token_ids=tokens, prepared_prefix=wide,
+                               options=PrefetchOptions(bootstrap_query=bootstrap))
+                for action in ("start", "start_report"):
+                    calls.append((action, payload))
+                    for submit in (manager.prefetch_control_async, client.control_async,
+                                   local.prefetch_control_async):
+                        with pytest.raises(ValueError, match=rejection):
+                            submit(action, **payload)
+                for direct in (engine.begin_prefetch_query, engine.start_prefetch, engine.start_prefetch_report):
+                    with pytest.raises(ValueError, match=rejection):
+                        direct(**payload)
+            forbidden.assert_not_called()
+        assert wide._sequence is None and not hasattr(client, "_control_owner")
+
+        # A raw current-version sender bypasses SDK guards and arrives as actual
+        # 128-bit pickle state. Reject each call without poisoning the batch.
+        with monkeypatch.context() as scoped:
+            forbidden = Mock(side_effect=AssertionError("preflight must precede owner setup"))
+            scoped.setattr(engine, "begin_prefetch_query", forbidden)
+            action, payload = calls[-1]
+            client.send_to_server.send_pyobj(ControlRequest(0, reply_port, action, payload, request_id=6))
+            reply = raw_reply.recv_pyobj()
+            assert reply.request_id == 6 and rejection in reply.error
+            forbidden.assert_not_called()
+        client.send_to_server.send_pyobj(ControlRequest(
+            0, reply_port, "batch", {"calls": [*calls, ("capabilities", {})]}, request_id=7,
+        ))
+        reply = raw_reply.recv_pyobj()
+        assert reply.request_id == 7 and reply.error is None
+        assert all(item.result is None and rejection in item.error for item in reply.result[:-1])
+        assert isinstance(reply.result[-1].result, PrefetchCapabilities)
+        assert len(arrived) == 5
+        assert all(payload["prepared_prefix"].hash_bits == HASH_BITS_WIDE
+                   for _, payload in arrived[-1].payload["calls"][:-1])
+        for version in (0, True):
+            client.send_to_server.send_pyobj(ControlRequest(
+                0, reply_port, "prefetch_key_contract", protocol_version=version, request_id=8,
+            ))
+            assert "unsupported control protocol version" in raw_reply.recv_pyobj().error
+
+        assert manager.prefetch_key_contract() == expected
+        # Neither a successful legacy contract nor an existing control owner
+        # authorizes a wide frame, including a direct submit to the outbox.
+        action, payload = calls[-1]
+        with pytest.raises(ValueError, match=rejection):
+            manager.prefetch_control_async(action, **payload)
+        with pytest.raises(ValueError, match=rejection):
+            client._control_owner.submit(action, **payload).result(timeout=5)
+        with pytest.raises(RuntimeError, match="unknown control action"):
+            client.prefetch_key_contract()
+        for _ in range(4):
+            with pytest.raises(RuntimeError, match="unsupported or malformed"):
+                manager.prefetch_key_contract()
+        assert [req.payload["calls"][0][0] for req in arrived[7:]] == ["prefetch_key_contract"] * 6
+        assert client._task_id_counter == 0 and engine.task_id_counter == 100
+        assert coordinator._next_id == 0 and not coordinator.sessions and not coordinator.graphs
+        assert not engine.tasks and not engine.graph_to_task and not server._prefetch_clients
+        assert not planner._contexts and not getattr(engine, "_prepared_prefix_records", {})
+        assert planner.pinned_bytes == coordinator.reserved_bytes == cache.cpu_cache_engine.mempool.num_used_blocks == 0
+        for mock in (planner.begin, planner.reserve, planner.submit_batch, store):
+            mock.assert_not_called()
+
+        # Old/default SDK actions still work after rejected or absent evidence,
+        # with no implicit contract read, even with a legacy prepared prefix.
+        before = len(arrived)
+        assert isinstance(client.control("capabilities"), PrefetchCapabilities)
+        report = manager.prefetch_control_async(
+            "start_report", token_ids=tokens, prepared_prefix=PreparedPrefix(tokens, TPB),
+            options=PrefetchOptions(bootstrap_query=True),
+        ).result(timeout=5)
+        assert report.state == "admitted" and report.handle.session_id == 0
+        client.control("release", handle=report.handle)
+        assert [req.payload["calls"][0][0] for req in arrived[before:]] == [
+            "capabilities", "start_report", "release",
+        ]
+    finally:
+        try:
+            client.close_control()
+        finally:
+            stop.set()
+            worker.join(5)
+            raw_reply.close(0)
+            client.send_to_server.close(0)
+            client.recv_from_server.close(0)
+            planner.shutdown()
+            server.kv_task_engine = NS(shutdown=lambda: None)
+    assert not worker.is_alive() and not errors
+
+
 def test_server_client_compact_put_and_count_only_real_planner(engine, tmp_path):
     from flexkv.common.type import PutTokenRange
     from test_kvtask_lifecycle import _engine, _put, _tokens

@@ -89,7 +89,10 @@ class ControlClient:
                     action, payload = "put_match_batch", {"requests": requests}
                 elif action in ("start", "start_report"):
                     prefix = payload.get("prepared_prefix")
-                    if prefix is not None and hasattr(prefix, "sequence"):
+                    if prefix is not None:
+                        from flexkv.common.block import require_legacy_prefetch_prefix
+
+                        require_legacy_prefetch_prefix(prefix)
                         prefix.sequence().gen_hashes()
                 prepared.append((future, action, payload))
             except Exception as exc:

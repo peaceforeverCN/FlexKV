@@ -28,7 +28,7 @@ from flexkv.server.client import KVDPClient
 from flexkv.server.server import KVServer, DPClient
 from flexkv.kvtask import KVTaskEngine, KVResponse
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot
-from flexkv.common.block import PreparedPrefix
+from flexkv.common.block import PreparedPrefix, require_legacy_prefetch_prefix
 from flexkv.common.config import ModelConfig, CacheConfig, GLOBAL_CONFIG_FROM_ENV, MooncakeTransferEngineConfig
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.common.debug import eviction_log_aggregator, flexkv_logger
@@ -546,6 +546,8 @@ class KVManager:
         """Submit to the existing state owner; never move tree work to IPC threads."""
         if "query_context" in payload:
             raise ValueError("query_context is internal")
+        if action in ("start", "start_report"):
+            require_legacy_prefetch_prefix(payload.get("prepared_prefix"))
         if self.server_client_mode:
             return self.dp_client.control_async(action, **payload)
         engine = self.kv_task_engine
@@ -662,6 +664,12 @@ class KVManager:
         if self.server_client_mode:
             return self.dp_client.control("capabilities")
         return self.kv_task_engine.prefetch_capabilities()
+
+    def prefetch_key_contract(self) -> dict:
+        """Read the owner's current production contract; no implicit startup RPC."""
+        if self.server_client_mode:
+            return self.dp_client.prefetch_key_contract()
+        return self.kv_task_engine.prefetch_key_contract()
 
     def start_prefetch(
         self, token_ids: Union[np.ndarray, torch.Tensor], options: Optional[PrefetchOptions] = None,

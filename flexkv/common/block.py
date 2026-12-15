@@ -294,6 +294,16 @@ class PreparedPrefix:
         return _PreparedPrefixProbe(self, length)
 
 
+def require_legacy_prefetch_prefix(prefix):
+    """Reject non-legacy prepared prefixes without computing or inspecting digests."""
+    if prefix is None:
+        return
+    if not isinstance(prefix, PreparedPrefix):
+        raise ValueError("Invalid prepared prefix")
+    if type(prefix.hash_bits) is not int or prefix.hash_bits != HASH_BITS_LEGACY:
+        raise ValueError("Unsupported prepared prefix key protocol: production prefetch requires XXH64")
+
+
 def prepare_put_requests(requests, tokens_per_block, validate_slots=None):
     if validate_slots is not None:
         validate_slots()

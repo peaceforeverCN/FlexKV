@@ -5,6 +5,24 @@ import math
 from typing import Dict, Optional, Tuple
 
 
+def legacy_prefetch_key_contract() -> dict:
+    """The production prefetch boundary, not a native ABI or worker capability."""
+    from flexkv.common.hash_utils import HASH_BITS_LEGACY, XXH64_PROTOCOL
+
+    return dict(schema_version=1, key_protocol=XXH64_PROTOCOL,
+                key_width_bytes=HASH_BITS_LEGACY // 8, lane_order="single-u64",
+                wide_prefetch_supported=False)
+
+
+def validate_prefetch_key_contract(contract) -> dict:
+    expected = legacy_prefetch_key_contract()
+    if (type(contract) is not dict or contract.keys() != expected.keys()
+            or any(type(contract[k]) is not type(v) or contract[k] != v
+                   for k, v in expected.items())):
+        raise RuntimeError("unsupported or malformed prefetch key contract")
+    return contract
+
+
 class PrefetchCapacityExhausted(RuntimeError):
     """Expected admission stop when existing prefixes exhaust the pin budget."""
 

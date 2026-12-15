@@ -11,11 +11,13 @@ import copy
 import nvtx
 import numpy as np
 
-from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot
+from flexkv.prefetch.types import (
+    PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot, legacy_prefetch_key_contract,
+)
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV
 from flexkv.prefetch.runtime import on_runtime
 from flexkv.common.debug import flexkv_logger
-from flexkv.common.block import hash_token
+from flexkv.common.block import hash_token, require_legacy_prefetch_prefix
 from flexkv.common.type import PutTokenRange
 from flexkv.common.pool import PoolId
 from flexkv.common.transfer import (
@@ -1578,6 +1580,9 @@ class KVTaskEngine(KVTaskManager):
             recs_target_cap=True, recs_owner_samples=True,
         )
 
+    def prefetch_key_contract(self) -> dict:
+        return legacy_prefetch_key_contract()
+
     def _canonical_prepared_prefix(self, prefix, client_id):
         from flexkv.common.block import PreparedPrefix
 
@@ -1611,19 +1616,16 @@ class KVTaskEngine(KVTaskManager):
         self, token_ids, options=None, namespace=None, dp_client_id=0, *, prepared_prefix=None,
     ):
         """Pure bootstrap metadata setup; admission and tree work stay on owner."""
+        require_legacy_prefetch_prefix(prepared_prefix)
         options = options or self._prefetch_options
         options.validate()
         if not options.bootstrap_query:
             return None
         if self._runtime is None:
             raise RuntimeError("start the task engine before submitting prefetch")
-        if prepared_prefix is not None:
-            from flexkv.common.block import PreparedPrefix
-
-            if not isinstance(prepared_prefix, PreparedPrefix):
-                raise ValueError("Invalid prepared prefix")
-            if not prepared_prefix.covers(token_ids, self._prefetch.backend.block_size, namespace):
-                raise ValueError("Prepared prefix does not match bootstrap query")
+        if (prepared_prefix is not None
+                and not prepared_prefix.covers(token_ids, self._prefetch.backend.block_size, namespace)):
+            raise ValueError("Prepared prefix does not match bootstrap query")
         return self._prefetch.backend.begin(
             token_ids, namespace, dp_client_id, options,
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
@@ -1639,6 +1641,7 @@ class KVTaskEngine(KVTaskManager):
         namespace: Optional[List[str]] = None, dp_client_id: int = 0, *, prepared_prefix=None,
         query_context=None,
     ) -> PrefetchHandle:
+        require_legacy_prefetch_prefix(prepared_prefix)
         self.prefetch_capabilities()
         if self._runtime is None:
             raise RuntimeError("start the task engine before submitting prefetch")
