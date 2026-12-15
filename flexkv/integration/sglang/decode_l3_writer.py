@@ -9,6 +9,7 @@ from collections import Counter, deque
 from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Event, Lock, Thread
 
@@ -99,6 +100,8 @@ class _Capture:
     has_state: bool
     state_failed: bool = False
     fence: torch.cuda.Event | None = None
+    host_fence: torch.cuda.Event | None = None
+    staged: bool = False
     valid: bool = False
     trial: bool = False
     d2h_started_ns: int = 0
@@ -111,6 +114,52 @@ class _Object:
     size: int
     capture: _Capture
     pool: str = "full"
+
+
+_GATHER_TILE_BYTES = 2048
+
+
+@lru_cache(maxsize=1)
+def _device_gather_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit(do_not_specialize=["full_programs"])
+    def gather(
+        rows, full_tiles, state_tiles, full_dst, state_dst, full_programs,
+        FULL_TILES: tl.constexpr, STATE_TILES: tl.constexpr,
+        FULL_SIZE: tl.constexpr, STATE_SIZE: tl.constexpr,
+        ROW_WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        i = tl.program_id(0)
+        if i < full_programs:
+            tile = full_tiles + 6 * (i % FULL_TILES)
+            obj = i // FULL_TILES
+            dst = full_dst + tl.load(rows + obj * ROW_WIDTH) * FULL_SIZE
+        else:
+            j = i - full_programs
+            tile = state_tiles + 6 * (j % STATE_TILES)
+            obj = full_programs // FULL_TILES + j // STATE_TILES
+            dst = state_dst + tl.load(rows + obj * ROW_WIDTH) * STATE_SIZE
+        row = tl.load(rows + obj * ROW_WIDTH + tl.load(tile + 2))
+        src = tl.load(tile).to(tl.pointer_type(tl.uint8)) + row * tl.load(tile + 1)
+        src += tl.load(tile + 3)
+        dst += tl.load(tile + 4)
+        off = tl.arange(0, BLOCK)
+        valid = off < tl.load(tile + 5)
+        # The unused draft tail is padding, not a read of page zero.
+        data = tl.load(src + off, valid & (row != 0), other=0)
+        tl.store(dst + off, data, valid)
+
+    return gather
+
+
+@dataclass(frozen=True)
+class _Gather:
+    job: _Capture
+    rows: tuple[int, ...]
+    state: WriteCheckpoint | None
+    source_event: torch.cuda.Event | None
 
 
 class DecodeL3Writer:
@@ -151,6 +200,7 @@ class DecodeL3Writer:
             "probe_timeouts", "dedup_timeouts", "put_timeouts", "breaker_trips", "breaker_drops",
             "capture_failures", "probe_failures", "dedup_failures", "put_failures", "prompt_misses",
             "d2h_ns", "put_ns", "full_put_success", "state_put_success", "full_existing", "state_existing",
+            "gather_kernel_submissions", "d2h_copy_submissions",
         ), 0))
         self._failures = dict.fromkeys(("prompt-probe", "put-dedup", "put"), 0)
         self._probe_lanes = {kind: StoreRpcLane(f"decode-l3-{kind}") for kind in ("prompt-probe", "put-dedup")}
@@ -170,6 +220,7 @@ class DecodeL3Writer:
         self._unsafe = False
         self._released = False
         self._host = self._arena = self._full = self._state = None
+        self._gpu_full = self._gpu_state = self._d2h_stream = self._gather_tiles = None
         self._retained_bytes = 0
         self._startup_error = None
         self._startup_ready = Event()
@@ -218,6 +269,14 @@ class DecodeL3Writer:
                 self._arena = self._host.tensor
                 self._full = self._arena[:full_bytes].view(slots, self.full_size)
                 self._state = self._arena[full_bytes:].view(slots, self.state_size)
+                if (
+                    not self._startup_decided.is_set()
+                    and self.device.type == "cuda"
+                    and all(callable(getattr(self.bound, name, None)) for name in (
+                        "writer_gather_tiles", "validate_full_pages", "validate_state_sources",
+                    ))
+                ):
+                    self._prepare_staging()
             except BaseException as exc:
                 if isinstance(exc, DecodeL3HostRetainedError):
                     self._retained_bytes = exc.mapped_bytes
@@ -238,6 +297,52 @@ class DecodeL3Writer:
             if not self._retained_bytes:
                 capacity.release()
         self._run()
+
+    def _prepare_staging(self):
+        # Compile the real kernel before advertising support. Use only padded
+        # rows so warmup never reads a live cache page or Mamba slot.
+        with torch.cuda.device(self.device):
+            ready = False
+            try:
+                self._d2h_stream = torch.cuda.Stream(self.device)
+                self._gpu_full = torch.empty_like(self._full, device=self.device)
+                self._gpu_state = torch.empty_like(self._state, device=self.device)
+                self._gather_tiles = tuple(
+                    torch.from_numpy(tiles).to(self.device)
+                    for tiles in self.bound.writer_gather_tiles(_GATHER_TILE_BYTES)
+                )
+                self._launch_gather(
+                    np.zeros((2, 2 + self.layout.draft_tail_pages), dtype=np.int64), 1
+                )
+                ready = True
+            except Exception:
+                logger.warning("Decode L3 batched gather unavailable; using direct capture", exc_info=True)
+            finally:
+                # Even if submission raised, the temporary staging may be live.
+                try:
+                    torch.cuda.current_stream(self.device).synchronize()
+                except BaseException:
+                    self._disable_unsafe()
+                    raise
+            if not ready:
+                self._gpu_full = self._gpu_state = self._d2h_stream = self._gather_tiles = None
+
+    def _launch_gather(self, rows, full_count):
+        full, state = self._gather_tiles
+        full_programs = full_count * len(full)
+        grid = (full_programs + (len(rows) - full_count) * len(state),)
+        # Pin with the Torch allocator, which tracks the async H2D lifetime.
+        host = torch.empty(rows.shape, dtype=torch.int64, pin_memory=True)
+        host.copy_(torch.from_numpy(rows))
+        table = host.to(self.device, non_blocking=True)
+        _device_gather_kernel()[grid](
+            table, full, state, self._gpu_full, self._gpu_state, full_programs,
+            len(full), len(state), self.full_size, self.state_size, rows.shape[1], _GATHER_TILE_BYTES,
+        )
+
+    @property
+    def supports_checkpoint_batch(self):
+        return self._gather_tiles is not None and not (self._unsafe or self._closing)
 
     @property
     def closed_drained(self):
@@ -387,7 +492,38 @@ class DecodeL3Writer:
         with self._capture_lock:
             return self._checkpoint(req, end, state, page_indices, source_event, namespace)
 
-    def _checkpoint(self, req, end, state, page_indices, source_event, namespace):
+    def checkpoint_batch(self, checkpoints) -> tuple[torch.cuda.Event, ...]:
+        """Gather admitted (request, kwargs) pairs on the current source stream.
+
+        Same-stream reuse is ordered by submission; any other reuse stream
+        must wait for the shared event. An unfenced submission raises instead.
+        """
+        with self._capture_lock:
+            if self._closing or self._unsafe:
+                return ()
+            if self._gather_tiles is None:
+                raise RuntimeError("Decode L3 batched gather is unavailable")
+            gathers = []
+            try:
+                for req, kwargs in checkpoints:
+                    self._checkpoint(req, **kwargs, gathers=gathers)
+            except BaseException:
+                # No gather was launched. Do not launch in a finally block:
+                # the exception would hide its source fence from the caller.
+                with self._health_lock:
+                    for item in gathers:
+                        job = item.job
+                        job.prefix.broken = True
+                        self._release(job.slot, job.stop - job.start)
+                        if job.trial:
+                            self._trial = False
+                raise
+            fence = self._submit_gather_batch(gathers) if gathers else None
+            return (fence,) if fence is not None else ()
+
+    def _checkpoint(
+        self, req, end=None, state=None, page_indices=None, source_event=None, namespace=None, *, gathers=None,
+    ):
         if self._closing or self._unsafe:
             return None
         if getattr(req, "_decode_l3_rejected_writer", None) is self._identity:
@@ -477,6 +613,13 @@ class DecodeL3Writer:
                 for page in rows
             ) or len(set(rows)) != count:
                 raise ValueError("Decode L3 page table does not cover the captured range")
+            if gathers is not None:
+                rows = self.bound.validate_full_pages(rows)
+                if state is not None:
+                    slot_id, tail = self.bound.validate_state_sources(
+                        state.mamba_slot, state.draft_ring_pages, stop
+                    )
+                    state = WriteCheckpoint(slot_id, tail)
         except Exception:
             # Token/address translation has not submitted any operation using
             # the arena. No fence or delayed worker cleanup is needed here.
@@ -494,6 +637,10 @@ class DecodeL3Writer:
                     return None
                 self._trial = job.trial = True
         self._remaining -= count
+        if gathers is not None:
+            gathers.append(_Gather(job, rows, state, source_event))
+            prefix.queued = stop  # Reserve the boundary for any later descriptor.
+            return None
         cuda = self.device.type == "cuda"
         stream = None
         job.d2h_started_ns = time.monotonic_ns()
@@ -533,10 +680,104 @@ class DecodeL3Writer:
             self._pending.append(job)
         return job.fence
 
+    def _submit_gather_batch(self, gathers):
+        stream = None
+        started = time.monotonic_ns()
+        try:
+            stream = torch.cuda.current_stream(self.device)
+            full_count = sum(len(item.rows) for item in gathers)
+            state_count = sum(item.state is not None for item in gathers)
+            rows = np.zeros((full_count + state_count, 2 + self.layout.draft_tail_pages), dtype=np.int64)
+            full_row, state_row = 0, full_count
+            waited = set()
+            for item in gathers:
+                if item.source_event is not None and id(item.source_event) not in waited:
+                    stream.wait_event(item.source_event)
+                    waited.add(id(item.source_event))
+                slot, count = item.job.slot, len(item.rows)
+                rows[full_row : full_row + count, 0] = np.arange(slot, slot + count)
+                rows[full_row : full_row + count, 1] = item.rows
+                full_row += count
+                if item.state is not None:
+                    tail = item.state.draft_ring_pages
+                    rows[state_row, : 2 + len(tail)] = (slot, item.state.mamba_slot, *tail)
+                    state_row += 1
+            self._launch_gather(rows, full_count)
+            self._count("gather_kernel_submissions")
+            for item in gathers:
+                item.job.staged = item.job.valid = True
+                self._count("captured_pages", len(item.rows))
+                self._count("captured_bytes", len(item.rows) * self.full_size + (
+                    self.state_size if item.job.has_state else 0
+                ))
+        except Exception:
+            for item in gathers:
+                item.job.valid = False
+                item.job.prefix.broken = True
+            self._count("capture_failures", len(gathers))
+            logger.exception("Decode L3 batched checkpoint capture failed")
+        finally:
+            fence = None
+            if stream is not None:
+                try:
+                    fence = stream.record_event()
+                except BaseException as exc:
+                    self._disable_unsafe()
+                    raise WriteFenceError("Decode L3 batched source capture could not be fenced") from exc
+            for item in gathers:
+                item.job.fence = fence
+                item.job.d2h_started_ns = started
+                self._pending.append(item.job)
+        return fence
+
+    @staticmethod
+    def _runs(slots):
+        start = prev = None
+        for slot in sorted(slots):
+            if start is None:
+                start = slot
+            elif slot != prev + 1:
+                yield slice(start, prev + 1)
+                start = slot
+            prev = slot
+        if start is not None:
+            yield slice(start, prev + 1)
+
+    def _copy_step_to_host(self, jobs):
+        staged = [job for job in jobs if job.valid and job.staged]
+        if not staged:
+            return
+        stream = self._d2h_stream
+        with torch.cuda.stream(stream):
+            try:
+                waited = set()
+                for job in staged:
+                    if id(job.fence) not in waited:
+                        stream.wait_event(job.fence)
+                        waited.add(id(job.fence))
+                for span in self._runs(slot for job in staged for slot in range(job.slot, job.slot + job.stop - job.start)):
+                    self._full[span].copy_(self._gpu_full[span], non_blocking=True)
+                    self._count("d2h_copy_submissions")
+                for span in self._runs(job.slot for job in staged if job.has_state):
+                    self._state[span].copy_(self._gpu_state[span], non_blocking=True)
+                    self._count("d2h_copy_submissions")
+            except Exception:
+                for job in staged:
+                    job.valid = False
+                    job.prefix.broken = True
+                self._count("capture_failures", len(staged))
+                logger.exception("Decode L3 batched D2H submission failed")
+            finally:
+                host_fence = stream.record_event()
+                for job in staged:
+                    job.host_fence = host_fence
+
     def _disable_unsafe(self):
         self._unsafe = True
+        if self._host is not None:
+            self._retained_bytes = self._host.mapped_bytes
         _unsafe_writers.add(self)
-        logger.error("Decode L3 writer could not fence its copies; retaining source pools and arena until exit")
+        logger.error("Decode L3 writer could not fence its copies; retaining source pools and staging until exit")
 
     def _unregister(self):
         if self._unsafe:
@@ -548,6 +789,7 @@ class DecodeL3Writer:
             logger.exception("Decode L3 writer is retaining its host arena")
         else:
             self._arena = self._full = self._state = self._host = None
+            self._gpu_full = self._gpu_state = self._d2h_stream = self._gather_tiles = None
             self._released = True
 
     def _reap(self):
@@ -579,11 +821,22 @@ class DecodeL3Writer:
                             future.result()
                     self._reap()
                     return
-                # Even dropped jobs may have submitted a D2H copy.
+                # Even dropped jobs may have submitted work. A failed D2H
+                # could have failed at wait_event, so its host fence alone is
+                # not sufficient to prove the source writes have drained.
                 try:
+                    if self._d2h_stream is not None and not self._unsafe:
+                        self._copy_step_to_host(jobs)
+                    waited = set()
                     for job in jobs:
+                        fences = (job.host_fence,) if job.valid and job.host_fence is not None else (
+                            job.fence, job.host_fence,
+                        )
+                        for fence in fences:
+                            if fence is not None and id(fence) not in waited:
+                                fence.synchronize()
+                                waited.add(id(fence))
                         if job.fence is not None:
-                            job.fence.synchronize()
                             self._count("d2h_ns", time.monotonic_ns() - job.d2h_started_ns)
                 except Exception:
                     self._disable_unsafe()

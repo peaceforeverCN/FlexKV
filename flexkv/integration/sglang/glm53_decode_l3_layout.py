@@ -611,14 +611,38 @@ class _BoundLayout:
             raise ValueError("scatter backend must be 'cuda_2d' or 'torch'")
         self._copy_full(page_ids, host, False, non_blocking, use_2d=backend == "cuda_2d")
 
-    def _copy_state(self, state_slot, draft_pages, host, checkpoint_pages, gather, non_blocking):
-        if not self._state or not self._draft:
+    def validate_state_sources(self, state_slot, draft_pages, checkpoint_pages):
+        """Prove KDA and chronological draft-tail addressability before submission."""
+        if not self.supports_state:
             raise ValueError("D binding does not own all required KDA and DFlash2 state")
         slot = _integer(state_slot, 1)
         expected = min(_integer(checkpoint_pages, 1), self.layout.draft_tail_pages)
         pages = self._pages(draft_pages, len(self._draft[0][1]))
         if slot >= len(self._state[0][0]) or len(pages) != expected:
             raise ValueError("Invalid KDA slot or missing exact DFlash2 checkpoint pages")
+        return slot, pages
+
+    def writer_gather_tiles(self, tile_bytes):
+        """(Pool address, row stride, ID column, source offset, destination offset, size).
+
+        Column 0 is the staging slot, column 1 the FULL page or KDA slot,
+        and columns 2 onward the chronological draft tail (zero for padding).
+        """
+        def tiles(parts):
+            return np.array([
+                (rows.data_ptr(), rows.size(1), column, src + i, dst + i, min(tile_bytes, size - i))
+                for rows, column, src, dst, size in parts
+                for i in range(0, size, tile_bytes)
+            ], dtype=np.int64)
+
+        full = [(rows, 1, 0, m.offset, m.size) for m, rows in self._full]
+        state = [(rows, 1, src, dst, size)
+                 for rows, segments in self._state for dst, src, size in segments]
+        state += [(rows, 2 + m.ordinal, 0, m.offset, m.size) for m, rows in self._draft]
+        return tiles(full), tiles(state)
+
+    def _copy_state(self, state_slot, draft_pages, host, checkpoint_pages, gather, non_blocking):
+        slot, pages = self.validate_state_sources(state_slot, draft_pages, checkpoint_pages)
         self._host(host, (self.layout.state_size,))
         # The caller must retain and validate the checkpoint and chronological
         # tail on the current stream until the transfer fence has elapsed.
@@ -628,7 +652,7 @@ class _BoundLayout:
                            gather, non_blocking)
         for member, rows in self._draft:
             batch = host.narrow(0, member.offset, member.size)
-            if member.ordinal < expected:
+            if member.ordinal < len(pages):
                 self._copy(rows[pages[member.ordinal]], batch, gather, non_blocking)
             elif gather:
                 batch.zero_()

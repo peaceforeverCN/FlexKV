@@ -1,6 +1,7 @@
 import ctypes
 import threading
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -697,3 +698,200 @@ def test_capture_fence_protects_full_and_state_slots_before_reuse(writer_factory
     reuse.synchronize()
     assert writer.close()
     assert list(store.data.values()) == [bytes([91]) * 3, bytes([92]) * 2]
+
+
+class _DeferredStream:
+    def __init__(self):
+        self.ops = []
+        self.waits = []
+
+    def wait_event(self, event):
+        self.waits.append(event)
+        self.ops.append(event.synchronize)
+
+    def record_event(self):
+        ops, self.ops = self.ops, []
+        complete = False
+
+        def synchronize():
+            nonlocal complete
+            if not complete:
+                for op in ops:
+                    op()
+                complete = True
+
+        return SimpleNamespace(synchronize=synchronize)
+
+
+def _mock_staging(writer, monkeypatch):
+    capture, d2h = _DeferredStream(), _DeferredStream()
+    writer._gpu_full = torch.empty_like(writer._full)
+    writer._gpu_state = torch.empty_like(writer._state)
+    writer._d2h_stream = d2h
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: capture)
+    # CPU copies are synchronous, so complete stream dependencies on entry to
+    # each actual copy below by draining the mocked wait immediately.
+    def wait(event):
+        d2h.waits.append(event)
+        event.synchronize()
+
+    d2h.wait_event = wait
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    return capture, d2h
+
+
+def test_batch_gather_preserves_glm_bytes_after_source_reuse(writer_factory, monkeypatch):
+    from test_glm53_decode_l3_layout_cpu import ID, d_fixture, p_fixture
+
+    from flexkv.integration.sglang.decode_l3_writer import _GATHER_TILE_BYTES, _device_gather_kernel
+    from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
+
+    pytest.importorskip("triton")
+    from triton.runtime.interpreter import InterpretedFunction
+
+    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3](), identity=ID)
+    target, draft, _, _ = d_fixture()
+    bound = layout.bind_sglang(target, draft)
+    writer, _, store = writer_factory(layout=bound, pages_per_step=4)
+    assert not writer.supports_checkpoint_batch
+    capture, d2h = _mock_staging(writer, monkeypatch)
+    writer._gather_tiles = tuple(torch.from_numpy(t) for t in bound.writer_gather_tiles(_GATHER_TILE_BYTES))
+    interpreted = InterpretedFunction(_device_gather_kernel().fn)
+    launches = []
+
+    def launch(rows, full_count):
+        launches.append(rows.tolist())
+        full, state = writer._gather_tiles
+        full_programs = full_count * len(full)
+        grid = (full_programs + (len(rows) - full_count) * len(state),)
+        capture.ops.append(lambda: interpreted[grid](
+            torch.from_numpy(rows), full, state, writer._gpu_full, writer._gpu_state, full_programs,
+            len(full), len(state), writer.full_size, writer.state_size, rows.shape[1], _GATHER_TILE_BYTES,
+        ))
+
+    monkeypatch.setattr(writer, "_launch_gather", launch)
+    a, b, truncated, invalid = _req(), _req(), _req(first=20), _req(first=50)
+    ready = capture.record_event()
+    checkpoints, expected = [], {}
+    for req, pages, slot, tail, scope, admitted in (
+        (a, (3,), 2, (4,), ("a",), 1),
+        (invalid, (2,), 2, (99,), ("bad",), 0),
+        (b, (3, 1), 3, (6, 5), ("b",), 2),
+        (truncated, (2, 3), 1, (5, 6), ("bounded",), 1),
+    ):
+        checkpoints.append((req, dict(
+            end=4 * len(pages), state=WriteCheckpoint(slot, tail), page_indices=pages,
+            source_event=ready, namespace=scope,
+        )))
+        if not admitted:
+            continue
+        objects = layout.page_objects(req.output_ids[:4 * admitted], namespace=scope)
+        full = torch.empty((admitted, layout.full_size), dtype=torch.uint8)
+        bound.gather_full(pages[:admitted], full)
+        expected.update((obj.full.key, row.numpy().tobytes()) for obj, row in zip(objects, full))
+        if admitted == len(pages):
+            state = torch.empty(layout.state_size, dtype=torch.uint8)
+            bound.gather_state(slot, tail, state, checkpoint_pages=admitted)
+            expected[objects[-1].state.key] = state.numpy().tobytes()
+
+    writer.begin_step()
+    fences = writer.checkpoint_batch(checkpoints)
+    assert len(fences) == len(launches) == 1
+    assert capture.waits == [ready]
+    assert launches[0] == [
+        [0, 3, 0, 0], [1, 3, 0, 0], [2, 1, 0, 0], [3, 2, 0, 0], [0, 2, 4, 0], [1, 3, 6, 5],
+    ]
+    assert not store.data
+
+    # Reuse on a different stream is legal after waiting for the shared fence,
+    # even though the worker has not started D2H and the Store has not read it.
+    reuse = _DeferredStream()
+    reuse.wait_event(fences[0])
+    sources = [rows for _, rows in (*bound._full, *bound._draft)] + [rows for rows, _ in bound._state]
+    reuse.ops.extend(rows.zero_ for rows in sources)
+    reuse.record_event().synchronize()
+    writer.finish_step()
+    assert writer.close()
+    assert d2h.waits == list(fences)
+    assert store.data == expected
+    stats = writer.snapshot()
+    assert stats["gather_kernel_submissions"] == 1
+    assert stats["d2h_copy_submissions"] == 2
+    assert stats["capture_failures"] == 1
+    assert stats["slots_used"] == 0
+
+
+def test_bad_batch_descriptor_iterator_never_launches_gather(writer_factory, monkeypatch):
+    writer, layout, store = writer_factory()
+    layout.validate_full_pages = lambda pages: pages
+    layout.validate_state_sources = lambda slot, pages, count: (slot, pages)
+    writer._gather_tiles = object()
+
+    def checkpoints():
+        yield _req(), dict(end=4, state=WriteCheckpoint(2, (3,)), page_indices=(1,))
+        raise ValueError("description failed")
+
+    def unexpected_launch(*args):
+        pytest.fail("an exception would hide the source fence")
+
+    monkeypatch.setattr(writer, "_launch_gather", unexpected_launch)
+    writer.begin_step()
+    with pytest.raises(ValueError, match="description failed"):
+        writer.checkpoint_batch(checkpoints())
+    writer.finish_step()
+    assert writer.close()
+    assert writer.snapshot()["slots_used"] == 0
+    assert not store.puts
+
+
+@pytest.mark.parametrize("phase", ["source", "host", "wait"])
+def test_batch_missing_fence_keeps_reserved_slots_and_store_owner(monkeypatch, phase):
+    from flexkv.integration.sglang import decode_l3_writer
+
+    layout, store = _Layout(), _Store()
+    layout.draft_tail_pages = 1
+    layout.validate_full_pages = lambda pages: pages
+    layout.validate_state_sources = lambda slot, pages, count: (slot, pages)
+    writer = DecodeL3Writer(layout, store, WriteSettings(), device="cpu")
+    capture, d2h = _mock_staging(writer, monkeypatch)
+    writer._gather_tiles = object()
+    submissions = []
+
+    def launch(*args):
+        submissions.append(args)
+        if phase == "source":
+            raise RuntimeError("submission status unknown")
+
+    def fail_record():
+        raise RuntimeError("no fence")
+
+    monkeypatch.setattr(writer, "_launch_gather", launch)
+    if phase == "wait":
+        def wait_event(event):
+            raise RuntimeError("could not establish the source wait")
+
+        monkeypatch.setattr(d2h, "wait_event", wait_event)
+        monkeypatch.setattr(capture, "record_event", lambda: SimpleNamespace(synchronize=fail_record))
+    else:
+        monkeypatch.setattr(capture if phase == "source" else d2h, "record_event", fail_record)
+    try:
+        writer.begin_step()
+        checkpoints = [(_req(first=i), dict(
+            end=4, state=WriteCheckpoint(2, (3,)), page_indices=(i,),
+        )) for i in (1, 2)]
+        if phase == "source":
+            with pytest.raises(WriteFenceError, match="source capture could not be fenced"):
+                writer.checkpoint_batch(checkpoints)
+        else:
+            assert len(writer.checkpoint_batch(checkpoints)) == 1
+        writer.finish_step()
+        assert not writer.close()
+        assert len(submissions) == 1
+        assert writer in decode_l3_writer._unsafe_writers
+        assert writer.snapshot()["slots_used"] == 2
+        assert writer.bound is layout and writer._gpu_full is not None and writer._gpu_state is not None
+        assert store.arena is not None and not store.puts
+    finally:
+        # No device operations or native Store pointers exist in this fixture.
+        writer.close()
+        decode_l3_writer._unsafe_writers.discard(writer)
