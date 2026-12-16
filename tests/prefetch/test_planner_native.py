@@ -31,6 +31,7 @@ def env(request):
     cache = GlobalCacheEngine.__new__(GlobalCacheEngine)
     cache.cache_engines = {DeviceType.CPU: cpu}
     cache.cpu_cache_engine = cpu
+    cache._metrics_collector = None
     cache._cache_tree_lock = threading.RLock()
     cache.remote_cache_engine = NS(_build_pool_key=lambda h, kind: h)
     submitted = []
@@ -208,6 +209,21 @@ def test_shorter_retry_reuses_remote_observation_and_hash_chain(env):
     assert blocks == 4
     assert np.shares_memory(sequence.block_hashes, first_sequence.block_hashes)
     exists.assert_called_once()
+
+
+@pytest.mark.parametrize("first_status,first_blocks", [(None, 0), ([1, -1] + [1] * 8, 1)])
+def test_metadata_fault_is_not_cached_as_remote_miss(env, first_status, first_blocks):
+    from flexkv.common.block import PreparedPrefix
+
+    prepared = PreparedPrefix(env.tokens, 4)
+    replies = iter((first_status, [1] * 10))
+    env.planner._query_client = NS(batch_exists_bounded=lambda keys, **kw: next(replies))
+
+    first = env.planner.begin(env.tokens, None, 0, PrefetchOptions(), prepared_prefix=prepared)
+    assert first.future.result(timeout=2)[1] == first_blocks
+    assert prepared.remote_observation(PoolId.FULL_KV) is None
+    second = env.planner.begin(env.tokens, None, 0, PrefetchOptions(), prepared_prefix=prepared)
+    assert second.future.result(timeout=2)[1] == 10
 
 
 def test_remote_observation_does_not_cover_evicted_resume_boundary(env):

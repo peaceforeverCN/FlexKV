@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -188,6 +188,52 @@ class LaunchPPStageLoadRequest:
     layerwise_transfer: bool = False
     counter_id: int = 0
     mamba_draft_gpu_blocks: Optional[np.ndarray] = None
+    rid: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class LaunchPPStageLoadResponse:
+    dp_client_id: int
+    parent_task_id: int
+    pp_rank: int
+    rid: Optional[str]
+    task_id: int = -1
+    error_msg: Optional[str] = None
+    not_submitted: bool = False
+
+
+def launch_pp_stage_load_reply(
+    engine, request: LaunchPPStageLoadRequest,
+) -> Union["Response", LaunchPPStageLoadResponse]:
+    from flexkv.common.request import PPStageLoadNotSubmitted
+
+    rid = getattr(request, "rid", None)
+    task_id = -1
+    error = None
+    not_submitted = False
+    try:
+        pages = getattr(request, "mamba_draft_gpu_blocks", None)
+        task_id = engine.launch_pp_stage_load(
+            parent_task_id=request.task_id,
+            pp_rank=request.pp_rank,
+            slot_mapping=request.slot_mapping,
+            mamba_slot_mapping=request.mamba_slot_mapping,
+            layerwise_transfer=request.layerwise_transfer,
+            counter_id=request.counter_id,
+            **({"mamba_draft_gpu_blocks": pages} if pages is not None else {}),
+        )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        not_submitted = (
+            isinstance(exc, PPStageLoadNotSubmitted)
+            and exc.parent_task_id == request.task_id and exc.pp_rank == request.pp_rank
+        )
+    if rid is None:
+        return Response(dp_client_id=request.dp_client_id, task_id=task_id, error_msg=error)
+    return LaunchPPStageLoadResponse(
+        request.dp_client_id, request.task_id, request.pp_rank,
+        rid, task_id, error, not_submitted,
+    )
 
 
 @dataclass
@@ -197,6 +243,7 @@ class WaitPPStageLoadRequest:
     wait_timeout: float = 30.0
     completely: bool = True
     reply_addr: str = ""
+    request_id: Optional[int] = None
 
 
 @dataclass
@@ -236,6 +283,7 @@ class Response:
     status: Optional[Dict[int, KVResponseStatus]] = None
     is_ready: bool = False
     error_msg: Optional[str] = None
+    request_id: Optional[int] = None
 
     @property
     def success(self) -> bool:

@@ -133,8 +133,7 @@ def test_master_view_key_follows_sdk_cluster_id(etcd, monkeypatch, env, key):
     assert calls == [("http://h:2379", key)]
 
 
-def test_config_cluster_id_is_ignored(tmp_path, monkeypatch):
-    # The SDK never reads cluster_id from the JSON config, so neither do we.
+def test_config_cluster_id_agrees_with_sdk_env(tmp_path, monkeypatch):
     cfg = tmp_path / "mooncake.json"
     cfg.write_text(
         '{"master_addr": "etcd://h:2379", "cluster_id": "foo", "metadata_server": "P2PHANDSHAKE",'
@@ -144,8 +143,14 @@ def test_config_cluster_id_is_ignored(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("FLEXKV_MOONCAKE_STORE_CONFIG_PATH", str(cfg))
     config = MooncakeStoreConfig.from_file(object())
-    assert not hasattr(config, "cluster_id")
-    assert MooncakeStoreClient._cluster_id() == "mooncake_cluster"
+    assert config.cluster_id == "foo"
+    assert MooncakeStoreClient._apply_cluster_id(config.cluster_id) == "foo"
+    assert MooncakeStoreClient._cluster_id() == "foo"
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "foo/")
+    assert MooncakeStoreClient._apply_cluster_id(config.cluster_id) == "foo"
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "bar")
+    with pytest.raises(ValueError, match="conflicts"):
+        MooncakeStoreClient._apply_cluster_id(config.cluster_id)
 
 
 def test_check_server_waits_for_election_and_follows_leader_change(etcd, monkeypatch):

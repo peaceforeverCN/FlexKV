@@ -20,7 +20,7 @@ from flexkv.external.mooncake_store_keys import PoolKind
 from flexkv.storage.allocator import HugePageTensorHandle, materialize_worker_tensor
 from flexkv.transfer.backends import MooncakeStoreBackend, StorageBackend
 from flexkv.transfer.geometry import ChunkStrides, EdgeGeometry, HostSide
-from flexkv.transfer.worker_op import WorkerTransferOp, WorkerTransferResult
+from flexkv.transfer.worker_op import DEFERRED_COMPLETION, WorkerTransferOp, WorkerTransferResult
 from flexkv.transfer.workers.runtime import TransferWorkerBase
 
 
@@ -80,6 +80,7 @@ class CPURemoteTransferWorker(TransferWorkerBase):
     def _iter_transfer_items(self, batch_ops):
         backend = self._backend
         merge_kv = (isinstance(backend, MooncakeStoreBackend)
+                    and not backend.concurrent_read_batches
                     and backend.pool_kind == PoolKind.KV)
         return iter_mooncake_transfer_items(batch_ops, merge_kv=merge_kv)
 
@@ -244,7 +245,56 @@ class CPURemoteTransferWorker(TransferWorkerBase):
             ),
         )
 
-    def launch_transfer(
-        self, transfer_op: WorkerTransferOp
-    ) -> Union[bool, WorkerTransferResult]:
-        return self._run_backend(transfer_op)
+    def has_deferred_completions(self) -> bool:
+        return bool(getattr(self, "_pending_reads", None))
+
+    def poll_deferred_completions(self) -> None:
+        self._report_reads(drain=False)
+
+    def drain_deferred_completions(self) -> None:
+        self._report_reads(drain=True)
+
+    def _report_reads(self, *, drain):
+        pending = getattr(self, "_pending_reads", None)
+        if not pending:
+            return
+        for future, (op, started_ns, started_s) in tuple(pending.items()):
+            if not drain and not future.done():
+                continue
+            try:
+                results, elapsed = self._backend.finish_read(future)
+                moved = sum(results) * self._backend.block_size_bytes
+                op.native_bw_bps = moved / elapsed if elapsed > 0 and all(results) else 0.0
+                self._log_transfer_performance(op, moved, started_s, time.time())
+            except Exception:
+                flexkv_logger.exception("Mooncake read failed for op %s", op.transfer_op_id)
+                results = (False,) * op.valid_block_num
+            pending.pop(future)
+            self._emit_transfer_result(
+                op, WorkerTransferResult(
+                    op.transfer_op_id, results,
+                    native_bw_bps=op.native_bw_bps if results and all(results) else 0.0,
+                ), started_ns,
+            )
+
+    def launch_transfer(self, transfer_op: WorkerTransferOp):
+        backend = self._backend
+        if not (isinstance(backend, MooncakeStoreBackend) and backend.concurrent_read_batches
+                and transfer_op.transfer_type == TransferType.REMOTE2H):
+            return self._run_backend(transfer_op)
+        self.poll_deferred_completions()
+        started_ns, started_s = time.perf_counter_ns(), time.time()
+        try:
+            src, dst = self.get_transfer_block_ids(transfer_op, pinned=False)
+            future = backend.submit_read(transfer_op, src, dst)
+        except Exception:
+            flexkv_logger.exception("Cannot admit Mooncake read for op %s", transfer_op.transfer_op_id)
+            future = None
+        if future is None:
+            return WorkerTransferResult(
+                transfer_op.transfer_op_id, (False,) * transfer_op.valid_block_num,
+            )
+        if not hasattr(self, "_pending_reads"):
+            self._pending_reads = {}
+        self._pending_reads[future] = transfer_op, started_ns, started_s
+        return DEFERRED_COMPLETION

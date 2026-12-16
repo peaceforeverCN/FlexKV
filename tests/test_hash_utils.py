@@ -157,3 +157,208 @@ def test_native_hash_reuses_readonly_buffer_without_mutation_or_warning(monkeypa
     assert seen == ["update", "gen_hashes"]
     assert not tokens.flags.writeable
     np.testing.assert_array_equal(tokens, expected_tokens)
+
+
+def test_hash128_matches_reference_chain_and_continuation():
+    from flexkv.common.block import SequenceMeta
+    from flexkv.common.hash_utils import gen_hashes128
+
+    # Independent XXH3 vectors for the packed-u32 and tagged-int64 encodings.
+    tokens = np.array([1, 2, 3, 4, -5, 6, 7, 8, 1 << 32, 9], dtype=np.int64)
+    sequence = SequenceMeta(tokens, 3, ["tenant", "weights"], hash_bits=128)
+    assert sequence.namespace_id == 0xcd56ae24cb04e4986ef4cded5ff8530a
+    assert [sequence.get_hash(i) for i in range(sequence.num_blocks)] == [
+        0x57ecabee0c64f4058d366f267996dd49,
+        0x094b583d7247235aa02866cd5d47de25,
+        0x4a5153cdb815b9e51249a9d55cdf1ad8,
+    ]
+    assert sequence.block_hashes.dtype == np.uint64
+    assert sequence.block_hashes.shape == (3, 2)
+    assert sequence.block_hashes_i64().data_ptr() == sequence.block_hashes.ctypes.data
+    np.testing.assert_array_equal(
+        gen_hashes128(tokens[3:], 3, sequence.get_hash(0)), sequence.block_hashes[1:])
+    assert not np.array_equal(
+        gen_hashes128(tokens[3:], 3, sequence.get_hash(0) ^ (1 << 64)), sequence.block_hashes[1:])
+    assert gen_hashes128(tokens[:2], 3).shape == (0, 2)
+    with pytest.raises(ValueError, match="NUL-free"):
+        SequenceMeta(tokens, 3, ["tenant\x00weights"], hash_bits=128)
+
+
+def test_wide_local_radix_keeps_same_low_different_high_keys_separate():
+    from flexkv.cache.radixtree import RadixTreeIndex
+    from flexkv.common.block import SequenceMeta
+
+    tokens = np.arange(2 * TPB, dtype=np.int64)
+    a, b, c = (SequenceMeta(tokens, TPB, hash_bits=128) for _ in range(3))
+    high_bit = np.uint64(1 << 63)
+    b.block_hashes[1, 1] ^= high_bit
+    c.block_hashes[:, 1] ^= high_bit
+    for peer in (b, c):
+        np.testing.assert_array_equal(a.block_hashes[:, 0], peer.block_hashes[:, 0])
+
+    tree = RadixTreeIndex(TPB, hash_bits=128)
+    legacy = SequenceMeta(tokens, TPB)
+    with pytest.raises(ValueError, match="expected 128"):
+        tree.match_prefix(legacy)
+    with pytest.raises(ValueError, match="expected 128"):
+        tree.insert(legacy, np.array([90, 91], dtype=np.int64))
+
+    def match(seq):
+        return tree.match_prefix(seq, False).physical_blocks.tolist()
+
+    def insert(seq, *slots):
+        assert tree.insert(seq, np.array(slots, dtype=np.int64)) is not None
+
+    insert(a, 10, 11)
+    assert match(b) == [10]
+    assert match(c) == []
+    insert(b, 21)
+    insert(c, 30, 31)
+    assert match(a) == [10, 11]
+    assert match(b) == [10, 21]
+    assert match(c) == [30, 31]
+
+    # A later matching child cannot skip a high-only mismatch in its parent.
+    longer = SequenceMeta(np.arange(3 * TPB, dtype=np.int64), TPB, hash_bits=128)
+    longer.block_hashes[:2] = c.block_hashes
+    insert(longer, 40)
+    query = SequenceMeta(longer.token_ids, TPB, hash_bits=128)
+    query.block_hashes[:] = longer.block_hashes
+    query.block_hashes[1, 1] ^= high_bit
+    assert match(query) == [30]
+    assert match(longer) == [30, 31, 40]
+    # The index must also not retain an alias to a writable source key array.
+    longer.block_hashes[-1, 1] ^= high_bit
+    assert match(longer) == [30, 31]
+    longer.block_hashes[-1, 1] ^= high_bit
+    assert match(longer) == [30, 31, 40]
+
+    slots, words = tree.evict(6)
+    assert words.shape == (6, 2) and words.dtype == np.uint64
+    assert {slot: tuple(row) for slot, row in zip(slots, words)} == {
+        10: tuple(a.block_hashes[0]), 11: tuple(a.block_hashes[1]),
+        21: tuple(b.block_hashes[1]), 30: tuple(c.block_hashes[0]),
+        31: tuple(c.block_hashes[1]), 40: tuple(longer.block_hashes[2]),
+    }
+    assert match(a) == []
+    tree.reset()
+    assert tree.evict(0)[1].shape == (0, 2)
+
+
+def test_explicit_wide_prepared_prefix_rejects_legacy_put_and_native_extension(monkeypatch):
+    from flexkv import c_ext
+    from flexkv.common.block import prepare_put_requests
+    from flexkv.common.hash_utils import XXH3_128_PROTOCOL, gen_hashes128
+
+    tokens = np.arange(4 * TPB, dtype=np.int64)
+    scope = ("tenant",)
+    wide = PreparedPrefix(tokens, TPB, scope, hash_bits=128)
+    state = wide.__getstate__()
+    assert state[-1] == XXH3_128_PROTOCOL
+    assert len(PreparedPrefix(tokens, TPB, scope).__getstate__()) == 5
+    # This trusted, in-process round trip exercises the worker's existing format.
+    payload = pickle.dumps(wide)
+    restored = pickle.loads(payload)
+    assert restored.transport_id == wide.transport_id
+    assert restored.hash_bits == 128
+    np.testing.assert_array_equal(restored.sequence().block_hashes, wide.sequence().block_hashes)
+    assert not np.shares_memory(restored.sequence().block_hashes, wide.sequence().block_hashes)
+    prefix = restored.match(tokens[:2 * TPB], TPB, scope, hash_bits=128)
+    np.testing.assert_array_equal(prefix.block_hashes, wide.sequence().block_hashes[:2])
+    with pytest.raises(ValueError, match="protocol"):
+        prepare_put_requests([dict(token_ids=tokens, namespace=scope, prepared_prefix=restored)], TPB)
+    with pytest.raises(ValueError, match="transport state"):
+        object.__new__(PreparedPrefix).__setstate__(state[:-1])
+    with pytest.raises(ValueError, match="transport protocol"):
+        object.__new__(PreparedPrefix).__setstate__((*state[:-1], "future-v9"))
+    monkeypatch.delattr(c_ext, "HASH128_ABI")
+    with pytest.raises(RuntimeError, match="matching FlexKV native extension"):
+        pickle.loads(payload)
+    with pytest.raises(RuntimeError, match="matching FlexKV native extension"):
+        gen_hashes128(tokens, TPB)
+    assert gen_hashes(tokens, TPB).shape == (4,)
+
+
+def test_wide_hashes_cannot_enter_legacy_hash_or_radix_calls():
+    import torch
+    from flexkv import c_ext
+    from flexkv.cache.radixtree import RadixTreeIndex
+    from flexkv.common.block import SequenceMeta
+    from flexkv.common.hash_utils import get_hash_size
+
+    tokens = np.arange(2 * TPB, dtype=np.int64)
+    wide = SequenceMeta(tokens, TPB, hash_bits=128)
+    wide_i64 = wide.block_hashes_i64()
+    assert get_hash_size() == 8
+    legacy = SequenceMeta(tokens, TPB)
+    assert legacy.block_hashes.shape == (2,) and legacy.block_hashes.itemsize == 8
+    assert RadixTreeIndex(TPB).evict(0)[1].dtype == np.int64
+    with pytest.raises(ValueError, match="expected 64"):
+        RadixTreeIndex(TPB).match_prefix(wide)
+    with pytest.raises(ValueError, match="legacy 64"):
+        c_ext.gen_hashes_numpy(Hasher().hasher, tokens, TPB, wide.block_hashes)
+    with pytest.raises(RuntimeError, match="legacy 64"):
+        c_ext.gen_hashes(Hasher().hasher, torch.from_numpy(tokens), TPB, wide_i64)
+
+    tree = c_ext.CRadixTreeIndex(TPB)
+    slots = torch.tensor([3, 4], dtype=torch.int64)
+    assert tree.insert(slots, legacy.block_hashes_i64(), 2, -1) is not None
+    with pytest.raises(RuntimeError, match="legacy 64"):
+        tree.match_prefix(wide_i64, 2, False)
+    with pytest.raises(RuntimeError, match="legacy 64"):
+        tree.insert(slots, wide_i64, 2, -1)
+    evicted = torch.empty(0, dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="legacy 64"):
+        tree.evict(evicted, wide_i64, 2)
+    assert tree.match_prefix(legacy.block_hashes_i64(), 2, False).physical_blocks.tolist() == [3, 4]
+
+
+def test_redis_radix_refuses_wide_hashes_before_redis_io():
+    import torch
+    from flexkv import c_ext
+    from flexkv.common.block import SequenceMeta
+
+    if not hasattr(c_ext, "DistributedRadixTree"):
+        pytest.skip("optional Redis radix extension was not built")
+    tokens = np.arange(TPB, dtype=np.int64)
+    wide = SequenceMeta(tokens, TPB, hash_bits=128).block_hashes_i64()
+    legacy = SequenceMeta(tokens, TPB).block_hashes_i64()
+    local = c_ext.LocalRadixTree(TPB, max_num_blocks=8, swap_block_threshold=0)
+    remote = c_ext.DistributedRadixTree(TPB, 8, 1)
+    slots = torch.tensor([3], dtype=torch.int64)
+    try:
+        for tree in (local, remote):
+            with pytest.raises(RuntimeError, match="legacy 64"):
+                tree.match_prefix(wide, 1, False)
+        with pytest.raises(RuntimeError, match="legacy 64"):
+            local.insert(slots, wide, 1, -1)
+        assert local.insert(slots, legacy, 1, -1) is not None
+        assert local.match_prefix(legacy, 1, False).physical_blocks.tolist() == [3]
+    finally:
+        local.reset()
+
+
+def test_radixshmem_refuses_wide_hashes_without_opening_a_region(monkeypatch):
+    import sys
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+
+    from flexkv.common.block import SequenceMeta
+
+    module = sys.modules.get('flexkv.cache.radix_shmem_engine')
+    if module is None:
+        fake = SimpleNamespace(COMPONENT_MASK_FULL=1, COMPONENT_MASK_SWA=2,
+                               ComponentType=SimpleNamespace(FULL=1, SWA=2))
+        monkeypatch.setitem(sys.modules, 'radixshmem', fake)
+        path = Path(__file__).resolve().parents[1] / 'flexkv/cache/radix_shmem_engine.py'
+        spec = spec_from_file_location('_radixshmem_hash_abi_test', path)
+        module = module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+    wide = SequenceMeta(np.arange(TPB, dtype=np.int64), TPB, hash_bits=128)
+    engine = object.__new__(module.CacheEngineRadixShmem)
+    engine.peer_enabled = True
+    for operation in (engine.match, engine.prefetch,
+                      lambda seq: engine.insert(seq, np.array([1]), 1)):
+        with pytest.raises(ValueError, match='legacy 64'):
+            operation(wide)

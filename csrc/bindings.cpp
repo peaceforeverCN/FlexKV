@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -531,7 +532,9 @@ PYBIND11_MODULE(c_ext, m) {
               "gen_hashes_numpy: token_ids and block_hashes must be C-contiguous");
         py::buffer_info tok = token_ids.request();
         py::buffer_info bh = block_hashes.request(true);
-        if (bh.size * static_cast<py::ssize_t>(tokens_per_block) > tok.size)
+        if (tok.ndim != 1 || bh.ndim != 1)
+          throw py::value_error("gen_hashes_numpy: legacy 64-bit ABI requires 1-D buffers");
+        if (bh.size > tok.size / tokens_per_block)
           throw py::value_error(
               "gen_hashes_numpy: block_hashes has " + std::to_string(bh.size) +
               " blocks of " + std::to_string(tokens_per_block) +
@@ -556,6 +559,42 @@ PYBIND11_MODULE(c_ext, m) {
       "Generate block hashes directly from numpy buffers", py::arg("hasher"),
       py::arg("token_ids"), py::arg("tokens_per_block"),
       py::arg("block_hashes"), py::arg("release_gil") = false);
+
+  // Explicit opt-in wire/array contract; the legacy entry points stay 8-byte.
+  m.attr("HASH128_ABI") = 1;
+  m.def("digest_hash128", [](py::bytes bytes) {
+    char *data = nullptr;
+    Py_ssize_t size = 0;
+    if (PyBytes_AsStringAndSize(bytes.ptr(), &data, &size) != 0) {
+      throw py::error_already_set();
+    }
+    const auto digest = flexkv::digest_hash128(data, size);
+    return py::make_tuple(digest.lo, digest.hi);
+  });
+  m.def("gen_hashes128_numpy",
+        [](const py::array_t<int64_t, py::array::c_style> &tokens, int page_size,
+           std::optional<std::pair<uint64_t, uint64_t>> seed) {
+          if (tokens.ndim() != 1 || page_size <= 0) {
+            throw py::value_error("expected 1-D tokens and a positive page size");
+          }
+          const auto *data = tokens.data();
+          if (reinterpret_cast<uintptr_t>(data) % alignof(int64_t) != 0) {
+            throw py::value_error("token buffer is not aligned");
+          }
+          const auto blocks = tokens.size() / page_size;
+          py::array_t<uint64_t> result({blocks, py::ssize_t{2}});
+          auto *out = result.mutable_data();
+          const auto anchor = seed ? flexkv::Hash128{seed->first, seed->second}
+                                   : flexkv::Hash128{};
+          if (tokens.size() >= 4096 && !tokens.writeable()) {
+            py::gil_scoped_release release;
+            flexkv::gen_hashes128(data, blocks, page_size, seed ? &anchor : nullptr, out);
+          } else {
+            flexkv::gen_hashes128(data, blocks, page_size, seed ? &anchor : nullptr, out);
+          }
+          return result;
+        }, py::arg("token_ids").noconvert(), py::arg("tokens_per_block"),
+        py::arg("anchor") = py::none());
 
   py::class_<flexkv::SSDIOCTX>(m, "SSDIOCTX")
       .def(

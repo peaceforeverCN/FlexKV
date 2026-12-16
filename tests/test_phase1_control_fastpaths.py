@@ -114,6 +114,7 @@ def test_get_count_only_zero_has_no_task_graph():
 @pytest.mark.parametrize("empty", [False, True])
 def test_connector_compact_binds_slots_even_zero_full_transfer(empty):
     connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.model_config = NS(pp_size=1, nnodes=1)
     connector._sync_ctx = NS(is_cross_node_pp=False)
     connector._trim_swa_slot_mapping = lambda value: value
     batch = NS(
@@ -517,7 +518,7 @@ def test_store_real_page_validation_rejects_bad_layout(bad):
     connector.page_size = 4
     values = dict(alignment=[1, 2, 3, 4], gap=[0, 1, 2, 8],
                   duplicate=[0, 1, 2, 3, 0, 1, 2, 3], negative=[-4, -3, -2, -1])[bad]
-    batch = NS(prepared=[(torch.tensor(values, dtype=torch.int64), None, len(values))])
+    batch = NS(positions=[0], prepared=[(torch.tensor(values, dtype=torch.int64), None, len(values))])
     with pytest.raises(ValueError, match="GPU page"):
         connector._validate_store_snapshots(batch)
 

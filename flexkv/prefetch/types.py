@@ -5,6 +5,24 @@ import math
 from typing import Dict, Optional, Tuple
 
 
+def legacy_prefetch_key_contract() -> dict:
+    """The production prefetch boundary, not a native ABI or worker capability."""
+    from flexkv.common.hash_utils import HASH_BITS_LEGACY, XXH64_PROTOCOL
+
+    return dict(schema_version=1, key_protocol=XXH64_PROTOCOL,
+                key_width_bytes=HASH_BITS_LEGACY // 8, lane_order="single-u64",
+                wide_prefetch_supported=False)
+
+
+def validate_prefetch_key_contract(contract) -> dict:
+    expected = legacy_prefetch_key_contract()
+    if (type(contract) is not dict or contract.keys() != expected.keys()
+            or any(type(contract[k]) is not type(v) or contract[k] != v
+                   for k, v in expected.items())):
+        raise RuntimeError("unsupported or malformed prefetch key contract")
+    return contract
+
+
 class PrefetchCapacityExhausted(RuntimeError):
     """Expected admission stop when existing prefixes exhaust the pin budget."""
 
@@ -21,6 +39,29 @@ class PrefetchSessionCapacityExhausted(RuntimeError):
 
 class PrefetchAdmissionClosed(RuntimeError):
     """No session was created because the coordinator stopped accepting."""
+
+
+MAX_PREFETCH_CAP_TARGETS = 1024
+
+
+def validate_prefetch_cap_targets(cap_targets, handles):
+    """Validate the optional progress field before any session is changed."""
+    if not isinstance(cap_targets, (tuple, list)) or len(cap_targets) > MAX_PREFETCH_CAP_TARGETS:
+        raise ValueError("invalid prefetch cap batch")
+    allowed = frozenset(handles)
+    seen = set()
+    validated = []
+    for record in cap_targets:
+        if not isinstance(record, (tuple, list)) or len(record) != 2:
+            raise ValueError("invalid prefetch cap record")
+        handle, end = record
+        if (not isinstance(handle, PrefetchHandle) or type(handle.epoch) is not str
+                or type(handle.session_id) is not int or handle.session_id < 0
+                or type(end) is not int or end < 0 or handle not in allowed or handle in seen):
+            raise ValueError("invalid or out-of-batch prefetch cap target")
+        seen.add(handle)
+        validated.append((handle, end))
+    return tuple(validated)
 
 
 @dataclass(frozen=True)
@@ -120,6 +161,18 @@ class PrefetchSnapshot:
     planned_start_token: int = 0
     read_complete: bool = False
     storage_metrics: Optional[Dict[str, float]] = None
+    read_claimed: Optional[bool] = None
+    applied_target_cap: Optional[int] = None
+
+    @classmethod
+    def expired(cls, handle: PrefetchHandle) -> "PrefetchSnapshot":
+        """Tombstone for an unknown lease; never acknowledges an applied cap."""
+        return cls(
+            handle=handle, version=0, state="expired", terminal=True,
+            outcome="expired", stop_reason=None, planned_end_token=None,
+            reusable_prefix_end_token=0, l3_loaded_spans=(), inflight_chunks=0,
+            inflight_bytes=0, submitted_chunks=0, sealed_submit_seq=None, lease_valid=False,
+        )
 
     @property
     def loaded_tokens(self) -> int:
@@ -136,3 +189,5 @@ class PrefetchCapabilities:
     admission_observation: bool = False
     storage_metrics_observation: bool = False
     partial_mamba_checkpoints: bool = False
+    recs_target_cap: bool = False
+    recs_owner_samples: bool = False

@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import time
 import weakref
 from dataclasses import dataclass
-from typing import Optional, List
+from typing import Callable, List, Optional
 
 import numpy as np
 import torch
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.storage.allocator import (
+    DEFAULT_HUGE_PAGE_SIZE,
     alloc_hugepage_tensor,
     free_hugepage_tensor,
 )
@@ -246,3 +248,164 @@ def allocate_host_buffer(
         f"{hugepage_buf.numel() * hugepage_buf.element_size() / (1024 ** 3):.3f} GB"
     )
     return HostBufferHandle.hugepage(hugepage_buf)
+
+
+@dataclass(frozen=True)
+class DecodeL3HostPolicy:
+    page_bytes: int = 0
+    require_hugepage: bool = False
+
+    @classmethod
+    def from_env(cls) -> DecodeL3HostPolicy:
+        use = os.getenv("FLEXKV_DECODE_L3_USE_HUGEPAGE_HOST_BUFFER", "0")
+        require = os.getenv("FLEXKV_DECODE_L3_REQUIRE_HUGEPAGE_HOST_BUFFER", "0")
+        if use not in ("0", "1") or require not in ("0", "1"):
+            raise ValueError("Decode L3 HugePage switches must be 0 or 1")
+        if use == "0":
+            if require == "1":
+                raise ValueError("Decode L3 HugePage require mode needs HugePage enabled")
+            return cls()
+        page_bytes = int(os.getenv("FLEXKV_HUGEPAGE_SIZE_BYTES", str(DEFAULT_HUGE_PAGE_SIZE)))
+        if page_bytes <= os.sysconf("SC_PAGE_SIZE") or page_bytes & (page_bytes - 1):
+            raise ValueError("FLEXKV_HUGEPAGE_SIZE_BYTES must be a power of two larger than the base page")
+        return cls(page_bytes, require == "1")
+
+
+class DecodeL3HostRetainedError(RuntimeError):
+    def __init__(self, label, nbytes, mapped_bytes):
+        super().__init__(f"Decode L3 {label}: native ownership not cleared; retaining {mapped_bytes} bytes until exit")
+        self.nbytes = nbytes
+        self.mapped_bytes = mapped_bytes
+
+
+_retained_decode_arenas = []
+_CUDA_HOST_MEMORY_NOT_REGISTERED = 713
+
+
+@dataclass
+class DecodeL3HostBuffer:
+    """Own the logical tensor, its mmap root and both native registrations."""
+
+    tensor: torch.Tensor
+    store: object
+    device: torch.device
+    label: str
+    backing: torch.Tensor | None = None
+    page_bytes: int = 0
+    _cuda_unregister: Callable[[ctypes.c_void_p], int] | None = None
+    _cuda_registered: bool = False
+    _store_attempted: bool = False
+
+    @property
+    def nbytes(self):
+        return self.tensor.nbytes
+
+    @property
+    def mapped_bytes(self):
+        return self.backing.nbytes if self.backing is not None else self.nbytes
+
+    def _pin(self):
+        # Use the same runtime as the GLM5.3 copy path. Register the whole arena:
+        # an existing 2D copy can span multiple pages and must not cross CUDA
+        # registration boundaries.
+        from flexkv.integration.sglang.comm import _load_cudart
+
+        cudart = _load_cudart()
+        register, unregister = cudart.cudaHostRegister, cudart.cudaHostUnregister
+        with torch.cuda.device(self.device):
+            ptr = ctypes.c_void_p(self.backing.data_ptr())
+            self._cuda_unregister = unregister
+            rc = register(ptr, ctypes.c_size_t(self.mapped_bytes), ctypes.c_uint(CUDA_HOST_REGISTER_PORTABLE))
+            if rc != 0:
+                raise RuntimeError(f"cudaHostRegister failed with CUDA error {rc}")
+            self._cuda_registered = True
+            if not self.tensor.is_pinned() or not self.tensor.view(-1)[-1:].is_pinned():
+                raise RuntimeError("Torch does not see the registered HugePage arena as pinned")
+
+    def release(self):
+        """Call only after all GET/PUT calls and CUDA fences have drained."""
+        try:
+            if self._store_attempted:
+                if self.store.unregister_buffer(self.tensor) is False:
+                    raise RuntimeError("Mooncake arena unregister failed")
+                self._store_attempted = False
+            if self._cuda_unregister is not None:
+                with torch.cuda.device(self.device):
+                    rc = self._cuda_unregister(ctypes.c_void_p(self.backing.data_ptr()))
+                # A failed register may already have taken effect. Only a
+                # successful unregister or definite absence clears ownership.
+                if rc != 0 and (self._cuda_registered or rc != _CUDA_HOST_MEMORY_NOT_REGISTERED):
+                    raise RuntimeError(f"cudaHostUnregister failed with CUDA error {rc}")
+                self._cuda_unregister = None
+            if self.backing is not None:
+                free_hugepage_tensor(self.backing)
+                self.backing = None
+        except BaseException as exc:
+            _retained_decode_arenas.append(self)
+            raise DecodeL3HostRetainedError(self.label, self.nbytes, self.mapped_bytes) from exc
+
+    @classmethod
+    def open(cls, shape, *, store, device, policy: DecodeL3HostPolicy, label, cancelled=None):
+        def check_cancelled():
+            if cancelled is not None and cancelled():
+                raise TimeoutError(f"Decode L3 {label}: arena allocation was abandoned")
+
+        check_cancelled()
+        nbytes = math.prod(shape)
+        page = policy.page_bytes
+        if page:
+            buf = None
+            backing = None
+            try:
+                mapped_bytes = ((nbytes + page - 1) // page) * page
+                backing = alloc_hugepage_tensor(
+                    mapped_bytes, torch.uint8, page_size_bytes=page, unmap_at_exit=False,
+                )
+                buf = cls(backing[:nbytes].view(shape), store, device, label, backing, page)
+                check_cancelled()
+                if device.type == "cuda":
+                    buf._pin()
+                check_cancelled()
+                buf._register()
+            except BaseException as exc:
+                if buf is not None:
+                    buf.release()
+                elif backing is not None:
+                    free_hugepage_tensor(backing)
+                if policy.require_hugepage or not isinstance(exc, Exception):
+                    raise
+                check_cancelled()  # No ordinary-pinned replacement after startup expired.
+                flexkv_logger.warning(f"[decode_l3] {label}: HugePage fallback ({exc})")
+            else:
+                buf._log_ready()
+                return buf
+
+        check_cancelled()
+        tensor = torch.empty(shape, dtype=torch.uint8, pin_memory=device.type == "cuda")
+        buf = cls(tensor, store, device, label)
+        try:
+            check_cancelled()
+            buf._register()
+        except BaseException:
+            buf.release()
+            raise
+        buf._log_ready()
+        return buf
+
+    def _register(self):
+        self._store_attempted = True
+        if self.backing is not None:
+            result = self.store.register_buffer(self.tensor, backing=self.backing)
+        else:
+            result = self.store.register_buffer(self.tensor)
+        if result is False:
+            raise RuntimeError("Mooncake arena registration failed")
+
+    def _log_ready(self):
+        backing = f"hugetlb/{self.page_bytes}" if self.page_bytes else (
+            "ordinary-pinned" if self.device.type == "cuda" else "ordinary"
+        )
+        flexkv_logger.info(
+            f"[decode_l3] {self.label}: backing={backing}, logical_bytes={self.nbytes}, "
+            f"registered_bytes={self.mapped_bytes}"
+        )

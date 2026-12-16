@@ -18,6 +18,10 @@ namespace flexkv {
 
 class CRadixTreeIndex;
 
+// Both native local and Redis-backed radix indices retain the legacy ABI.
+const int64_t *checked_legacy_radix_hashes(const torch::Tensor &hashes,
+                                         int num_blocks);
+
 class CRadixNode {
 private:
   bool on_leaf;

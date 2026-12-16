@@ -19,6 +19,7 @@ import subprocess
 import textwrap
 import numpy as np
 
+from flexkv.common.block import require_legacy_prefetch_prefix
 from flexkv.common.config import CacheConfig, ModelConfig
 from flexkv.common.debug import flexkv_logger
 from flexkv.cache.redis_meta import RedisMeta
@@ -37,6 +38,7 @@ from flexkv.server.request import (
     LaunchTaskRequest,
     ReportPPStageMappingRequest,
     LaunchPPStageLoadRequest,
+    launch_pp_stage_load_reply,
     WaitPPStageLoadRequest,
     CancelPPStageLoadRequest,
     CancelTaskRequest,
@@ -578,7 +580,7 @@ class KVServer:
         query_contexts = []
         setup_rejections = {}
         try:
-            if req.protocol_version != 1:
+            if type(req.protocol_version) is not int or req.protocol_version != 1:
                 raise ValueError("unsupported control protocol version")
             if req.dp_client_id not in self.client_manager.client_dict:
                 raise ValueError("unregistered control client")
@@ -593,9 +595,22 @@ class KVServer:
                     raise ValueError("invalid control call")
                 if "query_context" in call[1]:
                     raise ValueError("query_context is internal")
+                if call[0] != "progress" and "cap_targets" in call[1]:
+                    raise ValueError("prefetch cap targets require a progress batch")
+                if call[0] != "progress" and "include_recs_owner_sample" in call[1]:
+                    raise ValueError("owner samples require a progress report")
             runtime = getattr(self.kv_task_engine, "_runtime", None)
+            prune_leases = False
             for index, (action, payload) in enumerate(calls):
                 context = None
+                if action in ("start", "start_report"):
+                    try:
+                        require_legacy_prefetch_prefix(payload.get("prepared_prefix"))
+                    except ValueError as exc:
+                        setup_rejections[index] = ControlResponse(error=f"ValueError: {exc}")
+                        query_contexts.append(None)
+                        continue
+                prune_leases = prune_leases or action != "prefetch_key_contract"
                 if action == "start_report" and runtime is not None:
                     from queue import Full
                     from flexkv.prefetch.types import PrefetchAdmissionResult, PrefetchSessionCapacityExhausted
@@ -612,9 +627,11 @@ class KVServer:
                                 dp_client_id=req.dp_client_id, **payload,
                             )
                         except PrefetchSessionCapacityExhausted:
-                            setup_rejections[index] = PrefetchAdmissionResult("capacity_rejected")
+                            setup_rejections[index] = ControlResponse(
+                                result=PrefetchAdmissionResult("capacity_rejected"),
+                            )
                 query_contexts.append(context)
-            if runtime and hasattr(self.kv_task_engine, "_prefetch"):
+            if prune_leases and runtime and hasattr(self.kv_task_engine, "_prefetch"):
                 live = getattr(runtime, "call_inline", runtime.call)(
                     lambda: set(self.kv_task_engine._prefetch.sessions)
                     | set(self.kv_task_engine._prefetch.expired)
@@ -629,8 +646,9 @@ class KVServer:
             for index, ((action, payload), query_context) in enumerate(zip(calls, query_contexts)):
                 try:
                     if index in setup_rejections:
-                        value = setup_rejections[index]
-                    elif action == "close" and any(isinstance(item.result, Future) for item in result):
+                        result.append(setup_rejections[index])
+                        continue
+                    if action == "close" and any(isinstance(item.result, Future) for item in result):
                         value = Future()
                         value._flexkv_control_call = (action, payload)
                     else:
@@ -745,22 +763,7 @@ class KVServer:
         """
         from flexkv.prefetch.types import PrefetchSnapshot
 
-        return PrefetchSnapshot(
-            handle=handle,
-            version=0,
-            state="expired",
-            terminal=True,
-            outcome="expired",
-            stop_reason=None,
-            planned_end_token=None,
-            reusable_prefix_end_token=0,
-            l3_loaded_spans=(),
-            inflight_chunks=0,
-            inflight_bytes=0,
-            submitted_chunks=0,
-            sealed_submit_seq=None,
-            lease_valid=False,
-        )
+        return PrefetchSnapshot.expired(handle)
 
     def _log_stale_prefetch_handle(self, req, action, handles):
         """Record why a lease vanished. Diagnostics must never raise.
@@ -825,6 +828,10 @@ class KVServer:
             raise ValueError("query_context is internal")
         engine = self.kv_task_engine
         runtime = getattr(engine, "_runtime", None)
+        if action == "prefetch_key_contract":
+            if payload:
+                raise ValueError("prefetch key contract takes no arguments")
+            return engine.prefetch_key_contract()
         if action == "forward_pause_capabilities":
             return bool(runtime is not None and hasattr(runtime, "submit_background"))
         if action == "forward_pause":
@@ -948,6 +955,11 @@ class KVServer:
         # stay idempotent. Only a handle owned by a *different* live client is
         # a real error.
         stale = set()
+        caps = ()
+        if action == "progress" and "cap_targets" in payload:
+            from flexkv.prefetch.types import validate_prefetch_cap_targets
+
+            caps = validate_prefetch_cap_targets(payload["cap_targets"], payload.get("handles", ()))
         for handle in (
             list(payload.get("handles", ()))
             + list(payload.get("demand_handles", ()))
@@ -958,6 +970,12 @@ class KVServer:
                 stale.add(handle)
             elif owner != req.dp_client_id:
                 raise ValueError("prefetch handle belongs to another client")
+        if caps:
+            for handle, _ in caps:
+                if handle not in stale and self._prefetch_endpoints.get(handle) != req.reply_port:
+                    raise ValueError("prefetch cap target belongs to another control client")
+            # Validate against the original batch, then drop caps for dead leases.
+            payload = dict(payload, cap_targets=tuple(cap for cap in caps if cap[0] not in stale))
         if stale:
             self._log_stale_prefetch_handle(req, action, stale)
         if action == "capabilities":
@@ -1120,34 +1138,23 @@ class KVServer:
     def _send_wait_reply(self, req, resp: Response) -> None:
         reply_addr = getattr(req, "reply_addr", "")
         if reply_addr:
-            self._get_pp_reply_zmq(reply_addr).send_pyobj(resp)
+            request_id = getattr(req, "request_id", None)
+            if request_id is not None:
+                resp.request_id = request_id
+                try:
+                    self._get_pp_reply_zmq(reply_addr).send_pyobj(resp, flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    pass  # A poll response is replaceable; do not block the owner.
+            else:
+                self._get_pp_reply_zmq(reply_addr).send_pyobj(resp)
         elif req.dp_client_id in self.client_manager.client_dict:
             self.client_manager.get_zmq(req.dp_client_id).send_pyobj(resp)
 
     def _handle_launch_pp_stage_load_request(
         self, req: LaunchPPStageLoadRequest
     ) -> None:
-        error = None
-        stage_task_id = -1
-        try:
-            stage_task_id = self.kv_task_engine.launch_pp_stage_load(
-                parent_task_id=req.task_id,
-                pp_rank=req.pp_rank,
-                slot_mapping=req.slot_mapping,
-                mamba_slot_mapping=req.mamba_slot_mapping,
-                layerwise_transfer=req.layerwise_transfer,
-                counter_id=req.counter_id,
-                **({"mamba_draft_gpu_blocks": req.mamba_draft_gpu_blocks}
-                   if getattr(req, "mamba_draft_gpu_blocks", None) is not None else {}),
-            )
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
         self._get_pp_reply_zmq(req.reply_addr).send_pyobj(
-            Response(
-                dp_client_id=req.dp_client_id,
-                task_id=stage_task_id,
-                error_msg=error,
-            )
+            launch_pp_stage_load_reply(self.kv_task_engine, req)
         )
 
     def _handle_wait_pp_stage_load_request(
@@ -1256,8 +1263,11 @@ class KVServer:
                 self._pending_waits.remove(entry)
                 self._send_wait_reply(req, Response(
                     dp_client_id=req.dp_client_id,
-                    error_msg=str(exc),
-                    status={tid: KVResponse(KVResponseStatus.FAILED, tid, None) for tid in pending}))
+                    error_msg=str(exc) or type(exc).__name__,
+                    status=None if isinstance(req, WaitPPStageLoadRequest) else {
+                        tid: KVResponse(KVResponseStatus.FAILED, tid, None) for tid in pending
+                    },
+                ))
                 continue
             results.update(current)
             pending = [tid for tid in pending if tid not in results]

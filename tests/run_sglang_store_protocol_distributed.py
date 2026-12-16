@@ -22,17 +22,21 @@ from flexkv.integration.sglang.connector import FlexKVConnector
 
 
 class _FakeKVManager:
-    def put_match_batch(self, requests):
+    def put_match_batch(self, requests, *, validate_slots=None):
+        if validate_slots is not None:
+            validate_slots()
         return [(17 + i, np.ones(len(req["token_ids"]), dtype=np.bool_), True)
                 for i, req in enumerate(requests)]
 
-    def put_match_batch_async(self, requests):
+    def put_match_batch_async(self, requests, *, validate_slots=None):
+        if validate_slots is not None:
+            validate_slots()
         self.pending = Future()
         self.requests = requests
         return self.pending
 
     def launch(self, **kwargs):
-        del kwargs
+        return kwargs["task_ids"]
 
     def launch_async(self, **kwargs):
         self.pending_launch = Future()
@@ -303,6 +307,7 @@ def main() -> None:
 
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
+    connector.model_config = SimpleNamespace(pp_size=1, nnodes=1)
     connector._sync_ctx = comm
     connector.kv_manager = _FakeKVManager() if rank == 0 else None
     connector._inflight_stores = {}
@@ -330,6 +335,47 @@ def main() -> None:
     ]
     assert connector.store_kv_batch(stores) == [17, 18]
     assert connector.check_completed_stores() == ["one", "two"]
+
+    for stage in (comm, _make_comm(rank, world_size, "cp")):
+        connector._sync_ctx = stage
+        shorter = dict(stores[0], token_ids=[1, 2], kv_indices=torch.arange(2), swa_indices=None)
+        assert connector.store_kv_batch([shorter if rank == 1 else stores[0], stores[1]]) == [-1, 17]
+        assert connector.check_completed_stores() == ["two"]
+        for agree in (False, True):
+            repeated = [dict(stores[0], duplicate_checkpoint=agree or rank != 1), stores[1]]
+            assert connector.store_kv_batch(repeated) == ([-1, 17] if agree else [17, 18])
+            assert connector.check_completed_stores() == (["two"] if agree else ["one", "two"])
+        assert connector.store_kv_batch([]) == []
+        for malformed in ([], stores[:1], stores[::-1], [dict(stores[0], rid="other"), stores[1]]):
+            try:
+                connector.store_kv_batch(malformed if rank == 1 else stores)
+            except ValueError as error:
+                assert "store vote order disagrees" in str(error)
+            else:
+                raise AssertionError("different vote counts, RID or order must reject on every rank")
+            assert connector._pending_store_batch is None and not connector._inflight_stores
+
+    connector._sync_ctx = comm
+    # Disagreement in the unaligned tail is still a length disagreement,
+    # even though the two inputs would reserve the same number of pages.
+    connector.page_size = 2
+    shorter = dict(stores[0], token_ids=[1, 2], kv_indices=torch.tensor([1, 2]), swa_indices=None)
+    longer = dict(shorter, token_ids=[1, 2, 3], kv_indices=torch.arange(3))
+    assert connector.store_kv_batch([longer if rank == 1 else shorter, stores[1]]) == [-1, 17]
+    assert connector.check_completed_stores() == ["two"]
+    connector.page_size = 1
+
+    connector._draft_kv_pools = (object(),)
+    assert connector.store_kv_batch([dict(stores[0], duplicate_checkpoint=True)]) == [17]
+    assert connector.check_completed_stores() == ["one"]
+    connector._draft_kv_pools = ()
+    connector._mamba_state_groups = (object(),)
+    connector._mamba_num_gpu_slots = 32
+    stateful = [dict(store, state_slot=3 if rank == 1 and i == 0 else 4,
+                     duplicate_checkpoint=True) for i, store in enumerate(stores)]
+    assert connector.store_kv_batch(stateful) == [-1, 17]
+    assert connector.check_completed_stores() == ["two"]
+    connector._mamba_state_groups = ()
     stores[0]["validation_error"] = "bad snapshot" if rank == 1 else ""
     try:
         connector.store_kv_batch(stores)

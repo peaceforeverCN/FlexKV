@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from flexkv.common.config import (
     CacheConfig,
     ModelConfig,
@@ -84,3 +86,24 @@ def test_load_user_config_from_yaml_reads_mooncake_max_mr_size(tmp_path) -> None
 
     assert user_config.mooncake_max_mr_size_bytes == 2 << 30
     assert user_config.mooncake_mr_split_policy == "block_boundary"
+
+
+def test_decode_l3_hugepage_policy_is_independent(monkeypatch):
+    from flexkv.transfer.host_buffer import DecodeL3HostPolicy
+
+    use = "FLEXKV_DECODE_L3_USE_HUGEPAGE_HOST_BUFFER"
+    require = "FLEXKV_DECODE_L3_REQUIRE_HUGEPAGE_HOST_BUFFER"
+    monkeypatch.delenv(use, raising=False)
+    monkeypatch.delenv(require, raising=False)
+    monkeypatch.setenv("FLEXKV_USE_HUGEPAGE_CPU_BUFFER", "1")
+    monkeypatch.setenv("FLEXKV_USE_HUGEPAGE_TMP_BUFFER", "1")
+    monkeypatch.setenv("FLEXKV_HUGEPAGE_SIZE_BYTES", str(1 << 30))
+    assert DecodeL3HostPolicy.from_env() == DecodeL3HostPolicy()
+    monkeypatch.setenv(require, "1")
+    with pytest.raises(ValueError, match="needs HugePage enabled"):
+        DecodeL3HostPolicy.from_env()
+    monkeypatch.setenv(use, "1")
+    assert DecodeL3HostPolicy.from_env() == DecodeL3HostPolicy(1 << 30, True)
+    monkeypatch.setenv("FLEXKV_HUGEPAGE_SIZE_BYTES", "2097153")
+    with pytest.raises(ValueError, match="power of two"):
+        DecodeL3HostPolicy.from_env()

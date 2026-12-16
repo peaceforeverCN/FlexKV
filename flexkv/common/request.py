@@ -14,6 +14,15 @@ class StoreReservationError(RuntimeError):
         self.task_ids = task_ids
 
 
+class PPStageLoadNotSubmitted(RuntimeError):
+    """A checked rejection before this (parent, stage) ever claimed a child."""
+
+    def __init__(self, parent_task_id: int, pp_rank: int, message: str):
+        super().__init__(message)
+        self.parent_task_id = parent_task_id
+        self.pp_rank = pp_rank
+
+
 class KVRequestType(Enum):
     GET = "get"
     PUT = "put"

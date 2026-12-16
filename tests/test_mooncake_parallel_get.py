@@ -1,5 +1,6 @@
 """Bounded completion-driven reads without a live Store or GPU allocation."""
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
@@ -117,6 +118,61 @@ def test_query_only_client_has_no_get_executor(monkeypatch):
         assert instance._get_executor is None
     finally:
         instance.shutdown_get_workers()
+
+
+@pytest.mark.parametrize("segment", [0, 1 << 30])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_worker_setup_uses_segment_only_for_writers(monkeypatch, segment, read_only):
+    events = []
+    sdk = SimpleNamespace(setup=lambda *args: events.append(("setup", args[2], args[4])) or 0)
+    monkeypatch.setitem(sys.modules, "mooncake.store", SimpleNamespace(MooncakeDistributedStore=lambda: sdk))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: events.append(("check",)))
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: events.append(("warmup",)))
+    config = MooncakeStoreConfig(global_segment_size=segment)
+    c = MooncakeStoreClient(config, read_only=read_only)
+    try:
+        assert events == [("setup", 0 if read_only else segment, config.protocol)] + (
+            [] if read_only else [("check",), ("warmup",)]
+        )
+        if read_only:
+            assert c.batch_put(["k"], [10], [4]) == [False]
+            with pytest.raises(RuntimeError, match="read-only"):
+                c.zero_copy_put_impl(["k"], [10], [4])
+            with pytest.raises(RuntimeError, match="read-only"):
+                c.clear()
+    finally:
+        c.shutdown_get_workers()
+
+
+def test_independent_read_budget_counts_wedged_batch_until_native_return(monkeypatch):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "2")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_MAX_INFLIGHT_BYTES", str(2 * 12288))
+    client = MooncakeStoreClient(MooncakeStoreConfig(), read_only=True, defer_setup=True)
+    client._is_setup = True
+    release, entered = Event(), Event()
+    calls = []
+
+    def get(keys, pointers, sizes):
+        calls.append(keys)
+        entered.set()
+        assert release.wait(5)
+        return sizes
+
+    client._store = SimpleNamespace(batch_get_into=get)
+    try:
+        first = client.submit_get(["a", "b"], [100, 200], [4, 4])
+        assert entered.wait(2)
+        assert client.batch_get(["c"], [300], [4]) == [False]
+        assert calls == [["a", "b"]]
+        assert not first.done()
+        release.set()
+        assert first.result(timeout=2)[0] == [True, True]
+        assert client.batch_get(["c"], [300], [4]) == [True]
+    finally:
+        release.set()
+        client.shutdown_get_workers()
+    with pytest.raises(RuntimeError, match="closed"):
+        client.submit_get(["d"], [400], [4])
 
 
 def test_backend_drains_before_unregister(monkeypatch):

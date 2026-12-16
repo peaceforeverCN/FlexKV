@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import errno
 import os
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -241,3 +243,123 @@ def test_storage_engine_cpu_cache_falls_back_when_hugepage_unavailable(monkeypat
 
     assert cpu_tensor.data_ptr() not in _live_hugepage_mappings
     HugePageAllocator.free(cpu_handle)
+
+
+@pytest.mark.parametrize(
+    "register_rc,unregister_rc,pinned,rdma,required,expected",
+    [
+        (0, 0, True, "ok", False, "huge"),
+        (2, 713, False, "ok", False, "fallback"),
+        (2, 2, False, "ok", False, "retained"),
+        (0, 0, False, "ok", False, "fallback"),
+        (0, 0, True, "registration_failed", False, "fallback"),
+        (0, 0, True, "registration_failed", True, "strict"),
+        (0, 0, True, "cleanup_failed", False, "retained"),
+        (0, 713, True, "ok", False, "retained_on_close"),
+        (0, 0, True, "unregister_failed", False, "retained_on_close"),
+    ],
+)
+def test_decode_l3_native_ownership(monkeypatch, register_rc, unregister_rc, pinned, rdma, required, expected):
+    from flexkv.integration.sglang import comm
+    from flexkv.transfer import host_buffer as hb
+
+    events, retained = [], []
+    empty = torch.empty
+    backing = empty(PAGE * 2, dtype=torch.uint8)
+    logical = PAGE + 7
+
+    def alloc(n, dtype, *, page_size_bytes, unmap_at_exit):
+        assert (n, dtype, page_size_bytes, unmap_at_exit) == (PAGE * 2, torch.uint8, PAGE, False)
+        events.append("map")
+        return backing
+
+    def pin(ptr, size, flags):
+        assert ptr.value == backing.data_ptr() and size.value == PAGE * 2
+        assert flags.value == hb.CUDA_HOST_REGISTER_PORTABLE
+        events.append("pin")
+        return register_rc
+
+    def unpin(ptr):
+        assert ptr.value == backing.data_ptr()
+        events.append("unpin")
+        return unregister_rc
+
+    def register(tensor, *, backing=None):
+        assert tensor.nbytes == logical
+        if backing is not None:
+            assert tensor.data_ptr() == backing.data_ptr()
+            assert backing.nbytes == PAGE * 2
+            events.append("rdma-register")
+            if rdma in ("registration_failed", "cleanup_failed"):
+                raise RuntimeError("RDMA register failed")
+        else:
+            events.append("ordinary-register")
+
+    def unregister(tensor):
+        if tensor.data_ptr() == backing.data_ptr():
+            events.append("rdma-unregister")
+            return rdma not in ("cleanup_failed", "unregister_failed")
+        events.append("ordinary-unregister")
+
+    store = SimpleNamespace(register_buffer=register, unregister_buffer=unregister)
+    monkeypatch.setattr(hb, "alloc_hugepage_tensor", alloc)
+    monkeypatch.setattr(hb, "free_hugepage_tensor", lambda tensor: events.append("unmap"))
+    monkeypatch.setattr(hb, "_retained_decode_arenas", retained)
+    monkeypatch.setattr(comm, "_load_cudart", lambda: SimpleNamespace(cudaHostRegister=pin, cudaHostUnregister=unpin))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda tensor: pinned)
+    monkeypatch.setattr(torch, "empty", lambda *args, pin_memory, **kw: empty(*args, **kw))
+
+    def open_host():
+        return hb.DecodeL3HostBuffer.open((logical,), store=store, device=torch.device("cuda:0"),
+                                        policy=hb.DecodeL3HostPolicy(PAGE, required), label="test")
+
+    native = ["map", "pin"]
+    if not register_rc and pinned:
+        native += ["rdma-register", "rdma-unregister"]
+    if rdma not in ("cleanup_failed", "unregister_failed"):
+        native += ["unpin"]
+    if expected in ("retained", "retained_on_close"):
+        with pytest.raises(hb.DecodeL3HostRetainedError) as exc:
+            if expected == "retained_on_close":
+                open_host().release()
+            else:
+                open_host()
+        assert exc.value.nbytes == logical
+        assert len(retained) == 1 and retained[0].backing is backing
+        assert events == native
+    elif expected == "strict":
+        with pytest.raises(RuntimeError, match="RDMA register failed"):
+            open_host()
+        assert events == native + ["unmap"] and not retained
+    else:
+        host = open_host()
+        assert (host.nbytes, host.mapped_bytes) == (logical, PAGE * 2 if expected == "huge" else logical)
+        host.release()
+        if expected == "fallback":
+            native += ["unmap", "ordinary-register", "ordinary-unregister"]
+        else:
+            native += ["unmap"]
+        assert events == native and not retained
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_decode_l3_mmap_failure_falls_back_only_in_prefer_mode(monkeypatch, required):
+    from flexkv.transfer import host_buffer as hb
+
+    def no_pages(*args, **kwargs):
+        raise RuntimeError("no free HugePages")
+
+    registered = []
+    store = SimpleNamespace(register_buffer=registered.append, unregister_buffer=registered.remove)
+    monkeypatch.setattr(hb, "alloc_hugepage_tensor", no_pages)
+    options = dict(store=store, device=torch.device("cpu"), policy=hb.DecodeL3HostPolicy(PAGE, required), label="test")
+    if required:
+        with pytest.raises(RuntimeError, match="no free HugePages"):
+            hb.DecodeL3HostBuffer.open((7, 3), **options)
+    else:
+        host = hb.DecodeL3HostBuffer.open((7, 3), **options)
+        assert registered[0] is host.tensor and host.tensor.shape == (7, 3)
+        assert host.page_bytes == 0 and host.mapped_bytes == 21
+        host.release()
+    assert not registered

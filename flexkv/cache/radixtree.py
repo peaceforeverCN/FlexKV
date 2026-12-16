@@ -47,7 +47,9 @@ import numpy as np
 import torch
 
 from flexkv.common.block import SequenceMeta
-from flexkv.common.hash_utils import HashType, Hasher
+from flexkv.common.hash_utils import (
+    HASH_BITS_LEGACY, HASH_BITS_WIDE, HashType, hash128_row_to_int,
+)
 from flexkv.common.transfer import DeviceType
 
 
@@ -119,18 +121,23 @@ class RadixNode:
         self.mamba_lock_ref -= 1
 
     def __post_init__(self) -> None:
-        assert self.block_hashes.ndim == 1
+        assert self.block_hashes.ndim in (1, 2)
         assert self.physical_blocks.ndim == 1
-        assert self.block_hashes.size == self.physical_blocks.size
+        assert len(self.block_hashes) == self.physical_blocks.size
 
     def __lt__(self, other: 'RadixNode') -> bool:
         return self.grace_time < other.grace_time
 
     def size(self) -> int:
-        return self.block_hashes.size
+        return len(self.block_hashes)
+
+    def hash_at(self, pos: int) -> HashType:
+        if self.block_hashes.ndim == 2:
+            return hash128_row_to_int(self.block_hashes[pos])
+        return HashType(int(self.block_hashes[pos]))
 
     def head_hash(self) -> HashType:
-        return HashType(int(self.block_hashes[0])) if self.size() > 0 else HashType(0)
+        return self.hash_at(0) if self.size() > 0 else HashType(0)
 
     def num_children(self) -> int:
         return len(self.children)
@@ -236,8 +243,11 @@ class RadixNode:
 class RadixTreeIndex:
     def __init__(self, tokens_per_block: int, max_num_blocks: int = 1000000,
                  hit_reward_seconds: int = 0, eviction_policy: str = "lru",
-                 protected_threshold: int = 2):
-        self.root_node: RadixNode = RadixNode(block_hashes=np.array([], dtype=np.int64),
+                 protected_threshold: int = 2, *, hash_bits: int = HASH_BITS_LEGACY):
+        if type(hash_bits) is not int or hash_bits not in (HASH_BITS_LEGACY, HASH_BITS_WIDE):
+            raise ValueError('expected a 64-bit or 128-bit block hash protocol')
+        self._hash_bits = hash_bits
+        self.root_node: RadixNode = RadixNode(block_hashes=self._empty_hashes(),
                                               physical_blocks=np.array([], dtype=np.int64),
                                               lock_cnt=0,
                                               grace_time=time.time())
@@ -257,10 +267,10 @@ class RadixTreeIndex:
         # this list; SWA-only eviction walks from the tail. Independent of the
         # Full-KV leaf_nodes / eviction so SWA can be reclaimed without touching
         # Full KV (multi-turn dialogue: evict interior-prefix SWA first).
-        self._swa_lru_head = RadixNode(block_hashes=np.array([], dtype=np.int64),
+        self._swa_lru_head = RadixNode(block_hashes=self._empty_hashes(),
                                        physical_blocks=np.array([], dtype=np.int64),
                                        lock_cnt=0, grace_time=0.0)
-        self._swa_lru_tail = RadixNode(block_hashes=np.array([], dtype=np.int64),
+        self._swa_lru_tail = RadixNode(block_hashes=self._empty_hashes(),
                                        physical_blocks=np.array([], dtype=np.int64),
                                        lock_cnt=0, grace_time=0.0)
         self._swa_lru_head.swa_lru_next = self._swa_lru_tail
@@ -280,10 +290,10 @@ class RadixTreeIndex:
         # this list; Mamba-only eviction walks from the tail. Independent of the
         # Full-KV leaf_nodes / eviction so Mamba can be reclaimed without touching
         # Full KV (multi-turn dialogue: evict interior-prefix Mamba first).
-        self._mamba_lru_head = RadixNode(block_hashes=np.array([], dtype=np.int64),
+        self._mamba_lru_head = RadixNode(block_hashes=self._empty_hashes(),
                                        physical_blocks=np.array([], dtype=np.int64),
                                        lock_cnt=0, grace_time=0.0)
-        self._mamba_lru_tail = RadixNode(block_hashes=np.array([], dtype=np.int64),
+        self._mamba_lru_tail = RadixNode(block_hashes=self._empty_hashes(),
                                        physical_blocks=np.array([], dtype=np.int64),
                                        lock_cnt=0, grace_time=0.0)
         self._mamba_lru_head.mamba_lru_next = self._mamba_lru_tail
@@ -298,8 +308,13 @@ class RadixTreeIndex:
         # ancestors. evict_mamba() needs no gate (it only runs when Mamba is enabled).
         self._mamba_enabled: bool = False
 
+    def _empty_hashes(self) -> np.ndarray:
+        if self._hash_bits == HASH_BITS_WIDE:
+            return np.empty((0, 2), dtype=np.uint64)
+        return np.empty(0, dtype=np.int64)
+
     def reset(self) -> None:
-        self.root_node = RadixNode(block_hashes=np.array([], dtype=np.int64),
+        self.root_node = RadixNode(block_hashes=self._empty_hashes(),
                                    physical_blocks=np.array([], dtype=np.int64),
                                    lock_cnt=0,
                                    grace_time=time.time())
@@ -540,6 +555,7 @@ class RadixTreeIndex:
                     sequence: SequenceMeta,
                     update_cache_info: bool = True) -> MatchResult:
         sequence.gen_hashes()
+        sequence.validate_hashes(self._hash_bits)
         current_node = self.root_node
         prefix_blocks_num = 0
         last_node_matched_length = 0
@@ -561,8 +577,18 @@ class RadixTreeIndex:
                 # For SLRU the value only matters via comparison against
                 # protected_threshold; for LFU it preserves monotonic ordering.
                 current_node.hit_count += 1
+            wide_match = None
+            if self._hash_bits == HASH_BITS_WIDE:
+                # Later keys cannot prove that an interior page of this compressed
+                # node matched when the caller supplies precomputed wide hashes.
+                cmp_length = min(current_node.size(), sequence.num_blocks - prefix_blocks_num)
+                wide_match = 0
+                while (wide_match < cmp_length
+                       and current_node.hash_at(wide_match) == sequence.get_hash(prefix_blocks_num + wide_match)):
+                    wide_match += 1
             child_hash = sequence.get_hash(prefix_blocks_num + current_node.size())
-            if child_hash in current_node.children:
+            if ((wide_match is None or wide_match == current_node.size())
+                    and child_hash in current_node.children):
                 prefix_blocks_num += current_node.size()
                 # current_node is FULLY matched (whole size consumed): if it
                 # carries a live SWA at its trailing page, it is the new
@@ -577,16 +603,18 @@ class RadixTreeIndex:
                 current_node = current_node.children[child_hash]
             else:
                 if not current_node.is_root():
-                    cmp_length = min(current_node.size(), sequence.num_blocks - prefix_blocks_num)
-                    left = 0
-                    right = cmp_length
-                    while left < right:
-                        mid = (left + right) // 2
-                        if current_node.block_hashes[mid] == sequence.get_hash(prefix_blocks_num+mid):
-                            left = mid + 1
-                        else:
-                            right = mid
-                    matched_length = left
+                    if wide_match is not None:
+                        matched_length = wide_match
+                    else:
+                        left = 0
+                        right = min(current_node.size(), sequence.num_blocks - prefix_blocks_num)
+                        while left < right:
+                            mid = (left + right) // 2
+                            if current_node.block_hashes[mid] == sequence.get_hash(prefix_blocks_num + mid):
+                                left = mid + 1
+                            else:
+                                right = mid
+                        matched_length = left
                     physical_blocks = np.concatenate([physical_blocks, current_node.physical_blocks[:matched_length]])
                 else:
                     matched_length = 0
@@ -638,6 +666,7 @@ class RadixTreeIndex:
         assert physical_block_ids.dtype == np.int64
 
         sequence_meta.gen_hashes()
+        sequence_meta.validate_hashes(self._hash_bits)
         if match_result is None:
             match_result = self.match_prefix(sequence_meta)
         num_matched_blocks = match_result.num_matched_blocks
@@ -662,8 +691,9 @@ class RadixTreeIndex:
         )
 
         now = time.time()
+        hashes = sequence_meta.block_hashes[num_matched_blocks:num_insert_blocks]
         new_node = RadixNode(
-            block_hashes=sequence_meta.block_hashes[num_matched_blocks:num_insert_blocks],
+            block_hashes=hashes.copy() if self._hash_bits == HASH_BITS_WIDE else hashes,
             physical_blocks=physical_block_ids,
             lock_cnt=0,
             grace_time=now,
@@ -735,7 +765,10 @@ class RadixTreeIndex:
         if last_node_matched_length < node_size:
             # A valid partial match diverges at the split point.  Equality means
             # that the supplied match result no longer describes this node.
-            if last_node.block_hashes[last_node_matched_length] == target_hash:
+            split_hash = (last_node.hash_at(last_node_matched_length)
+                          if self._hash_bits == HASH_BITS_WIDE
+                          else last_node.block_hashes[last_node_matched_length])
+            if split_hash == target_hash:
                 raise RuntimeError(conflict)
         elif target_hash in last_node.children:
             raise RuntimeError(
@@ -750,7 +783,7 @@ class RadixTreeIndex:
                 candidates.append((priority, node))
         heapq.heapify(candidates)
         evicted_blocks = np.array([], dtype=np.int64)
-        evicted_block_hashes = np.array([], dtype=np.int64)
+        evicted_block_hashes = self._empty_hashes()
         while len(evicted_blocks) < num_evicted and candidates:
             priority, node = heapq.heappop(candidates)
             if node.size() > num_evicted - len(evicted_blocks):
@@ -908,7 +941,7 @@ class RadixTreeIndex:
         ancestor (a non-tombstone leaf, a locked node, an internal node, or
         root) so the caller can reconsider it for eviction."""
         freed = np.array([], dtype=np.int64)
-        freed_hashes = np.array([], dtype=np.int64)
+        freed_hashes = self._empty_hashes()
         while (node is not None and not node.is_root() and node.is_leaf()
                and not node.has_swa() and not node.has_mamba() and not node.in_use()):
             parent = node.parent

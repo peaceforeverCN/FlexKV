@@ -73,6 +73,11 @@ class KVDPClient:
 
     def control_async(self, action, **payload):
         from flexkv.server.control import ControlClient
+
+        if action in ("start", "start_report") and payload.get("prepared_prefix") is not None:
+            from flexkv.common.block import require_legacy_prefetch_prefix
+
+            require_legacy_prefetch_prefix(payload["prepared_prefix"])
         with self._control_owner_lock:
             owner = getattr(self, "_control_owner", None)
             if owner is None:
@@ -93,6 +98,12 @@ class KVDPClient:
     def control(self, action, **payload):
         """Synchronous compatibility API backed by the isolated control owner."""
         return self.control_async(action, **payload).result(timeout=30)
+
+    def prefetch_key_contract(self) -> dict:
+        """Explicitly read and validate the server's prefetch key contract."""
+        from flexkv.prefetch.types import validate_prefetch_key_contract
+
+        return validate_prefetch_key_contract(self.control("prefetch_key_contract"))
 
     def close_control(self):
         failure = None

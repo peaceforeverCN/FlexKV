@@ -2554,13 +2554,11 @@ class GlobalCacheEngine(MambaPlannerMixin):
                 tail_hash = str(sequence_meta.block_hashes[requested_end - 1])
                 remote_swa_end = int(
                     getattr(remote_matched_result, "swa_hit_blocks", 0) or 0)
-                if remote_swa_end < requested_end:
-                    repair_remote_swa = True
-                elif remote_swa_end > requested_end:
+                if remote_swa_end != requested_end:
                     exists_fn = getattr(
                         self.remote_cache_engine, "swa_tail_key_exists", None)
                     repair_remote_swa = (
-                        not exists_fn(tail_hash) if callable(exists_fn) else True)
+                        exists_fn(tail_hash) is False if callable(exists_fn) else True)
             cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(
                 cpu_matched_result.last_node)
             if cpu_swa_slot >= 0 and put_to_ssd:

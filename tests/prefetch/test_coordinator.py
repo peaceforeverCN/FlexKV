@@ -210,6 +210,122 @@ def test_timeout_freezes_all_claimed_chunks_including_worker_queue():
     assert len(b.sent) == 2
 
 
+def test_cap_never_reopens_target_or_reclaims_unknown_writes():
+    c, b, _, handle = setup()
+    b.block_size = 1
+    b.remote_match_tokens = lambda _: 40
+    c.tick()
+    c.tick()
+    assert [chunk.end for chunk in b.sent] == [4, 8]
+    initial_target = c.snapshot(handle).planned_end_token
+    assert initial_target == 40
+    assert c.cap_target(handle, 13) == 13
+    assert c.cap_target(handle, 11) == 11
+    assert c.cap_target(handle, 5) == 8  # Both submitted chunks retain ownership.
+    assert c.cap_target(handle, 20) == 8  # A delayed/looser command changes nothing.
+    snapshot = c.snapshot(handle)
+    assert snapshot.applied_target_cap == snapshot.planned_end_token == 8
+    assert snapshot.inflight_bytes == 8
+    assert not snapshot.read_complete and snapshot.reusable_prefix_end_token == 0
+    assert c.storage_metrics()["partial_fetch_sessions"] == 1
+    assert c.storage_metrics()["partial_fetch_saved_tokens"] == initial_target - 8
+    assert not b.discards and not b.releases
+    finish(c, b.sent[1])
+    c.tick()
+    assert not c.snapshot(handle).terminal and not b.commits and c.reserved_bytes == 8
+    finish(c, b.sent[0])
+    c.tick()
+    snapshot = c.snapshot(handle)
+    assert snapshot.terminal and snapshot.l3_loaded_spans == ((0, 8),)
+    assert snapshot.planned_end_token == 8 and len(b.sent) == 2
+    c.release(handle)
+    assert c.cap_target(handle, 2) is None
+    assert len(b.releases) == 1
+    assert c.cap_target(PrefetchHandle("old-epoch", handle.session_id), 1) is None
+
+
+@pytest.mark.parametrize("apply_cap", [False, True])
+def test_read_complete_requires_real_completions_before_publication(apply_cap):
+    c, b, _, handle = setup()
+    b.block_size = 1
+    if not apply_cap:
+        b.target = 8
+    c.tick()
+    c.tick()
+    if apply_cap:
+        assert c.cap_target(handle, 8) == 8
+    assert not c.snapshot(handle).read_complete
+    finish(c, b.sent[1])
+    assert not c.snapshot(handle).read_complete
+    finish(c, b.sent[0])
+    snapshot = c.snapshot(handle)
+    assert snapshot.read_complete and not snapshot.terminal and snapshot.l3_loaded_spans == ()
+    c.tick()
+    snapshot = c.snapshot(handle)
+    assert snapshot.terminal and snapshot.reusable_prefix_end_token == 8
+    assert snapshot.l3_loaded_spans == ((0, 8),)
+
+
+def test_cap_applies_before_first_claim_and_respects_dense_alignment():
+    c, b, _, handle = setup(min_load_tokens=5)
+    b.block_size = 4
+    session = c.sessions[handle]
+    assert c.cap_target(handle, 3) is None  # Pending metadata is not a cap target.
+    assert c._converge(session)
+    assert c.cap_target(handle, 3) == 8  # Preserve the aligned minimum, not 3 or 4.
+    b.target = 24
+    b.remote_match_tokens = lambda _: 24
+    c.tick()
+    assert b.sent[0].end == 4
+    finish(c, b.sent[0])
+    c.tick()
+    assert b.sent[-1].end == 8
+    finish(c, b.sent[-1])
+    c.tick()
+    assert c.snapshot(handle).terminal
+    assert len(b.sent) == 2
+    for invalid in (-1, True, 4.0):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            c.cap_target(handle, invalid)
+
+
+def test_cap_rechecks_local_prefix_before_first_claim():
+    c, b, _, handle = setup()
+    b.block_size = 4
+    assert c._converge(c.sessions[handle])
+    assert c.cap_target(handle, 9) == 8
+    b.start = 12  # A newer local result invalidates the old reserve interval.
+    c.tick()
+    snapshot = c.snapshot(handle)
+    assert snapshot.terminal and snapshot.planned_end_token == 12
+    assert snapshot.l3_loaded_spans == () and not b.sent
+
+
+@pytest.mark.parametrize("pool", ["swa_aware", "mamba_aware"])
+def test_cap_only_chooses_verified_checkpoint_for_stateful_prefetch(pool):
+    from threading import Lock
+
+    c, b, _, handle = setup(**{pool: True})
+    b.block_size = 4
+    session = c.sessions[handle]
+    session.context = NS(query_lock=Lock(), checkpoints=())
+    assert c._converge(session)
+    assert c.cap_target(handle, 5) is None
+    session.context.checkpoints = (4, 12, 20)
+    assert c.cap_target(handle, 5) == 12  # 8 aligns but has no checkpoint.
+    c.tick()
+    c.tick()
+    assert session.cursor == 8
+    assert c.cap_target(handle, 4) == 12  # Never move behind a claimed page.
+    finish(c, b.sent[1])
+    finish(c, b.sent[0])
+    c.tick()
+    assert b.sent[-1].end == 12
+    finish(c, b.sent[-1])
+    c.tick()
+    assert c.snapshot(handle).terminal and c.snapshot(handle).planned_end_token == 12
+
+
 def test_timeout_between_reserve_and_claim_rolls_back():
     c, b, clock, h = setup("timeout")
     b.reserve_hook = lambda: setattr(clock, "now", 6)
@@ -675,17 +791,28 @@ def test_latency_snapshot_distinguishes_confirmed_window_from_final_query():
     clock.now = 3
     future.set_result(None)
     c.converge()
-    assert c.snapshot(h).query_latency_s == 3
-    assert c.snapshot(h).read_complete
-    assert not c.snapshot(h).terminal
+    snapshot = c.snapshot(h)
+    assert snapshot.query_latency_s == 3
+    assert snapshot.read_claimed
+    assert not snapshot.read_complete
+    assert not snapshot.terminal
+    assert snapshot.reusable_prefix_end_token == 0
     clock.now = 4
     c.converge()
     assert c.snapshot(h).query_latency_s == 3
     finish(c, b.sent[0])
+    snapshot = c.snapshot(h)
+    assert snapshot.read_complete
+    assert snapshot.reusable_prefix_end_token == 0
+    assert snapshot.inflight_bytes > 0
     clock.now = 5
     c.tick()
-    assert c.snapshot(h).read_latency_s == 3
-    assert c.snapshot(h).planned_start_token == 0
+    snapshot = c.snapshot(h)
+    assert snapshot.read_latency_s == 3
+    assert snapshot.planned_start_token == 0
+    assert snapshot.read_complete and snapshot.terminal
+    assert snapshot.reusable_prefix_end_token == 4
+    assert snapshot.inflight_bytes == 0
 
 
 def test_latency_snapshot_does_not_learn_partial_or_aborted_reads():
@@ -808,6 +935,11 @@ def test_progress_report_has_fresh_global_metrics_without_live_handles():
     snapshots, metrics = c.progress_report([h])
     assert snapshots[h].storage_metrics is metrics
     assert metrics["reserved_bytes"] == 42
+    assert metrics["capacity_bytes"] == c.max_reserved_bytes
+    c.max_reserved_bytes = 42
+    updated = c.storage_metrics()
+    assert updated["reserved_bytes"] == updated["capacity_bytes"] == 42
+    assert metrics["capacity_bytes"] != updated["capacity_bytes"]
     c.release(h)
     c.reserved_bytes = 0
     snapshots, metrics = c.progress_report([])
@@ -816,6 +948,26 @@ def test_progress_report_has_fresh_global_metrics_without_live_handles():
     snapshots, metrics = c.progress_report([h])
     assert not snapshots[h].lease_valid
     assert metrics["reserved_bytes"] == 0
+
+
+def test_owner_sample_is_new_even_for_identical_idle_metrics_and_rotates_generation(monkeypatch):
+    owner_ns = iter((10, 11, 12, 13))
+    monkeypatch.setattr("flexkv.prefetch.coordinator.time.monotonic_ns", lambda: next(owner_ns))
+    c, _, _, h = setup()
+    snapshots, legacy = c.progress_report([h])
+    assert snapshots[h].storage_metrics is legacy
+    _, first, first_stamp = c.progress_report([], include_recs_owner_sample=True)
+    snapshots, second, second_stamp = c.progress_report([h], include_recs_owner_sample=True)
+    assert first is second is legacy is snapshots[h].storage_metrics
+    assert first_stamp == (h.epoch, 10, 1, 11)
+    assert second_stamp == (h.epoch, 10, 2, 12)
+    c.stop_all("reset")
+    assert c.progress_report([], include_recs_owner_sample=True) == ({}, legacy, None)
+    c.epoch = "after-reset"
+    c.accepting = True
+    snapshots, third, third_stamp = c.progress_report([], include_recs_owner_sample=True)
+    assert snapshots == {} and third is first
+    assert third_stamp == ("after-reset", 13, 1, 13) and c.epoch != h.epoch
 
 
 def test_shared_storage_metrics_reject_mutation_and_pickle_as_legacy_dict():

@@ -7,6 +7,45 @@ from flexkv import c_ext
 
 
 HashType = NewType('HashType', int)
+HASH_BITS_LEGACY = 64
+HASH_BITS_WIDE = 128
+XXH64_PROTOCOL = 'xxh64-v1'
+XXH3_128_PROTOCOL = 'xxh3-128-v1'
+
+
+def require_hash128_native():
+    # No fallback to XXH64 or to the low word of a wide hash.
+    if getattr(c_ext, 'HASH128_ABI', None) != 1:
+        raise RuntimeError('XXH3-128 v1 requires a matching FlexKV native extension')
+
+
+def gen_hashes128(token_ids: np.ndarray, tokens_per_block: int,
+                  anchor: Optional[HashType] = None) -> np.ndarray:
+    """XXH3-128 chain, one native uint64 [low, high] row per block."""
+    require_hash128_native()
+    token_ids = np.require(token_ids, requirements=['C', 'A'])
+    if token_ids.dtype != np.int64:
+        raise TypeError(f'gen_hashes128: token_ids must be int64, got {token_ids.dtype}')
+    words = None
+    if anchor is not None:
+        if isinstance(anchor, (bool, np.bool_)) or not isinstance(anchor, (int, np.integer)):
+            raise TypeError('anchor must be an unsigned 128-bit integer')
+        anchor_int = int(anchor)
+        if not 0 <= anchor_int < (1 << 128):
+            raise ValueError('anchor must be an unsigned 128-bit integer')
+        words = (anchor_int & ((1 << 64) - 1), anchor_int >> 64)
+    return c_ext.gen_hashes128_numpy(token_ids, tokens_per_block, words)
+
+
+def digest_hash128(data: bytes) -> HashType:
+    require_hash128_native()
+    lo, hi = c_ext.digest_hash128(data)
+    return HashType((hi << 64) | lo)
+
+
+def hash128_row_to_int(row: np.ndarray) -> HashType:
+    return HashType((int(row[1]) << 64) | int(row[0]))
+
 
 def get_hash_size() -> int:
     return int(c_ext.get_hash_size())

@@ -99,7 +99,9 @@ def environment(module_name="_mamba_transport_spec"):
                TransferWorkerBase=object, _SGLANG_REQ_ID_UNSET=object(),
                _INT64=np.dtype("int64"), as_immutable_int64_tokens=lambda x: np.asarray(x, dtype=np.int64),
                RADIX_SWA_WINDOW_BLOCKS=8)
-    load("flexkv/external/mooncake_store_keys.py", env, {"build_layout_fingerprint"})
+    load("flexkv/external/mooncake_store_keys.py", env, {
+        "build_layout_fingerprint", "build_pp_draft_cache_namespace", "canonical_weights_identity",
+    })
     load("flexkv/common/storage.py", env, {"KVCacheLayout", "KVCacheLayoutType"})
     env["GLOBAL_CONFIG_FROM_ENV"] = types.SimpleNamespace(
         enable_layerwise_transfer=False, enable_radixshmem=False,
@@ -167,7 +169,8 @@ def connector():
     c.page_size = 4
     c.model_config, c.cache_config, _ = model_and_cache()
     c._sync_ctx = types.SimpleNamespace(is_sync_leader=True, needs_sync=False, pp_size=1,
-                                       is_cross_node_pp=False, should_send_slot_mapping_to_remote=False)
+                                       is_cross_node_pp=False, should_send_slot_mapping_to_remote=False,
+                                       all_reduce_minmax_values=lambda values: (values, values))
     c.kv_manager = MagicMock()
     c._inflight_stores = {}
     c._pending_lookups = {"req": 17}
@@ -651,7 +654,8 @@ class MambaWorkerRegistrationTests(unittest.TestCase):
                    build_compressors=lambda **kw: {"cpu_ssd": None, "gpu_cpu": None},
                    CPUSSDDiskTransferWorker=MagicMock(), CPURemoteTransferWorker=MagicMock(),
                    PcfsRemoteBackend=MagicMock(), MooncakeStoreBackend=MagicMock(),
-                   os=types.SimpleNamespace(pipe=lambda: (-1, -1)))
+                   os=types.SimpleNamespace(pipe=lambda: (-1, -1), getenv=os.getenv))
+        env["CPURemoteTransferWorker"].create_worker.side_effect = lambda **kwargs: MagicMock()
         load("flexkv/external/mooncake_store_keys.py", env, {"PoolKind"})
         load("flexkv/transfer/transfer_engine.py", env, {"TransferEngine"})
         def handle(tier, pool=PoolId.FULL_KV):
@@ -729,16 +733,28 @@ class MambaWorkerRegistrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine._worker_entry_for(types.SimpleNamespace(pool_id=PoolId.MAMBA, transfer_type=TransferType.DISK2D))
 
-    def test_mooncake_uses_mamba_namespace_without_duplicate_segment(self):
-        env, engine, _ = self.engine(mooncake=True)
+    def test_mooncake_uses_read_only_routes_without_duplicate_segments(self):
+        with patch.dict(os.environ, FLEXKV_MOONCAKE_ISOLATE_RW_WORKERS="1"):
+            env, engine, _ = self.engine(mooncake=True)
         calls = env["MooncakeStoreBackend"].call_args_list
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0].kwargs["pool_kind"], env["PoolKind"].KV)
-        self.assertEqual(calls[1].kwargs["pool_kind"], env["PoolKind"].MAMBA)
-        self.assertEqual(calls[1].kwargs["override_global_segment_size"], 0)
-        self.assertIs(engine._workers[PoolId.MAMBA][TransferType.H2REMOTE],
-                      engine._workers[PoolId.MAMBA][TransferType.REMOTE2H])
+        self.assertEqual(
+            [(c.kwargs["pool_kind"].name, c.kwargs["read_only"],
+              c.kwargs["override_global_segment_size"]) for c in calls],
+            [("KV", False, None), ("KV", True, 0), ("MAMBA", False, 0), ("MAMBA", True, 0)],
+        )
+        for pool in (PoolId.FULL_KV, PoolId.MAMBA):
+            routes = engine._workers[pool]
+            self.assertIsNot(routes[TransferType.H2REMOTE], routes[TransferType.REMOTE2H])
         env["PcfsRemoteBackend"].assert_not_called()
+
+    def test_mooncake_can_reuse_the_writable_worker(self):
+        with patch.dict(os.environ, FLEXKV_MOONCAKE_ISOLATE_RW_WORKERS="0"):
+            env, engine, _ = self.engine(mooncake=True)
+        calls = env["MooncakeStoreBackend"].call_args_list
+        self.assertEqual([c.kwargs["read_only"] for c in calls], [False, False])
+        for pool in (PoolId.FULL_KV, PoolId.MAMBA):
+            routes = engine._workers[pool]
+            self.assertIs(routes[TransferType.H2REMOTE], routes[TransferType.REMOTE2H])
 
     def test_cpu_only_registration_keeps_original_two_routes(self):
         def cpu_only(kwargs):
@@ -1255,6 +1271,16 @@ class MambaConnectorTests(unittest.TestCase):
                         True, 2048, "sharded", cp=cp, ring=True, draft_dtype=np.uint8,
                     )
 
+    def test_pp4_publisher_label_is_in_the_registered_namespace(self):
+        with patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1",
+                        SGLANG_FLEXKV_DECODE_L3_WEIGHTS_ID="same-generation",
+                        SGLANG_FLEXKV_DECODE_L3_NAMESPACE_LABEL=""):
+            unlabelled, _ = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
+            os.environ["SGLANG_FLEXKV_DECODE_L3_NAMESPACE_LABEL"] = "previous-release"
+            labelled, _ = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
+        self.assertTrue(unlabelled.startswith("sglang-pp-draft-cache-v2:"))
+        self.assertEqual(labelled, unlabelled + ":label:previous-release")
+
     def _check_pp4_draft_registration(self, joint, window, mode, cp=1, ring=False, draft_dtype=np.float16):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
         from flexkv.external.mooncake_store_keys import build_layout_fingerprint
@@ -1697,7 +1723,10 @@ class MambaLayerwiseConnectorTests(unittest.TestCase):
             "FlexKVLayerLoadingEvent", "FlexKVLayerDoneCounter", "FlexKVScatterChannel"})
         load("flexkv/integration/sglang/connector.py", self.env, {
             "FlexKVConnector", "_PendingLayerwiseLaunch", "_CacheOpContext"})
-        load("flexkv/server/request.py", self.env, {"LaunchPPStageLoadRequest", "Response"})
+        load("flexkv/server/request.py", self.env, {
+            "LaunchPPStageLoadRequest", "LaunchPPStageLoadResponse", "Response",
+            "launch_pp_stage_load_reply",
+        })
         load("flexkv/server/server.py", self.env, {"KVServer"})
 
     def make_connector(self, *, pp=True, leader=True):
