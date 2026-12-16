@@ -3,6 +3,9 @@
 import copy
 import ctypes
 import json
+import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
@@ -17,15 +20,148 @@ from flexkv.common.storage import KVCacheLayoutType
 from flexkv.external.mooncake_store_keys import (
     PoolKind,
     build_key,
-    build_layout_fingerprint,
+    build_pp_draft_cache_namespace,
 )
+from flexkv.integration.sglang import draft_cache
+from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
 
 ID = {"target": "glm5.3@revision-a", "draft": "dflash2@revision-b"}
 PAGE = 4
 
 
-def p_fixture(monkeypatch):
+def _synthetic_safetensors(path, name, payload):
+    header = json.dumps({name: {"dtype": "U8", "shape": [len(payload)],
+                               "data_offsets": [0, len(payload)]}}).encode()
+    header += b" " * (-len(header) % 8)
+    path.write_bytes(len(header).to_bytes(8, "little") + header + payload)
+
+
+@pytest.fixture
+def weights_fixture(tmp_path, monkeypatch):
+    monkeypatch.setattr(draft_cache.tempfile, "gettempdir", lambda: str(tmp_path))
+    target = tmp_path / "target"
+    draft = tmp_path / "draft"
+    for root in (target, draft):
+        root.mkdir()
+        (root / "config.json").write_text(json.dumps({"hidden_size": 8, "_name_or_path": str(root)}))
+    names = [f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)]
+    for name, key in zip(names, ("target.a", "target.b")):
+        _synthetic_safetensors(target / name, key, b"target")
+    index = target / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": dict(zip(("target.a", "target.b"), names))}))
+    _synthetic_safetensors(draft / "model.safetensors", "draft.a", b"draft")
+    args = NS(model_path=target, load_format="auto", speculative_algorithm="dflash",
+              speculative_draft_model_path=draft, speculative_draft_kv_cache_dtype="bf16")
+    return args, index, names
+
+
+def test_auto_weights_distinguish_actual_artifacts_and_settings(weights_fixture, tmp_path):
+    args, index, names = weights_fixture
+    detect = draft_cache.detect_glm53_weights_identity
+    actual = detect(args)
+    assert list(actual) == ["weights"] and actual["weights"].startswith("auto-v1:")
+    assert len(actual["weights"]) == len("auto-v1:") + 64
+    # The same files on another node can have different paths, symlinks, inodes,
+    # mtimes, local revisions and topology. None are content identity.
+    copied_target = shutil.copytree(args.model_path, tmp_path / "decode-target")
+    copied_draft = shutil.copytree(args.speculative_draft_model_path, tmp_path / "decode-draft")
+    (copied_target / "config.json").write_text('{"_name_or_path":"another","hidden_size":8}')
+    os.utime(copied_target / names[0], ns=(1, 1))
+    args_d = NS(model_path=copied_target, revision="different", pp_size=1, tp_size=8,
+                language_model_only=True, load_format="safetensors", speculative_algorithm="DFLASH",
+                speculative_draft_model_path=copied_draft, speculative_draft_model_revision="also-different",
+                speculative_draft_kv_cache_dtype="bfloat16")
+    assert detect(args_d) == actual
+    assert detect(NS(**{**vars(args), "speculative_algorithm": "DSPINE2"})) != actual
+    for settings in ({"dtype": "float16"}, {"quantization": "fp8"},
+                     {"speculative_draft_model_quantization": "fp8"},
+                     {"json_model_override_args": '{"rope_theta": 4}'},
+                     {"speculative_draft_window_size": 128}):
+        assert detect(NS(**{**vars(args), **settings})) != actual
+    assert detect(NS(**{**vars(args), "speculative_algorithm": None})) != actual
+    none = NS(model_path=args.model_path, speculative_algorithm="NONE")
+    assert detect(none) == detect(NS(**{**vars(none), "speculative_draft_model_path": "unused"}))
+    assert detect(NS(model_path=args.model_path, speculative_algorithm="NGRAM")) != actual
+
+    shard = args.model_path / names[0]
+    old_mtime = shard.stat().st_mtime_ns
+    _synthetic_safetensors(shard, "target.a", b"TARGET")
+    os.utime(shard, ns=(old_mtime, old_mtime))
+    assert detect(args) != actual  # even same inode, size and restored mtime
+    _synthetic_safetensors(shard, "target.a", b"target")
+    assert detect(args) == actual
+    draft = args.speculative_draft_model_path / "model.safetensors"
+    _synthetic_safetensors(draft, "draft.a", b"DRAFT")
+    assert detect(args) != actual
+    _synthetic_safetensors(draft, "draft.a", b"draft")
+    sidecar = draft.with_name("mask_embedding.pt")
+    sidecar.write_bytes(b"not a pickle -- identity must only hash bytes")
+    with_sidecar = detect(args)
+    assert with_sidecar != actual
+    sidecar.write_bytes(b"another mask embedding")
+    assert detect(args) not in (actual, with_sidecar)
+    sidecar.unlink()
+    assert detect(args) == actual
+    index.write_text(index.read_text() + "\n")
+    assert detect(args) != actual  # index bytes are an input too
+
+
+def test_auto_weights_deduplicates_concurrent_readers_and_uses_resolved_loader(weights_fixture, monkeypatch):
+    args, _, _ = weights_fixture
+    digest_file = draft_cache._file_content_digest
+    reads = []
+
+    def count(path, *args, **kwargs):
+        reads.append(path)
+        return digest_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(draft_cache, "_file_content_digest", count)
+    detect = draft_cache.detect_glm53_weights_identity
+    with ThreadPoolExecutor(max_workers=4) as ranks:
+        identities = list(ranks.map(detect, (args,) * 8))
+    assert identities.count(identities[0]) == 8 and len(reads) == len(set(reads)) == 3
+    # The effective draft loader can differ from both the raw declaration and
+    # the target loader; unsupported formats must not hash the adjacent .safetensors.
+    args._resolved_overrides = [("test", {"speculative_draft_load_format": "dummy"})]
+    with pytest.raises(ValueError, match="draft load format.*dummy"):
+        detect(args)
+    for load_format in ("dummy", "pt", "presharded", "bitsandbytes", "remote_instance"):
+        with pytest.raises(ValueError, match="target load format"):
+            detect(NS(**{**vars(args), "load_format": load_format}))
+    args._resolved_overrides = []
+    for settings in ({"weight_cache_mode": "client"}, {"model_loader_extra_config": '{"other_checkpoint": "x"}'},
+                     {"decrypted_config_file": "x"}, {"modelopt_checkpoint_restore_path": "x"}):
+        with pytest.raises(ValueError, match="overrides to the weight source"):
+            detect(NS(**{**vars(args), **settings}))
+
+
+@pytest.mark.parametrize("fault", ["missing_draft", "ambiguous", "corrupt", "wrong_index", "unsafe_index",
+                                  "duplicate_index", "nonregular_sidecar", "wrong_header_offsets"])
+def test_auto_weights_rejects_unverifiable_checkpoints(weights_fixture, fault):
+    args, index, names = weights_fixture
+    draft = args.speculative_draft_model_path / "model.safetensors"
+    if fault == "missing_draft":
+        args.speculative_draft_model_path = None
+    elif fault == "ambiguous":
+        shutil.copyfile(draft, draft.with_name("another.safetensors"))
+    elif fault == "corrupt":
+        draft.write_bytes(b"not a safetensors payload")
+    elif fault == "wrong_index":
+        index.write_text(json.dumps({"weight_map": {"target.x": names[0], "target.b": names[1]}}))
+    elif fault == "unsafe_index":
+        index.write_text(json.dumps({"weight_map": {"target.a": "../" + names[0]}}))
+    elif fault == "duplicate_index":
+        index.write_text('{"weight_map": {"target.a": "a", "target.a": "b"}}')
+    elif fault == "nonregular_sidecar":
+        draft.with_name("mask_embedding.pt").mkdir()
+    else:
+        draft.write_bytes(draft.read_bytes() + b"unaccounted bytes")
+    with pytest.raises(ValueError):
+        draft_cache.detect_glm53_weights_identity(args)
+
+
+def p_fixture(monkeypatch, *, identity=ID, label=""):
     monkeypatch.setattr(
         GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded"
     )
@@ -93,7 +229,7 @@ def p_fixture(monkeypatch):
         mooncake_store_pp_rank=0,
         mooncake_store_layout_version="deployment_explicit_v3",
     )
-    namespace = f"sglang-pp-draft-cache-v1:{build_layout_fingerprint(model, cache)}:{mamba.draft_tail_fingerprint}"
+    namespace = build_pp_draft_cache_namespace(model, cache, identity, label=label)
     linear_config = dict(num_heads=4, head_dim=4, short_conv_kernel_size=3)
 
     def describe():
@@ -103,10 +239,96 @@ def p_fixture(monkeypatch):
             namespace,
             formats,
             linear_config=linear_config,
-            identity=ID,
+            identity=identity,
+            namespace_label=label,
         )
 
     return model, cache, namespace, describe
+
+
+def test_publisher_auto_identity_and_legacy_are_separate(weights_fixture, monkeypatch):
+    args, _, _ = weights_fixture
+    args.disaggregation_mode = "prefill"
+    cfg = NS(hf_config=NS(architectures=["Glm5NextForConditionalGeneration"]))
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._pp_mamba_draft_cache = True
+    connector._decode_l3_weights_identity = None
+    connector._sync_ctx = NS(all_reduce_minmax_values=lambda words: (words, words), all_reduce_min=int)
+    monkeypatch.setenv("SGLANG_FLEXKV_DECODE_L3_WEIGHTS_ID", "manual-id-must-not-win")
+    monkeypatch.setenv("SGLANG_FLEXKV_DECODE_L3_LAYOUT_PATH", "old-layout.json")
+    connector._identify_glm53_cache_weights(args, cfg)
+    assert connector._decode_l3_joint_publication is True
+    assert connector._decode_l3_weights_identity is None
+    monkeypatch.delenv("SGLANG_FLEXKV_DECODE_L3_LAYOUT_PATH")
+    connector._identify_glm53_cache_weights(args, cfg)
+    identity = draft_cache.detect_glm53_weights_identity(args)
+    assert connector._decode_l3_weights_identity == identity
+    model, cache, namespace, _ = p_fixture(monkeypatch, identity=identity)
+    connector.model_config, connector.cache_config, connector.cache_format_namespace = model, cache, namespace
+    connector._decode_l3_stage_formats = ()
+    connector._decode_l3_linear_config = None
+    connector._decode_l3_namespace_label = ""
+    monkeypatch.setattr(GLM53DecodeL3Layout, "describe_prefill", lambda *_, **kwargs: kwargs["identity"])
+    assert connector.export_decode_l3_layout() == identity
+    with pytest.raises(ValueError, match="disagrees with the registered P publication"):
+        connector.export_decode_l3_layout(identity={"weights": "manual-id-must-not-win"})
+
+    args.speculative_algorithm = "EAGLE"
+    connector._identify_glm53_cache_weights(args, cfg)
+    assert connector._decode_l3_joint_publication is False
+    assert connector._decode_l3_weights_identity != identity
+    with pytest.raises(ValueError, match="compatible registered PP draft layout"):
+        connector.export_decode_l3_layout()
+
+    args.speculative_algorithm = None
+    connector._pp_mamba_draft_cache = False
+    connector._draft_cache_plan = None
+    connector._identify_glm53_cache_weights(args, cfg)
+    connector._set_plain_glm53_prefill_namespace()
+    assert connector.cache_format_namespace.startswith("sglang-glm53-prefill-v1:")
+    assert connector.cache_format_namespace.endswith(connector._decode_l3_weights_identity["weights"])
+    with pytest.raises(ValueError, match="compatible registered PP draft layout"):
+        connector.export_decode_l3_layout()
+
+    args.speculative_algorithm = "DFLASH"
+    args.speculative_draft_load_format = "dummy"
+    connector._pp_mamba_draft_cache = True
+    connector._decode_l3_weights_identity = None
+    with pytest.raises(ValueError, match="Cannot identify GLM5.3 FlexKV publication weights.*draft load format"):
+        connector._identify_glm53_cache_weights(args, cfg)
+    assert connector._decode_l3_weights_identity is None
+
+
+def test_auto_draft_fingerprint_uses_weights_and_geometry_not_paths(monkeypatch):
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.model_config = NS(pp_size=1, kv_dim=1)
+    connector.rank_info = NS(num_layers_per_pp_stage=1)
+    connector.cache_config = NS(mamba=None)
+    connector._pp_mamba_draft_cache = False
+    connector._attention_layer_ids = None
+    connector._is_dsv4 = False
+    connector.page_size = PAGE
+    connector._kvcache = NS(kv_buffer=[torch.empty((PAGE, 1, 2), dtype=torch.uint8)])
+    connector._draft_kv_pools = (NS(layer_num=1, kv_buffer=[torch.empty((PAGE, 1, 2), dtype=torch.uint8)]),)
+    monkeypatch.setenv("FLEXKV_MAMBA_DRAFT_TAIL", "0")
+    args = NS(model_path="first", revision="first", speculative_draft_model_path="draft-a", tp_size=1)
+
+    def fingerprint():
+        return connector._build_local_draft_cache_plan(args, None).fingerprint
+
+    connector._decode_l3_weights_identity = {"weights": "auto-v1:" + "a" * 64}
+    first = fingerprint()
+    args.model_path, args.revision, args.speculative_draft_model_path = "second", "second", "draft-b"
+    assert fingerprint() == first
+    args.tp_size = 2
+    assert fingerprint() != first
+    args.tp_size = 1
+    connector._decode_l3_weights_identity = {"weights": "auto-v1:" + "b" * 64}
+    assert fingerprint() != first
+    connector._decode_l3_weights_identity = None
+    legacy = fingerprint()
+    args.model_path = "first"
+    assert fingerprint() != legacy
 
 
 def d_fixture(device="cpu"):
@@ -207,6 +429,28 @@ def test_actual_mooncake_key_arguments_and_incremental_xxh64(monkeypatch):
     )
     with pytest.raises(ValueError):
         layout.new_hasher([namespace, *caller])
+
+
+def test_weight_generations_and_legacy_layout_are_isolated(monkeypatch):
+    model, cache, _, describe = p_fixture(monkeypatch)
+    desc = describe()
+    second = {**ID, "draft": "dflash2@revision-c"}
+    alt = p_fixture(monkeypatch, identity=second)[3]()
+    old_namespace = build_pp_draft_cache_namespace(model, cache)
+    old = {**desc, "schema_version": 1, "namespace": old_namespace}
+    tokens = np.arange(PAGE * 2, dtype=np.int64)
+    with pytest.raises(ValueError, match="schema"):
+        GLM53DecodeL3Layout.from_description(old, identity=ID)
+    with pytest.raises(ValueError):
+        GLM53DecodeL3Layout.from_description({**desc, "identity": second}, identity=second)
+    first = GLM53DecodeL3Layout.from_description(desc, identity=ID)
+    new = GLM53DecodeL3Layout.from_description(alt, identity=second)
+    caller = ["same-scope"]
+    for page, changed in zip(first.page_objects(tokens, caller), new.page_objects(tokens, caller)):
+        assert page.full.key != changed.full.key
+        assert page.state.key != changed.state.key
+        assert (page.full.size, page.state.size) == (changed.full.size, changed.state.size)
+    assert build_pp_draft_cache_namespace(model, cache, dict(reversed(list(ID.items())))) == desc["namespace"]
 
 
 def test_bound_pd_registrations_and_physical_page_coverage(monkeypatch):
@@ -359,7 +603,12 @@ def test_gather_matches_independent_p_order_and_scatter(monkeypatch):
 
 def test_unverified_geometry_and_partial_slots_fail_before_copy(monkeypatch):
     desc = p_fixture(monkeypatch)[3]()
-    for key, value in (("schema_version", 2), ("full_size", 1), ("state_tag", "wrong")):
+    for key, value in (
+        ("schema_version", 3),
+        ("full_size", 1),
+        ("state_tag", "wrong"),
+        ("key_protocol", "xxh3-128-v1"),
+    ):
         with pytest.raises(ValueError):
             GLM53DecodeL3Layout.from_description({**desc, key: value}, identity=ID)
     with pytest.raises(ValueError, match="identity"):

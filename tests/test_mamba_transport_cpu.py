@@ -99,7 +99,9 @@ def environment(module_name="_mamba_transport_spec"):
                TransferWorkerBase=object, _SGLANG_REQ_ID_UNSET=object(),
                _INT64=np.dtype("int64"), as_immutable_int64_tokens=lambda x: np.asarray(x, dtype=np.int64),
                RADIX_SWA_WINDOW_BLOCKS=8)
-    load("flexkv/external/mooncake_store_keys.py", env, {"build_layout_fingerprint"})
+    load("flexkv/external/mooncake_store_keys.py", env, {
+        "build_layout_fingerprint", "build_pp_draft_cache_namespace", "canonical_weights_identity",
+    })
     load("flexkv/common/storage.py", env, {"KVCacheLayout", "KVCacheLayoutType"})
     env["GLOBAL_CONFIG_FROM_ENV"] = types.SimpleNamespace(
         enable_layerwise_transfer=False, enable_radixshmem=False,
@@ -167,7 +169,8 @@ def connector():
     c.page_size = 4
     c.model_config, c.cache_config, _ = model_and_cache()
     c._sync_ctx = types.SimpleNamespace(is_sync_leader=True, needs_sync=False, pp_size=1,
-                                       is_cross_node_pp=False, should_send_slot_mapping_to_remote=False)
+                                       is_cross_node_pp=False, should_send_slot_mapping_to_remote=False,
+                                       all_reduce_minmax_values=lambda values: (values, values))
     c.kv_manager = MagicMock()
     c._inflight_stores = {}
     c._pending_lookups = {"req": 17}
@@ -1267,6 +1270,16 @@ class MambaConnectorTests(unittest.TestCase):
                     self._check_pp4_draft_registration(
                         True, 2048, "sharded", cp=cp, ring=True, draft_dtype=np.uint8,
                     )
+
+    def test_pp4_publisher_label_is_in_the_registered_namespace(self):
+        with patch.dict(os.environ, FLEXKV_MAMBA_DRAFT_TAIL="1",
+                        SGLANG_FLEXKV_DECODE_L3_WEIGHTS_ID="same-generation",
+                        SGLANG_FLEXKV_DECODE_L3_NAMESPACE_LABEL=""):
+            unlabelled, _ = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
+            os.environ["SGLANG_FLEXKV_DECODE_L3_NAMESPACE_LABEL"] = "previous-release"
+            labelled, _ = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
+        self.assertTrue(unlabelled.startswith("sglang-pp-draft-cache-v2:"))
+        self.assertEqual(labelled, unlabelled + ":label:previous-release")
 
     def _check_pp4_draft_registration(self, joint, window, mode, cp=1, ring=False, draft_dtype=np.float16):
         from flexkv.integration.sglang.draft_cache import build_draft_cache_plan, standard_target_groups
