@@ -25,7 +25,6 @@ from flexkv.common.hash_utils import Hasher, gen_hashes
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.external.mooncake_store_keys import (
     PoolKind, build_key, build_mamba_draft_tail_tag, build_pp_draft_cache_namespace,
-    canonical_weights_identity,
 )
 from flexkv.integration.sglang.draft_cache import _mha_page_rows, standard_target_groups
 from flexkv.transfer.template import compile_host_regions
@@ -111,7 +110,7 @@ class _Member:
 
 class GLM53DecodeL3Layout:
     @classmethod
-    def describe_prefill(cls, model, cache, namespace, stage_formats, *, linear_config, identity,
+    def describe_prefill(cls, model, cache, namespace, stage_formats, *, linear_config,
                          namespace_label=""):
         """Export from A's resolved PP/CP registration (identical on all P ranks)."""
         cfg = cache.mamba
@@ -148,7 +147,7 @@ class GLM53DecodeL3Layout:
         heads = _integer(linear_config["num_heads"], 1)
         dim = _integer(linear_config["head_dim"], 1)
         kernel = _integer(linear_config["short_conv_kernel_size"], 2)
-        value = dict(schema_version=2, identity=identity, page_size=cache.tokens_per_block,
+        value = dict(schema_version=3, page_size=cache.tokens_per_block,
                      model_dtype=str(model.dtype), kda=dict(heads=heads, dim=dim, kernel=kernel),
                      namespace=namespace, layout_version=cache.mooncake_store_layout_version,
                      draft_fingerprint=cfg.draft_tail_fingerprint,
@@ -158,29 +157,27 @@ class GLM53DecodeL3Layout:
         if namespace_label != "":
             value["namespace_label"] = namespace_label
         value = json.loads(json.dumps(value, allow_nan=False))
-        cls.from_description(value, identity=identity)
+        cls.from_description(value)
         return value
 
     @classmethod
-    def from_description(cls, description, *, identity):
+    def from_description(cls, description):
         """Validate a trusted description captured from P; never guess the key format."""
         try:
-            return cls(description, identity=identity)
+            return cls(description)
         except (AttributeError, KeyError, TypeError, OverflowError) as exc:
             raise ValueError("Invalid GLM5.3 Decode L3 layout description") from exc
 
-    def __init__(self, value, *, identity):
-        if (type(value["schema_version"]) is not int or value["schema_version"] != 2
-                or "key_protocol" in value or sys.byteorder != "little"
-                or canonical_weights_identity(value["identity"]) != canonical_weights_identity(identity)):
-            raise ValueError("Unsupported schema/byte order or mismatched weight identity")
+    def __init__(self, value):
+        if (type(value["schema_version"]) is not int or value["schema_version"] != 3
+                or "key_protocol" in value or sys.byteorder != "little"):
+            raise ValueError("Unsupported schema or byte order")
         self.page_size = _integer(value["page_size"], 2)
         self.draft_tail_pages = _integer(value["draft_tail_pages"], 1)
         self.cache_format_namespace = value["namespace"]
         self.layout_version = value["layout_version"]
         self.state_tag = value["state_tag"]
         if (not isinstance(self.cache_format_namespace, str)
-                or not self.cache_format_namespace.startswith("sglang-pp-draft-cache-v2:")
                 or "\x00" in self.cache_format_namespace
                 or not isinstance(self.layout_version, str) or not self.layout_version):
             raise ValueError("Invalid P namespace or layout version")
@@ -212,7 +209,7 @@ class GLM53DecodeL3Layout:
                                     pp_stage_num_layers=tuple(stage_widths),
                                     pp_stage_group_counts=tuple(map(len, full_groups)))
         expected_namespace = build_pp_draft_cache_namespace(
-            key_model, key_cache, identity, label=value.get("namespace_label", "")
+            key_model, key_cache, label=value.get("namespace_label", "")
         )
         if (self.full_size != _integer(value["full_size"], 1)
                 or self.state_size != _integer(value["state_size"], 1)

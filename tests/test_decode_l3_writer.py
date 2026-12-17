@@ -203,11 +203,11 @@ def test_full_only_layout_is_rejected_before_registration():
 
 
 def test_writer_uses_actual_glm53_bound_layout_and_legacy_keys(monkeypatch):
-    from test_glm53_decode_l3_layout_cpu import ID, d_fixture, p_fixture
+    from test_glm53_decode_l3_layout_cpu import d_fixture, p_fixture
 
     from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
 
-    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3](), identity=ID)
+    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3]())
     target, draft, _, _ = d_fixture()
     bound = layout.bind_sglang(target, draft)
     store = _Store()
@@ -741,7 +741,7 @@ def _mock_staging(writer, monkeypatch):
 
 
 def test_batch_gather_preserves_glm_bytes_after_source_reuse(writer_factory, monkeypatch):
-    from test_glm53_decode_l3_layout_cpu import ID, d_fixture, p_fixture
+    from test_glm53_decode_l3_layout_cpu import d_fixture, p_fixture
 
     from flexkv.integration.sglang.decode_l3_writer import _GATHER_TILE_BYTES, _device_gather_kernel
     from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
@@ -749,7 +749,7 @@ def test_batch_gather_preserves_glm_bytes_after_source_reuse(writer_factory, mon
     pytest.importorskip("triton")
     from triton.runtime.interpreter import InterpretedFunction
 
-    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3](), identity=ID)
+    layout = GLM53DecodeL3Layout.from_description(p_fixture(monkeypatch)[3]())
     target, draft, _, _ = d_fixture()
     bound = layout.bind_sglang(target, draft)
     writer, _, store = writer_factory(layout=bound, pages_per_step=4)
