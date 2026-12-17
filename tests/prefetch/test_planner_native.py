@@ -1056,6 +1056,8 @@ def test_bootstrap_preadmission_queries_under_tree_lock_and_adopts_same_context(
 
     sequence = SequenceMeta(env.tokens, 4)
     env.cpu.insert(sequence, env.cpu.take(2), num_insert_blocks=2)
+    # Production pool keys are strings even when the input is a uint64 hash.
+    env.engine.cache_engine.remote_cache_engine._build_pool_key = lambda h, kind: str(h)
     exists = Mock(side_effect=lambda keys: len(keys))
     env.planner._bootstrap_query_client = NS(batch_exists=exists)
     wake = threading.Event()

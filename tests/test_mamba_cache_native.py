@@ -195,3 +195,59 @@ def test_old_native_extension_fails_closed():
     # Missing methods are not silently treated as Full-only Mamba matches.
     assert hasattr(c_ext.CRadixTreeIndex, "set_mamba"), "Rebuild flexkv.c_ext for Mamba support"
     assert hasattr(c_ext.CMatchResult, "mamba_hit_blocks")
+
+
+def test_queued_probe_follows_live_checkpoint_without_promoting_lru():
+    from concurrent.futures import Future
+    from threading import RLock
+    from types import SimpleNamespace as NS
+
+    import torch
+    from flexkv.integration.sglang.connector import FlexKVConnector
+    from flexkv.kvmanager import KVManager
+    from flexkv.kvtask import KVTaskEngine
+    from flexkv.server.request import CpuPrefixProbeSpec
+
+    tree = c_ext.CRadixTreeIndex(2)
+    leaf = _insert(tree, 8)
+    tree.set_mamba(leaf, 0)
+    parent = tree.split_node(leaf, 2)
+    tree.set_mamba(parent, 1)
+    tree.promote_mamba(leaf)
+    engine = GlobalCacheEngine.__new__(GlobalCacheEngine)
+    engine.index_accel = True
+    engine.tokens_per_block = 2
+    engine._cache_tree_lock = RLock()
+    engine.cache_config = NS(enable_p2p_cpu=False, enable_cpu=True, enable_mamba_transfer=True)
+    engine.cpu_cache_engine = NS(index=tree, mamba_enabled=True)
+    spec = CpuPrefixProbeSpec(_seq(8).block_hashes, 0, 3, 2, mamba_aware=True)
+    assert engine.peek_cpu_prefix_batch([spec]) == ([4], [None])
+
+    def submit(fn, *args):
+        f = Future()
+        f.set_result(fn(*args))
+        return f
+
+    task = KVTaskEngine.__new__(KVTaskEngine)
+    task.shutdown = lambda: None  # No runtime thread or transport is created.
+    task.cache_engine = engine
+    task.cache_config = engine.cache_config
+    task._update_tasks = lambda timeout: None
+    task._runtime = NS(submit=submit, is_owner=True)
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode = False
+    manager.kv_task_engine = task
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.kv_manager = manager
+    connector._sync_ctx = NS(is_sync_leader=True)
+    connector._swa_kv_pool = None
+    connector._mamba_state_groups = [object()]
+    connector.page_size = 2
+    prefix = connector.prepare_tokenizer_prefix(np.arange(6))
+    assert connector.probe_tokenizer_prefix(prefix).result() == ([4], [None])
+    assert connector.submit_cpu_prefix_probe([("r", np.arange(6), None)]).result() == ([4], [None])
+    output = torch.empty(0, dtype=torch.int64)
+    assert tree.evict_mamba(output, 1) == 1
+    assert tree.drain_freed_mamba_slots() == [1]
+    assert connector.probe_tokenizer_prefix(prefix).result() == ([0], [None])
+    assert engine.peek_cpu_prefix_batch([spec]) == ([0], [None])

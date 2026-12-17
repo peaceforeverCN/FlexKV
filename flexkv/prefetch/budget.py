@@ -14,6 +14,7 @@ class PrefetchBudget:
     block_bytes: int
     swa_slot_bytes: int
     byte_limit: int
+    mamba_slot_bytes: int = 0
 
 
 def resolve_prefetch_budget(model, cache, *, cpu_blocks: Optional[int] = None,
@@ -46,7 +47,9 @@ def resolve_prefetch_budget(model, cache, *, cpu_blocks: Optional[int] = None,
         raise ValueError("cpu_blocks must be a nonnegative integer")
     capacity_blocks = max(0, cpu_blocks // 2 - 1)
     limit = min(configured_limit, capacity_blocks * block_bytes)
-    return PrefetchBudget(cache.tokens_per_block, block_bytes, swa_bytes, limit)
+    mamba = getattr(cache, "mamba", None)
+    state_bytes = int(mamba.snapshot_bytes or 0) if getattr(mamba, "enabled", False) else 0
+    return PrefetchBudget(cache.tokens_per_block, block_bytes, swa_bytes, limit, state_bytes)
 
 
 DEFAULT_STORAGE_BW_BPS = 4e9

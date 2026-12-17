@@ -36,6 +36,19 @@ flowchart LR
 
 `best_effort` 也不承诺立即返回：请求刚入队就成为调度候选时，可能加载 0 tokens；排队较久时，可能已加载完。普通 `poll` / `wait` 只观察状态，不会代替 scheduler 发送 `demand`。
 
+### 单机 PP 三阶段预取
+
+在已启用远端预取的单机 PP 服务上，内嵌 KVManager 支持由调度器在 tokenizer、bootstrap 和 waiting 三个阶段提交候选请求。需要支持该协议的 SGLang 调度器在所有 rank 调用 `connector.enable_queued_prefetch(pp_three_stage=True)`，并使用分段预取的 `timeout` 策略。
+
+```bash
+export FLEXKV_ENABLE_CHUNKED_PREFETCH=1
+export FLEXKV_PREFETCH_OPTIONS='{"policy":"timeout"}'
+```
+
+只有 PP0 的同步 leader 管理预取会话。各 rank 每拍共同调用一次 `sync_queued_prefetch`，空拍也要参与。之后各 rank 本地读取进度和等待决策。排序时的只读探测不锁定缓存，正式准入仍由原有查找流程确认并锁定可用前缀。对 Mamba 请求，可复用范围受有效检查点限制。
+
+此路径默认开启 `fallback_on_timeout`。到期后调度器可继续准入，即使最后一段读取已提交但尚未完成。后台仍会等待读取结束再释放占用的缓冲区。若希望等待已提交的读取完成，可在 `FLEXKV_PREFETCH_OPTIONS` 中显式设置 `"fallback_on_timeout": false`。
+
 ## 2. 几个名词
 
 | 名词 | 具体含义 |

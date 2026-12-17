@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from flexkv.integration.sglang.pp_prefetch import PPPrefetchMixin
 from flexkv.integration.sglang.comm import (
     CMD_LAYERWISE,
     FlexKVComm,
@@ -385,7 +386,7 @@ class FlexKVHostReleaseShim:
         )
 
 
-class FlexKVConnector:
+class FlexKVConnector(PPPrefetchMixin):
     """A FlexKV-side façade used by :class:`FlexKVRadixCache`.
 
     This class manages connection lifecycle and provides a small,
@@ -451,6 +452,7 @@ class FlexKVConnector:
         draft_kv_pools: Tuple[Any, ...] = (),
         pp_mamba_draft_cache: bool = False,
     ) -> None:
+        self._server_client_mode = GLOBAL_CONFIG_FROM_ENV.server_client_mode
         self._pp_mamba_draft_cache = pp_mamba_draft_cache
         self._decode_l3_linear_config = (
             getattr(getattr(sgl_model_config, "hf_text_config", None), "linear_attn_config", None)
@@ -482,6 +484,8 @@ class FlexKVConnector:
                 "policy",
                 getattr(server_args, "hicache_storage_prefetch_policy", "wait_complete"),
             )
+            if self.model_config.pp_size > 1 and opts["policy"] == "timeout":
+                opts.setdefault("fallback_on_timeout", True)
             self._chunked_prefetch_options = PrefetchOptions(**opts)
             self._chunked_prefetch_options.validate()
             self.cache_config.prefetch_options = opts
@@ -1083,6 +1087,12 @@ class FlexKVConnector:
                 try:
                     prepared = getattr(self, "_prepared_lookups", {}).get(rid)
                     active = getattr(self, "_prefetch_sessions", {}).get(rid)
+                    if self._queued_prefetch_enabled and rid in self._pp_visible:
+                        # Scope the lease to this attempt. The actual L2 match and
+                        # pin still happen atomically on the cache owner.
+                        job_id = self._pp_visible[rid]
+                        handle = self._pp_owner.state.handles.get(job_id)
+                        active = dict(handle=handle, ticket=job_id, admission=None, error=None)
                     if active is not None:
                         self._harvest_prefetch_admission(active)
                         prefix = active.get("prepared_prefix") or self._prepared_prefix_for(rid)
@@ -1260,12 +1270,17 @@ class FlexKVConnector:
             if settled is not None:
                 ticket, spans = settled
                 entry = getattr(self, "_prefetch_sessions", {}).get(rid)
-                if entry is not None and entry["ticket"] == ticket:
+                if self._queued_prefetch_enabled and self._pp_visible.get(rid) == ticket:
+                    self._prefetch_loaded_spans[rid] = tuple(spans)
+                    self._prefetch_loaded_tokens[rid] = sum(end - begin for begin, end in spans)
+                elif entry is not None and entry["ticket"] == ticket:
                     self._prefetch_sessions.pop(rid)
                     self._prefetch_loaded_spans[rid] = tuple(spans)
                     self._prefetch_loaded_tokens[rid] = sum(end - begin for begin, end in spans)
                     if self._sync_ctx.is_sync_leader:
                         self._retire_prefetch_admission(entry["admission"], entry.get("lookup"))
+            if self._queued_prefetch_enabled:
+                self._pp_forget(rid)
         return fkv_task_id, hit_length
 
     def agree_device_prefix_match(
@@ -3827,6 +3842,8 @@ class FlexKVConnector:
         return task_id
 
     def check_prefetch_progress(self, rid: str) -> bool:
+        if self._queued_prefetch_enabled:
+            return rid not in self._queued_prefetch_pending
         if self._uses_queued_prefetch():
             return self._check_chunked_prefetch(rid)
         if not self._prefetch_enabled:
@@ -3966,7 +3983,7 @@ class FlexKVConnector:
 
     @property
     def supports_queued_cpu_prefix_probe(self):
-        return bool(not self.has_mamba and self.is_prefetch_leader and self.kv_manager is not None
+        return bool(self.is_prefetch_leader and self.kv_manager is not None
                     and self.kv_manager.supports_queued_cpu_prefix_probe)
 
     @property
@@ -4018,6 +4035,7 @@ class FlexKVConnector:
         if self.supports_queued_cpu_prefix_probe:
             future = self.kv_manager.submit_cpu_prefix_probe(
                 prefixes, swa_aware=self._swa_kv_pool is not None,
+                **({"mamba_aware": True} if self.has_mamba else {}),
             )
             if future is not None:
                 return future
@@ -4262,6 +4280,8 @@ class FlexKVConnector:
 
     @property
     def has_queued_prefetch_commands(self):
+        if self._queued_prefetch_enabled:
+            return bool(self._pp_commands)
         return any(
             entry.get("admission") is not None and not entry["admission"].done()
             for entry in getattr(self, "_prefetch_sessions", {}).values()
@@ -4282,6 +4302,8 @@ class FlexKVConnector:
 
     @property
     def tokenizer_prefetch_state(self):
+        if self._queued_prefetch_enabled:
+            return self._pp_owner.state
         return {rid: self.local_prefetch_snapshot(rid)
                 for rid in tuple(getattr(self, "_prefetch_sessions", {}))}
 
@@ -5001,6 +5023,8 @@ class FlexKVConnector:
 
     def cancel_prefetch(self, rid: str, *, ticket: Optional[int] = None):
         self._assert_retrieve_release_safe(rid)
+        if self._queued_prefetch_enabled and ticket is None:
+            self._pp_forget(rid)
         if ticket is not None:
             if isinstance(ticket, bool) or not isinstance(ticket, int) or ticket < 0:
                 raise ValueError("prefetch ticket must be a nonnegative integer")
@@ -5208,6 +5232,8 @@ class FlexKVConnector:
             self.release_pending(rid)
         with self._prepared_lock():
             getattr(self, "_prepared_cpu_prefixes", {}).clear()
+        if self._queued_prefetch_enabled:
+            self._reset_pp_prefetch()
         self._early_prefetch_sync_entries = {}
         self._early_prefetch_sync_active = False
         getattr(self, "_early_prefetch_retired", set()).clear()

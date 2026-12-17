@@ -19,6 +19,7 @@ class CpuPrefixProbeSpec:
     block_end: int
     tokens_per_block: int
     swa_aware: bool = False
+    mamba_aware: bool = False
 
 
 @dataclass

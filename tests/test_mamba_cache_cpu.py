@@ -95,6 +95,7 @@ def _environment():
                DEVICE_TYPE=["CPU", "GPU", "SSD", "REMOTE"],
                _VALID_EVICTION_POLICIES={"lru", "lfu", "slru", "fifo", "mru", "filo"})
     _load("flexkv/common/pool.py", env, {"PoolId"})
+    _load("flexkv/common/hash_utils.py", env, {"HASH_BITS_LEGACY", "HASH_BITS_WIDE"})
     _load("flexkv/common/block.py", env, {"SequenceMeta", "_get_namespace_hash_key", "format_block_hash"})
     _load("flexkv/common/type.py", env)
     _load("flexkv/common/transfer.py", env)

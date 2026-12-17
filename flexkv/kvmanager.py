@@ -614,7 +614,12 @@ class KVManager:
                 raise RuntimeError("CPU probe hit outside requested range")
         return list(hits), list(errors)
 
-    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware=False):
+    def enable_queued_prefetch(self):
+        if self.server_client_mode:
+            raise ValueError("Queued PP prefetch requires an embedded cache owner")
+        return self.kv_task_engine.enable_queued_prefetch()
+
+    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware=False, mamba_aware=False):
         from queue import Full
         prefixes = tuple(prefixes)
         if len(prefixes) > 1024:
@@ -626,10 +631,13 @@ class KVManager:
         if not self.supports_queued_cpu_prefix_probe:
             return None
         if not self.server_client_mode:
-            return self.kv_task_engine.submit_cpu_prefix_probe(prefixes, swa_aware=swa_aware)
+            return self.kv_task_engine.submit_cpu_prefix_probe(
+                prefixes, swa_aware=swa_aware, mamba_aware=mamba_aware,
+            )
         try:
             submitted = self.dp_client.probe_control_async(
                 "_prepared_cpu_prefix_probe", prefixes=prefixes, swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}),
             )
         except Full:
             return None

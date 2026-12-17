@@ -1103,3 +1103,80 @@ def test_server_global_report_keeps_handle_ownership_and_stale_tombstones():
     with pytest.raises(ValueError, match="another client"):
         namespace["dispatch"](owner, NS(dp_client_id=1), "progress", {"handles": ["other"], "include_storage_metrics": True}, engine)
     assert engine.progress_prefetch.call_count == 1
+
+
+def test_pp_queue_partial_checkpoint_and_lease_lifecycle():
+    """A full transfer cursor is not sufficient for a Mamba prefix hit."""
+    from flexkv.prefetch.queued import BootstrapQuery, QueuedPrefetch, QueuedPrefetchRequest
+
+    class MambaBackend(Backend):
+        def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
+            assert options.mamba_aware and options.bootstrap_query
+            assert prepared_prefix is prefix
+            return object()
+
+        def result_end(self, context, committed):
+            return min(4, committed)
+
+    clock, backend, prefix = Clock(), MambaBackend(target=8), object()
+    c = PrefetchCoordinator(backend, clock=clock, result_ttl_s=2)
+    runtime = NS(stopping=False, error=None, call=lambda f: f())
+    owner = QueuedPrefetch(runtime, c)
+    job = QueuedPrefetchRequest(
+        7, "r", tuple(range(8)), PrefetchOptions(
+            policy="timeout", mamba_aware=True, bootstrap_query=True,
+        ), prepared_prefix=prefix, bootstrap_query=BootstrapQuery(),
+    )
+    assert owner._apply(0, (job,), ()) == {7}
+    assert owner.state.pending == {7}
+    c.tick()
+    owner.publish()
+    assert job.bootstrap_query.matched_tokens == 8
+    assert len(backend.sent) == 1
+    finish(c, backend.sent[0])
+    c.tick()
+    owner.publish()
+    assert not owner.state.pending
+    assert owner.state.ready[7].completed_prefix_end == 0
+    assert owner.state.ready[7].l3_loaded_spans == ((0, 4),)
+    assert not backend.releases
+    clock.now += 3
+    c.reap()
+    owner.publish()
+    assert not owner.state.ready and not owner.state.handles
+    assert len(backend.releases) == 1
+    owner.reset()
+    assert not owner._apply(0, (job,), ())
+    assert not c.sessions
+
+
+def test_pp_queue_owner_thread_and_release_without_polling():
+    import time
+    from flexkv.prefetch.queued import QueuedPrefetch, QueuedPrefetchRequest
+    from flexkv.prefetch.runtime import TaskRuntime
+
+    class Store(Backend):
+        def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
+            return object()
+
+    backend = Store(target=8)
+    c = PrefetchCoordinator(backend)
+    engine = NS(transfer_handles=[], _prefetch=c, _update_tasks=lambda timeout: None,
+                _reap_completed_tasks=lambda: None, _next_runtime_wakeup=lambda poll: poll)
+    runtime = TaskRuntime(engine)
+    owner = engine._queued_prefetch = QueuedPrefetch(runtime, c)
+    runtime.start()
+    try:
+        job = QueuedPrefetchRequest(3, "a", tuple(range(8)), PrefetchOptions(policy="timeout"))
+        assert owner.submit([job], set()).result(timeout=3) == {3}
+        runtime.call(lambda: finish(c, backend.sent[0]))
+        end = time.monotonic() + 3
+        while 3 not in owner.state.ready and time.monotonic() < end:
+            time.sleep(0.005)
+        assert owner.state.ready[3].completed_prefix_end == 8
+        assert not backend.releases
+        owner.submit([], {3}).result(timeout=3)
+        assert len(backend.releases) == 1
+        assert not owner.state.handles
+    finally:
+        runtime.stop()

@@ -329,6 +329,9 @@ class TaskRuntime:
                     self.engine._reap_completed_tasks()
                     prefetch = getattr(self.engine, "_prefetch", None)
                     submitted = prefetch.tick() if prefetch is not None else 0
+                    queued = getattr(self.engine, "_queued_prefetch", None)
+                    if queued is not None:
+                        queued.publish()
                     self._inline_calls = 0
                     self._maintenance_due = False
                     with self.changed:
