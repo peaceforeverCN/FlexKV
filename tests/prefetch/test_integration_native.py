@@ -1595,3 +1595,48 @@ def test_server_client_compact_put_and_count_only_real_planner(engine, tmp_path)
         stop.set()
         worker.join(5)
     assert not worker.is_alive() and not errors
+
+
+def test_pp_connector_uses_task_owner_for_admission_and_timeout(engine):
+    """Timeout may unblock admission, but inflight DMA must keep its lease."""
+    from test_coordinator import finish
+
+    manager = KVManager.__new__(KVManager)
+    manager.server_client_mode = False
+    manager.kv_task_engine = engine
+    c = FlexKVConnector.__new__(FlexKVConnector)
+    c._sync_ctx = NS(is_sync_leader=True, pp_size=4, needs_sync=False, is_cross_node_pp=False)
+    c._chunked_prefetch = c._prefetch_enabled = True
+    c._chunked_prefetch_options = PrefetchOptions(
+        policy="timeout", timeout_budget_s=2, fallback_on_timeout=True,
+    )
+    c.kv_manager = manager
+    c._mamba_state_groups = [object()]
+    c._swa_kv_pool = None
+    c.page_size = 2
+    c.enable_queued_prefetch(pp_three_stage=True)
+    owner = engine._queued_prefetch
+    job = c.make_queued_prefetch("test", np.arange(20), 0)
+    assert job.options.mamba_aware
+    assert c.submit_queued_prefetch([job], set())
+    runtime, coord = engine._runtime, engine._prefetch
+    runtime.call(lambda: None)
+    state, considered, *_ = c.observe_queued_prefetch()
+    assert considered == {job.job_id}
+    visible = [(job.job_id, job.rid)]
+    c.sync_queued_prefetch(state, visible)
+    assert not c.check_prefetch_progress("test")
+    runtime.call(setattr, coord.clock, "now", 3)
+    runtime.call(lambda: None)
+    state, *_ = c.observe_queued_prefetch()
+    c.sync_queued_prefetch(state, visible)
+    assert c.check_prefetch_progress("test")
+    assert job.job_id in state.fallback and job.job_id in state.pending
+    assert c.submit_queued_prefetch([], {job.job_id})
+    runtime.call(lambda: None)
+    assert not coord.backend.releases
+    runtime.call(finish, coord, coord.backend.sent[0])
+    runtime.call(lambda: None)
+    assert len(coord.backend.releases) == 1
+    assert owner.state.available_sessions == coord.max_sessions
+    assert not owner.state.handles

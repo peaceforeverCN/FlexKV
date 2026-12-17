@@ -79,7 +79,7 @@ class ControlClient:
                         sequence = prefix.sequence()
                         specs.append(CpuPrefixProbeSpec(
                             sequence.block_hashes, 0, sequence.num_blocks,
-                            prefix.tokens_per_block, payload["swa_aware"],
+                            prefix.tokens_per_block, payload["swa_aware"], payload.get("mamba_aware", False),
                         ))
                     action, payload = "cpu_prefix_probe", {"specs": specs}
                 elif action == "_prepared_put_match_batch":

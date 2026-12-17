@@ -61,6 +61,7 @@ class FlexKVScatterChannel(str, Enum):
     CPU_PREFIX_PROBE = "cpu_prefix_probe"
     EARLY_PREFETCH = "early_prefetch"
     LAYERWISE_BATCH = "layerwise_batch"
+    PREFETCH_BATCH = "prefetch_batch"
 
 
 _SCATTER_CHANNEL_OFFSETS = {
@@ -77,6 +78,7 @@ _SCATTER_CHANNEL_OFFSETS = {
     FlexKVScatterChannel.CPU_PREFIX_PROBE: 11,
     FlexKVScatterChannel.EARLY_PREFETCH: 12,
     FlexKVScatterChannel.LAYERWISE_BATCH: 13,
+    FlexKVScatterChannel.PREFETCH_BATCH: 14,
 }
 _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.LOOKUP: dict,
@@ -92,6 +94,7 @@ _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.CPU_PREFIX_PROBE: dict,
     FlexKVScatterChannel.EARLY_PREFETCH: dict,
     FlexKVScatterChannel.LAYERWISE_BATCH: dict,
+    FlexKVScatterChannel.PREFETCH_BATCH: dict,
 }
 
 _CONTROL_FRAME_SIZE = 4096

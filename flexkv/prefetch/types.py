@@ -90,6 +90,7 @@ class PrefetchOptions:
     min_load_tokens: int = 0
     bootstrap_query: bool = False
     mamba_aware: bool = False
+    fallback_on_timeout: bool = False
 
     def validate(self) -> None:
         from .policy import get_policy
@@ -97,6 +98,8 @@ class PrefetchOptions:
         get_policy(self.policy)
         if self.mamba_aware and self.swa_aware:
             raise ValueError("Joint SWA+Mamba prefetch is not supported")
+        if not isinstance(self.fallback_on_timeout, bool):
+            raise ValueError("fallback_on_timeout must be a boolean")
         if not isinstance(self.bootstrap_query, bool):
             raise ValueError("bootstrap_query must be a boolean")
         for name in ("chunk_max_blocks", "max_inflight_chunks"):

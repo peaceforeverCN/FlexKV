@@ -2837,7 +2837,15 @@ class KVTaskEngine(KVTaskManager):
         return bool(self._runtime is not None and self.cache_engine.index_accel
                     and not self.cache_config.enable_p2p_cpu)
 
-    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware=False):
+    @on_runtime
+    def enable_queued_prefetch(self):
+        from flexkv.prefetch.queued import QueuedPrefetch
+        self.prefetch_capabilities()
+        if getattr(self, "_queued_prefetch", None) is None:
+            self._queued_prefetch = QueuedPrefetch(self._runtime, self._prefetch)
+        return self._queued_prefetch
+
+    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware=False, mamba_aware=False):
         from queue import Full
         prefixes = tuple(prefixes)
         if len(prefixes) > 1024:
@@ -2845,18 +2853,18 @@ class KVTaskEngine(KVTaskManager):
         if not self.supports_queued_cpu_prefix_probe:
             return None
         try:
-            return self._runtime.submit(self._probe_prepared_cpu_prefixes, prefixes, swa_aware)
+            return self._runtime.submit(self._probe_prepared_cpu_prefixes, prefixes, swa_aware, mamba_aware)
         except Full:
             return None
 
-    def _probe_prepared_cpu_prefixes(self, prefixes, swa_aware):
+    def _probe_prepared_cpu_prefixes(self, prefixes, swa_aware, mamba_aware=False):
         from flexkv.server.request import CpuPrefixProbeSpec
         specs = []
         for prefix in prefixes:
             sequence = prefix.sequence()
             specs.append(CpuPrefixProbeSpec(
                 sequence.block_hashes.view(np.int64), 0, sequence.num_blocks,
-                prefix.tokens_per_block, swa_aware,
+                prefix.tokens_per_block, swa_aware, mamba_aware,
             ))
         return self.peek_cpu_prefix_batch(specs)
 

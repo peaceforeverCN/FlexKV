@@ -1879,3 +1879,115 @@ def test_prefetch_cap_transport_timeout_is_not_an_acknowledgement():
     snapshot = connector.local_prefetch_snapshot("r")
     assert snapshot["applied_target_cap"] is None and snapshot["error"] == "reply lost"
     assert not snapshot["terminal"] and not snapshot["read_complete"]
+
+
+def test_queued_pp_uses_one_frame_and_get_owns_lease_until_settlement():
+    from flexkv.prefetch.queued import QueuedPrefetchState
+
+    mailbox = _Mailbox()
+    owner = Mock(batch_limit=4)
+    owner.state = QueuedPrefetchState(("worker", 0), 4, frozenset({1}), {}, handles={1: 41})
+    manager = _Manager()
+    manager.enable_queued_prefetch = Mock(return_value=owner)
+    leader = _connector(manager, scatter=mailbox.leader)
+    follower = _connector(_Manager(), leader=False, scatter=mailbox.follower)
+    follower.kv_manager = None
+    for conn in (leader, follower):
+        conn._sync_ctx.pp_size = 4
+        conn._sync_ctx.is_cross_node_pp = False
+        conn._swa_kv_pool = None
+        conn._mamba_state_groups = [object()]
+        conn.enable_queued_prefetch(pp_three_stage=True)
+    job = leader.make_queued_prefetch("r", np.arange(8), 0, ["salt"])
+    assert job.options.mamba_aware and not job.options.swa_aware
+    job = leader.prepare_bootstrap_prefetch(job, np.arange(8))
+    f = Future()
+    owner.submit.return_value = f
+    assert leader.submit_queued_prefetch([job], set())
+    assert leader.inflight_queued_prefetch_job_ids == {1}
+    f.set_result({1})
+    assert leader.tokenizer_prefetch_state.pending == {1}
+    state, considered, *_ = leader.observe_queued_prefetch()
+    assert considered == {1}
+    assert not leader.observe_queued_prefetch()[1]
+    leader.sync_queued_prefetch(state, [(1, "r")])
+    follower.sync_queued_prefetch()
+    assert mailbox.channels == [FlexKVScatterChannel.PREFETCH_BATCH] * 2
+    manager.get_match_with_prefetch = Mock(return_value=(
+        91, np.array([True] * 4 + [False] * 4), ((2, 4),),
+    ))
+    for conn in (leader, follower):
+        for _ in range(20):
+            assert not conn.check_prefetch_progress("r")
+        assert conn.lookup_kv(np.arange(8), np.ones(8, dtype=np.bool_), rid="r",
+                              namespace=["salt"]) == (91, 4)
+        assert conn.peek_prefetch_loaded_span("r") == (2, 2)
+        assert conn.check_prefetch_progress("r")
+    assert mailbox.channels == [FlexKVScatterChannel.PREFETCH_BATCH] * 2 + [FlexKVScatterChannel.LOOKUP]
+    assert manager.get_match_with_prefetch.call_args.kwargs["handle"] == 41
+    assert manager.get_match_with_prefetch.call_args.kwargs["mamba_aware"]
+    assert owner.submit.call_count == 1
+    leader.submit_queued_prefetch([], set())
+    owner.submit.assert_called_with([], frozenset({1}))
+
+
+@pytest.mark.parametrize("slot,expected", [(7, 8), (0, 8), (-1, 0)])
+def test_pp_mamba_probe_requires_exact_live_checkpoint(slot, expected):
+    from threading import Lock
+    from flexkv.cache.cache_engine import GlobalCacheEngine
+    from flexkv.server.request import CpuPrefixProbeSpec
+
+    index = Mock()
+    index.match_prefix.return_value = SimpleNamespace(
+        num_matched_blocks=3, mamba_hit_blocks=2, last_mamba_node=SimpleNamespace(mamba_host_slot=slot),
+    )
+    engine = SimpleNamespace(
+        index_accel=True, tokens_per_block=4, _cache_tree_lock=Lock(),
+        cache_config=SimpleNamespace(enable_p2p_cpu=False, enable_cpu=True, enable_mamba_transfer=True),
+        cpu_cache_engine=SimpleNamespace(index=index, mamba_enabled=True),
+    )
+    spec = CpuPrefixProbeSpec(np.arange(5, dtype=np.int64), 0, 3, 4, mamba_aware=True)
+    assert GlobalCacheEngine.peek_cpu_prefix_batch(engine, [spec]) == ([expected], [None])
+    assert index.match_prefix.call_args.args[1:] == (3, False)
+    index.match_prefix.return_value.mamba_hit_blocks = 4
+    assert GlobalCacheEngine.peek_cpu_prefix_batch(engine, [spec]) == ([0], [None])
+
+
+def test_queued_pp_failed_enable_and_independent_cancellation():
+    from flexkv.prefetch.queued import QueuedPrefetchResult, QueuedPrefetchState
+
+    wire = _Mailbox()
+    owner = Mock()
+    owner.state = QueuedPrefetchState(
+        ("owner", 0), 1, frozenset(),
+        {7: QueuedPrefetchResult(8, 8, ((2, 8),))}, query_p90_s=0.005,
+    )
+    manager = _Manager()
+    manager.enable_queued_prefetch = Mock(return_value=owner)
+    leader = _connector(manager, scatter=wire.leader)
+    peer = _connector(_Manager(), leader=False, scatter=wire.follower)
+    for conn in (leader, peer):
+        conn._sync_ctx.pp_size = 4
+        conn._sync_ctx.is_cross_node_pp = False
+        with pytest.raises(RuntimeError, match="PP prefetch requires"):
+            conn.enable_queued_prefetch(pp_three_stage=False)
+        assert not conn._queued_prefetch_enabled
+    for conn in (leader, peer):
+        conn.enable_queued_prefetch(pp_three_stage=True)
+    assert leader.queued_prefetch_query_p90() == 0.005
+    assert peer.queued_prefetch_query_p90() is None
+
+    def tick(visible):
+        leader.sync_queued_prefetch(owner.state, visible)
+        peer.sync_queued_prefetch()
+        return [c.queued_prefetch_prefix_end("r", 8) for c in (leader, peer)]
+
+    assert tick([(7, "r")]) == [8, 8]
+    peer.cancel_prefetch("r")
+    assert tick([(7, "r")]) == [8, 8]
+    leader.cancel_prefetch("r")
+    assert leader.has_queued_prefetch_commands
+    assert tick([]) == [0, 0]
+    assert leader.submit_queued_prefetch([], ())
+    owner.submit.assert_called_once_with([], frozenset({7}))
+    assert not wire.messages

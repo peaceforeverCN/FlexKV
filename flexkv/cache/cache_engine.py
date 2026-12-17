@@ -3956,11 +3956,15 @@ class GlobalCacheEngine(MambaPlannerMixin):
                     raise ValueError("CPU probe bounds outside sequence")
                 if not isinstance(spec.swa_aware, bool):
                     raise ValueError("swa_aware must be bool")
+                mamba = getattr(spec, "mamba_aware", False)
+                if not isinstance(mamba, bool) or (mamba and spec.swa_aware):
+                    raise ValueError("Invalid Mamba probe mode")
                 cpu = self.cpu_cache_engine
                 usable = begin
                 if begin != end and cpu is not None and self.cache_config.enable_cpu:
                     hash_tensor = torch.from_numpy(hashes.view(np.int64).copy())
-                    match = cpu.index.match_prefix(hash_tensor, len(hashes), False)
+                    # Stop at the query boundary. A later state cannot be truncated.
+                    match = cpu.index.match_prefix(hash_tensor, end if mamba else len(hashes), False)
                     usable = min(int(match.num_matched_blocks), end)
                     if spec.swa_aware:
                         swa_end = int(getattr(match, "swa_hit_blocks", 0))
@@ -3971,6 +3975,15 @@ class GlobalCacheEngine(MambaPlannerMixin):
                             usable = begin
                         else:
                             usable = min(usable, swa_end)
+                    if mamba:
+                        checkpoint = int(match.mamba_hit_blocks)
+                        node = match.last_mamba_node
+                        if (self.cache_config.enable_mamba_transfer and cpu.mamba_enabled
+                                and begin < checkpoint <= usable and node is not None
+                                and int(node.mamba_host_slot) >= 0):
+                            usable = checkpoint
+                        else:
+                            usable = begin
                 hits.append(max(0, usable - begin) * self.tokens_per_block)
                 errors.append(None)
             except Exception as exc:
