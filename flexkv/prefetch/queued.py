@@ -98,6 +98,7 @@ class QueuedPrefetch:
         if generation != self.generation:
             return frozenset()
         c = self.coordinator
+        releases = frozenset(releases)
         for key in releases:
             item = self.jobs.pop(key, None)
             if item is not None:
@@ -105,6 +106,9 @@ class QueuedPrefetch:
         c.reap()
         considered = set()
         for job in candidates:
+            if job.job_id in releases:
+                considered.add(job.job_id)
+                continue
             if len(c.sessions) >= c.max_sessions:
                 break
             considered.add(job.job_id)
@@ -148,11 +152,15 @@ class QueuedPrefetch:
                 continue
             receipt = job.bootstrap_query
             if receipt is not None and session.target is not None:
-                receipt.matched_tokens = session.target
+                # The scheduler treats matched_tokens as the readiness signal.
                 receipt.no_load_needed = session.target <= session.start
+                receipt.matched_tokens = session.target
             if session.terminal_at is None:
                 handles[key] = handle
                 pending.add(key)
+                if job.options.fallback_on_timeout and session.reason == "deadline":
+                    fallback.add(key)
+                    continue
                 if job.options.fallback_on_timeout and session.deadline is not None:
                     # "complete" may only mean all reads were submitted. Do
                     # not block admission past the deadline while DMA drains.

@@ -399,9 +399,18 @@ class PrefetchCoordinator:
         if session.terminal_at is not None or session.reason is not None:
             self._finalize(session)
             return False
-        reason = get_policy(session.options.policy)(
-            "tick", self.clock(), session.deadline
-        )
+        deadline = session.deadline
+        # PP bootstrap has an independent metadata budget. Once the query
+        # settles, a queued reservation does not consume the read budget.
+        # seal() requests cancellation; _finalize still waits for actual drain.
+        if (
+            deadline is None
+            and session.options.bootstrap_query
+            and session.options.fallback_on_timeout
+            and not self._remote_query_settled(session)
+        ):
+            deadline = session.created + session.read_budget_s
+        reason = get_policy(session.options.policy)("tick", self.clock(), deadline)
         if reason:
             self.seal(session, reason)
             self._finalize(session)

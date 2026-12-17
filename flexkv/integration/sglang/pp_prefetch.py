@@ -21,7 +21,7 @@ class PPPrefetchMixin:
     def enable_queued_prefetch(self, *, pp_three_stage=False):
         """Negotiate once. Only the sync leader owns prefetch sessions."""
         ctx = self._sync_ctx
-        self._queued_prefetch_enabled = True
+        self._queued_prefetch_enabled = False
         self._pp_owner = None
         self._pp_commands = []
         self._pp_lock = Lock()
@@ -32,6 +32,9 @@ class PPPrefetchMixin:
         self._pp_waiting = set()
         self._queued_prefetch_pending = {}
         self._queued_prefetch_ready = {}
+        # Local lookup/cancel may forget a row between two broadcasts.
+        # Keep the previous wire image intact on every rank until the next delta.
+        self._pp_synced_ready = {}
         self._pp_visible = {}
         error = None
         if ctx.is_sync_leader:
@@ -45,6 +48,7 @@ class PPPrefetchMixin:
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
         self.sync_queued_prefetch(error=error)
+        self._queued_prefetch_enabled = True
 
     @property
     def is_queued_prefetch_leader(self):
@@ -134,7 +138,7 @@ class PPPrefetchMixin:
         self._pp_deadlines = deadlines
         # Retained spans can be large. Transmit them once per change, while
         # keeping the same single collective even on an empty scheduler tick.
-        previous = self._queued_prefetch_ready
+        previous = self._pp_synced_ready
         changed = {rid: result for rid, result in ready.items() if previous.get(rid) != result}
         return dict(pending=pending, ready=changed, retired=tuple(previous.keys() - ready.keys()),
                     waiting=waiting, fallback=fallback)
@@ -161,10 +165,11 @@ class PPPrefetchMixin:
             raise RuntimeError(frame["error"])
         self._queued_prefetch_pending = dict(frame.get("pending", {}))
         if "retired" not in frame:
-            self._queued_prefetch_ready.clear()
+            self._pp_synced_ready.clear()
         for rid in frame.get("retired", ()):
-            self._queued_prefetch_ready.pop(rid, None)
-        self._queued_prefetch_ready.update(frame.get("ready", {}))
+            self._pp_synced_ready.pop(rid, None)
+        self._pp_synced_ready.update(frame.get("ready", {}))
+        self._queued_prefetch_ready = self._pp_synced_ready.copy()
         self._pp_waiting = set(frame.get("waiting", ()))
         self._pp_visible = dict(self._queued_prefetch_pending)
         self._pp_visible.update(frame.get("fallback", {}))
@@ -219,4 +224,5 @@ class PPPrefetchMixin:
             self._pp_waiting.clear()
             self._pp_deadlines.clear()
             self._queued_prefetch_pending.clear()
+            self._pp_synced_ready.clear()
             self._queued_prefetch_ready.clear()

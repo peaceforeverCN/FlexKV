@@ -4087,6 +4087,8 @@ class FlexKVConnector(PPPrefetchMixin):
         return ordered[(9 * len(ordered) - 1) // 10]
 
     def queued_prefetch_query_p90(self):
+        if self._queued_prefetch_enabled:
+            return self._pp_owner.state.query_p90_s if self._pp_owner is not None else None
         return self._prefetch_latency_p90(getattr(self, "_prefetch_query_latency", ()))
 
     def queued_prefetch_read_p90(self):
@@ -4281,7 +4283,8 @@ class FlexKVConnector(PPPrefetchMixin):
     @property
     def has_queued_prefetch_commands(self):
         if self._queued_prefetch_enabled:
-            return bool(self._pp_commands)
+            with self._pp_lock:
+                return bool(self._pp_commands or self._pp_releases)
         return any(
             entry.get("admission") is not None and not entry["admission"].done()
             for entry in getattr(self, "_prefetch_sessions", {}).values()

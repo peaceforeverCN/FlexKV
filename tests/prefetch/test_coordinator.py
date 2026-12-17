@@ -1180,3 +1180,36 @@ def test_pp_queue_owner_thread_and_release_without_polling():
         assert not owner.state.handles
     finally:
         runtime.stop()
+
+
+def test_pp_queue_bootstrap_timeout_does_not_release_a_running_query():
+    from concurrent.futures import Future
+    from flexkv.prefetch.queued import BootstrapQuery, QueuedPrefetch, QueuedPrefetchRequest
+
+    future = Future()
+    future.set_running_or_notify_cancel()
+    clock, b = Clock(), Backend(target=8)
+    b.begin = lambda *args, **kwargs: NS(future=future)
+    b.cancel_query = lambda ctx: ctx.future.cancel()
+    b.metadata_ready = False
+    c = PrefetchCoordinator(b, clock=clock)
+    owner = QueuedPrefetch(NS(stopping=False, error=None), c)
+    job = QueuedPrefetchRequest(
+        3, "r", tuple(range(8)), PrefetchOptions(
+            policy="timeout", bootstrap_query=True, timeout_budget_s=5, fallback_on_timeout=True,
+        ), bootstrap_query=BootstrapQuery(),
+    )
+    assert owner._apply(0, [job], []) == {3}
+    c.tick()
+    owner.publish()
+    assert owner.state.pending == {3} and not owner.state.fallback
+    clock.now = 6
+    c.tick()
+    owner.publish()
+    assert owner.state.fallback == {3} and not b.sent and not b.releases
+    # A delayed submission cannot revive a cancelled job in the same command.
+    assert owner._apply(0, [job], [3]) == {3}
+    assert not owner.jobs and not b.releases and not c.drained
+    future.set_result(None)
+    c.tick()
+    assert len(b.releases) == 1 and c.drained and not b.sent
