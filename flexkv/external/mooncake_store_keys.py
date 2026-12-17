@@ -18,7 +18,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
-import json
 from numbers import Integral
 from typing import Any, Optional, Union
 
@@ -156,18 +155,8 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
-def canonical_weights_identity(identity: dict[str, str]) -> str:
-    if not isinstance(identity, dict) or not identity or any(
-        not isinstance(k, str) or not k or not isinstance(v, str)
-        or not v or v.strip() != v or "\x00" in v or "\x00" in k
-        for k, v in identity.items()
-    ):
-        raise ValueError("An explicit immutable deployment/weight identity is required")
-    return json.dumps(identity, sort_keys=True, separators=(",", ":"))
-
-
 def build_pp_draft_cache_namespace(
-    model_config: Any, cache_config: Any, identity: Optional[dict[str, str]] = None,
+    model_config: Any, cache_config: Any,
     *, draft_fingerprint: Optional[str] = None, label: str = "",
 ) -> str:
     if (not isinstance(label, str) or len(label) > 64
@@ -175,12 +164,7 @@ def build_pp_draft_cache_namespace(
         raise ValueError("Invalid PP draft cache namespace label")
     layout = build_layout_fingerprint(model_config, cache_config)
     draft = cache_config.mamba.draft_tail_fingerprint if draft_fingerprint is None else draft_fingerprint
-    if identity is None:
-        if label:
-            raise ValueError("A PP draft cache namespace label requires a weight identity")
-        return f"sglang-pp-draft-cache-v1:{layout}:{draft}"
-    digest = hashlib.sha256(canonical_weights_identity(identity).encode()).hexdigest()
-    namespace = f"sglang-pp-draft-cache-v2:{layout}:{draft}:weights:{digest}"
+    namespace = f"sglang-pp-draft-cache-v1:{layout}:{draft}"
     return f"{namespace}:label:{label}" if label else namespace
 
 

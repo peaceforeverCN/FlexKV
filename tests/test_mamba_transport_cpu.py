@@ -100,7 +100,7 @@ def environment(module_name="_mamba_transport_spec"):
                _INT64=np.dtype("int64"), as_immutable_int64_tokens=lambda x: np.asarray(x, dtype=np.int64),
                RADIX_SWA_WINDOW_BLOCKS=8)
     load("flexkv/external/mooncake_store_keys.py", env, {
-        "build_layout_fingerprint", "build_pp_draft_cache_namespace", "canonical_weights_identity",
+        "build_layout_fingerprint", "build_pp_draft_cache_namespace",
     })
     load("flexkv/common/storage.py", env, {"KVCacheLayout", "KVCacheLayoutType"})
     env["GLOBAL_CONFIG_FROM_ENV"] = types.SimpleNamespace(
@@ -125,6 +125,7 @@ def environment(module_name="_mamba_transport_spec"):
     load("flexkv/transfer/region_batch.py", env, {"RegionSpec"})
     load("flexkv/transfer/workers/gpu_cpu.py", env, {"_Pool", "GPUCPUTransferWorker", "_validate_multi_group_chunk_layout"})
     load("flexkv/transfer/worker_op.py", env, {"WorkerTransferOp"})
+    load("flexkv/integration/sglang/pp_prefetch.py", env, {"PPPrefetchMixin"})
     load("flexkv/integration/sglang/connector.py", env, {"FlexKVConnector", "_PendingRetrieve",
         "_CacheOpContext", "_StoreAdmission", "_IndexerBufferGroup", "_status_value", "_is_terminal_status",
         "_arrival_lookup_opt_in"})
@@ -1278,7 +1279,8 @@ class MambaConnectorTests(unittest.TestCase):
             unlabelled, _ = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
             os.environ["SGLANG_FLEXKV_DECODE_L3_NAMESPACE_LABEL"] = "previous-release"
             labelled, _ = self._check_pp4_draft_registration(True, 2048, "sharded", cp=2)
-        self.assertTrue(unlabelled.startswith("sglang-pp-draft-cache-v2:"))
+        self.assertTrue(unlabelled.startswith("sglang-pp-draft-cache-v1:"))
+        self.assertNotIn(":weights:", unlabelled)
         self.assertEqual(labelled, unlabelled + ":label:previous-release")
 
     def _check_pp4_draft_registration(self, joint, window, mode, cp=1, ring=False, draft_dtype=np.float16):
@@ -1661,18 +1663,22 @@ class MambaConnectorTests(unittest.TestCase):
                 c.model_config.cp_size = 2
                 c._sync_ctx.needs_sync = True
                 c._sync_ctx.all_reduce_min = lambda value, **_: value
-                remote_words = np.frombuffer(c._full_page_digest(remote), dtype="<u4").tolist()
+
+                def vote(pages):
+                    words = np.frombuffer(c._full_page_digest(pages), dtype="<u4").tolist()
+                    # Store uses a presence bit and eight words for each of FULL and Draft.
+                    return [13, *words] if op == "restore" else [13, 1, *words, *([0] * 9)]
+
                 c._sync_ctx.all_reduce_minmax_values = MagicMock(
-                    side_effect=lambda values, **_: (values, [13, *remote_words]))
+                    side_effect=lambda values, **_: (values, vote(remote)))
                 with self.assertRaisesRegex((RuntimeError, ValueError), "Full pages"):
                     if op == "restore":
                         c.retrieve_kv_launch("req", local, state_slot=13)
                     else:
                         c.submit_store_kv_batch([dict(rid="store", token_ids=[1, 2, 3, 4],
                                                      kv_indices=local, state_slot=13)])
-                local_words = np.frombuffer(c._full_page_digest(local), dtype="<u4").tolist()
-                c._sync_ctx.all_reduce_minmax_values.assert_called_once_with([13, *local_words], skip_pp=True)
-                self.assertNotEqual(local_words, remote_words)
+                c._sync_ctx.all_reduce_minmax_values.assert_called_once_with(vote(local), skip_pp=True)
+                self.assertNotEqual(vote(local), vote(remote))
                 c.kv_manager.launch.assert_not_called()
                 c.kv_manager.put_match_batch_async.assert_not_called()
 

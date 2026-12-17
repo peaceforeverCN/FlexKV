@@ -563,8 +563,6 @@ class FlexKVConnector(PPPrefetchMixin):
         self._draft_cache_plan = None
         self._draft_kv_pools = tuple(draft_kv_pools)
         self.cache_format_namespace = None
-        self._decode_l3_weights_identity = None
-        self._decode_l3_joint_publication = None
         self._deduplicate_indexer_group = os.getenv(
             "FLEXKV_DEDUP_INDEXER_GROUP", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}
@@ -586,7 +584,7 @@ class FlexKVConnector(PPPrefetchMixin):
         kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
         if self._pp_mamba_draft_cache:
             self._validate_pp_mamba_draft_cache()
-        self._identify_glm53_cache_weights(server_args, sgl_model_config)
+        self._configure_glm53_cache(server_args, sgl_model_config)
         plan_error = None
         if self._draft_kv_pools:
             try:
@@ -604,7 +602,7 @@ class FlexKVConnector(PPPrefetchMixin):
                 raise ValueError("Invalid or inconsistent FlexKV PP tail draft cache layout") from plan_error
         if self._draft_cache_plan is not None:
             if not self._pp_mamba_draft_cache:
-                prefix = ("sglang-draft-cache-v1:" if self._decode_l3_weights_identity is None
+                prefix = ("sglang-draft-cache-v1:" if not self._glm53_layout_cache
                           else "sglang-glm53-draft-cache-v1:")
                 self.cache_format_namespace = prefix + self._draft_cache_plan.fingerprint
             self._dsv4_layer_groups = self._draft_cache_plan.full_groups
@@ -6022,62 +6020,30 @@ class FlexKVConnector(PPPrefetchMixin):
             )
         )
 
-    def _identify_glm53_cache_weights(self, server_args, sgl_model_config):
-        from flexkv.integration.sglang.draft_cache import (
-            _identity_arg, detect_glm53_weights_identity, normalize_glm53_speculative_algorithm,
-        )
+    def _configure_glm53_cache(self, server_args, sgl_model_config):
+        from flexkv.integration.sglang.draft_cache import _resolved_arg
 
         hf_config = getattr(sgl_model_config, "hf_config", None)
-        if "Glm5NextForConditionalGeneration" not in (getattr(hf_config, "architectures", None) or ()):
-            return
-        is_prefill = _identity_arg(server_args, "disaggregation_mode") == "prefill"
-        if not is_prefill and not (self._pp_mamba_draft_cache or self._draft_kv_pools):
-            return
-        algorithm = normalize_glm53_speculative_algorithm(_identity_arg(server_args, "speculative_algorithm"))
-        is_joint_candidate = (is_prefill and self._pp_mamba_draft_cache and algorithm == "DFLASH"
-                              and not _identity_arg(server_args, "enable_pd_role_switch", False))
-        self._decode_l3_joint_publication = is_joint_candidate
-        # Only the existing PP DFLASH contract supports an explicitly supplied
-        # legacy layout. Ordinary and alternate-draft GLM5.3 caches are scoped
-        # by automatic identity but are not Decode L3 publishers.
-        auto = not (is_joint_candidate and os.getenv("SGLANG_FLEXKV_DECODE_L3_LAYOUT_PATH", ""))
-
-        # Agree on mode before any rank hashes or starts registering cache keys.
-        low, high = self._sync_ctx.all_reduce_minmax_values((int(auto),))
-        if low != high:
-            raise ValueError("P ranks disagree on automatic vs legacy FlexKV weight identity")
-        if not auto:
-            return
-        identity = None
-        error = None
-        try:
-            identity = detect_glm53_weights_identity(server_args)
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            error = exc
-        all_identified = self._sync_ctx.all_reduce_min(int(error is None))
-        if not all_identified or error is not None:
-            detail = f": {error}" if error is not None else " on another P rank"
-            raise ValueError("Cannot identify GLM5.3 FlexKV publication weights" + detail) from error
-        digest = identity["weights"].removeprefix("auto-v1:")
-        low, high = self._sync_ctx.all_reduce_minmax_values(
-            tuple(int(digest[i:i + 8], 16) for i in range(0, len(digest), 8))
+        is_glm53 = "Glm5NextForConditionalGeneration" in (getattr(hf_config, "architectures", None) or ())
+        is_prefill = _resolved_arg(server_args, "disaggregation_mode") == "prefill"
+        self._glm53_layout_cache = bool(
+            is_glm53 and (is_prefill or self._pp_mamba_draft_cache or self._draft_kv_pools)
         )
-        if low != high:
-            raise ValueError("P ranks disagree on the automatically identified GLM5.3 weights")
-        self._decode_l3_weights_identity = identity
+        algorithm = _resolved_arg(server_args, "speculative_algorithm")
+        self._decode_l3_joint_publication = (
+            is_glm53 and is_prefill and self._pp_mamba_draft_cache
+            and str(getattr(algorithm, "name", algorithm)).strip().upper() == "DFLASH"
+            and not _resolved_arg(server_args, "enable_pd_role_switch", False)
+        )
 
     def _set_plain_glm53_prefill_namespace(self):
-        if (self._decode_l3_weights_identity is None or self._pp_mamba_draft_cache
+        if (not self._glm53_layout_cache or self._pp_mamba_draft_cache
                 or self._draft_cache_plan is not None):
             return
         from flexkv.external.mooncake_store_keys import build_layout_fingerprint
 
-        # Plain GLM5.3 P caches are scoped too, but have no joint P/D
-        # layout contract and must never use an unversioned legacy key.
         layout = build_layout_fingerprint(self.model_config, self.cache_config)
-        self.cache_format_namespace = (
-            f"sglang-glm53-prefill-v1:{layout}:{self._decode_l3_weights_identity['weights']}"
-        )
+        self.cache_format_namespace = f"sglang-glm53-prefill-v1:{layout}"
 
     def _build_local_draft_cache_plan(self, server_args, indexer_group):
         from flexkv.integration.sglang.draft_cache import (
@@ -6117,23 +6083,27 @@ class FlexKVConnector(PPPrefetchMixin):
             if self._supports_mamba_draft_tail(ring=bool(getattr(pool, "dflash2_ring_format", None))):
                 window = getattr(pool, "flexkv_draft_window_tokens",
                                  getattr(getattr(pool, "draft_ring_meta", None), "window_size", 0))
-        geometry_keys = (
-            "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
+        topology_keys = (
             "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
             "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size",
         )
-        weights = getattr(self, "_decode_l3_weights_identity", None)
-        if weights is not None:
-            from flexkv.integration.sglang.draft_cache import _identity_arg
+        if getattr(self, "_glm53_layout_cache", False):
+            from flexkv.integration.sglang.draft_cache import _resolved_arg
 
-            # Dtypes and normalized speculation already enter the weight digest;
-            # the plan captures the actual buffer geometry and P topology.
-            identity = {key: _identity_arg(server_args, key) for key in geometry_keys[2:]}
-            identity.update(weights)
+            # The physical pools and Ring describe the encoding. Neither the
+            # target nor the draft checkpoint contributes to GLM cache keys.
+            identity = {key: _resolved_arg(server_args, key) for key in topology_keys}
+            # FP8 variants can share the same uint8 backing buffers.
+            identity["kv_cache_dtype"] = str(getattr(target_pool, "dtype", None))
+            identity["dsa_kv_cache_store_fp8"] = bool(getattr(target_pool, "dsa_kv_cache_store_fp8", False))
+            identity["speculative_draft_kv_cache_dtype"] = [
+                str(getattr(pool, "dtype", None)) for pool in self._draft_kv_pools
+            ]
         else:
             legacy_keys = ("model_path", "revision", "speculative_algorithm",
-                           "speculative_draft_model_path", "speculative_draft_model_revision")
-            identity = {key: getattr(server_args, key, None) for key in (*legacy_keys, *geometry_keys)}
+                           "speculative_draft_model_path", "speculative_draft_model_revision",
+                           "kv_cache_dtype", "speculative_draft_kv_cache_dtype")
+            identity = {key: getattr(server_args, key, None) for key in (*legacy_keys, *topology_keys)}
         return build_draft_cache_plan(
             target_pool=target_pool, draft_pools=self._draft_kv_pools,
             target_layers=target_layers, page_size=self.page_size,
@@ -6800,14 +6770,10 @@ class FlexKVConnector(PPPrefetchMixin):
                 from flexkv.external.mooncake_store_keys import build_pp_draft_cache_namespace
 
                 label = os.getenv("SGLANG_FLEXKV_DECODE_L3_NAMESPACE_LABEL", "")
-                identity = getattr(self, "_decode_l3_weights_identity", None)
-                if identity is None:
-                    weights_id = os.getenv("SGLANG_FLEXKV_DECODE_L3_WEIGHTS_ID", "").strip()
-                    identity = {"weights": weights_id} if weights_id else None
                 namespace_error = None
                 try:
                     namespace = build_pp_draft_cache_namespace(
-                        model_config, self.cache_config, identity,
+                        model_config, self.cache_config,
                         draft_fingerprint=tail_fingerprint, label=label,
                     )
                 except (RuntimeError, ValueError) as exc:
@@ -6823,7 +6789,7 @@ class FlexKVConnector(PPPrefetchMixin):
                 if namespace_error is not None:
                     raise namespace_error
                 if low != high:
-                    raise ValueError("P ranks disagree on the FlexKV layout, weight identity or namespace label")
+                    raise ValueError("P ranks disagree on the FlexKV layout or namespace label")
                 self.cache_format_namespace = namespace
                 self._decode_l3_namespace_label = label
                 self._decode_l3_stage_formats = tuple(stage[7] for stage in gathered)
@@ -6847,21 +6813,16 @@ class FlexKVConnector(PPPrefetchMixin):
             raise RuntimeError("Cannot acquire a Decode L3 Store from a closed connector")
         return DecodeL3Store.from_config(self.cache_config)
 
-    def export_decode_l3_layout(self, *, identity=None):
+    def export_decode_l3_layout(self):
         """Describe the P Mooncake objects without opening another cache or Store."""
         from flexkv.integration.sglang.glm53_decode_l3_layout import GLM53DecodeL3Layout
 
         if (not getattr(self, "_pp_mamba_draft_cache", False)
                 or getattr(self, "_decode_l3_joint_publication", None) is False):
             raise ValueError("GLM5.3 joint Decode L3 requires a compatible registered PP draft layout")
-        registered = getattr(self, "_decode_l3_weights_identity", None)
-        if registered is not None:
-            if identity is not None and identity != registered:
-                raise ValueError("Decode L3 identity disagrees with the registered P publication")
-            identity = registered
         return GLM53DecodeL3Layout.describe_prefill(
             self.model_config, self.cache_config, self.cache_format_namespace,
-            self._decode_l3_stage_formats, linear_config=self._decode_l3_linear_config, identity=identity,
+            self._decode_l3_stage_formats, linear_config=self._decode_l3_linear_config,
             namespace_label=self._decode_l3_namespace_label,
         )
 

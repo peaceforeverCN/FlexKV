@@ -8,6 +8,7 @@ import ctypes
 import itertools
 import types
 import unittest
+from numbers import Integral
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -15,7 +16,7 @@ import numpy as np
 from test_mamba_transport_cpu import Tensor, environment, load
 
 E = environment("_mamba_l3_protocol_spec")
-E.update(StorageBackend=object, is_mooncake_fault_inject_enabled=lambda: False)
+E.update(StorageBackend=object, Integral=Integral, is_mooncake_fault_inject_enabled=lambda: False)
 load("flexkv/common/type.py", E, {"MatchResultAccel"})
 load("flexkv/external/mooncake_store_keys.py", E)
 load("flexkv/external/mooncake_store_utils.py", E, {"MooncakeStoreCacheEngine"})
@@ -424,7 +425,7 @@ class MambaMooncakeTests(unittest.TestCase):
     def test_empty_probe_and_short_sdk_result(self):
         store = MemoryStore()
         p = probe(store)
-        match = p.match(types.SimpleNamespace(num_blocks=0))
+        match = p.match(types.SimpleNamespace(num_blocks=0, block_hashes=np.empty(0, dtype=np.uint64)))
         self.assertEqual(match.mamba_hit_blocks, 0)
         self.assertEqual(store.calls, [])
         store.batch_exists_impl = lambda _: [1]
